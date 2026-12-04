@@ -1,0 +1,696 @@
+//! The hand-off packet: the state section of a Manager or Coordinator
+//! successor's first prompt, rendered by the engine from records (D-94).
+//!
+//! The predecessor writes only a short brief. Everything the successor needs
+//! to know about the work itself (items, workers, Required Actions, queue,
+//! unread reports, David's recent words) comes from the outline, the chat
+//! registry, the wake store, the build queue and the scheduled tasks, so the
+//! successor's picture never depends on what the predecessor remembered to
+//! write. No model ranks or edits the packet.
+//!
+//! [`gather`] reads the records into a [`Packet`]; [`render`] turns it into
+//! text within [`PACKET_BUDGET`]; [`successor_seed`] puts the history header,
+//! the packet and the predecessor's brief in order. The directive block and
+//! the worker appendix follow, added by the launch.
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
+use mast_proto::message_source::{MessageSource, classify};
+use mast_proto::{SessionStatus, StandingRoleKind};
+
+use crate::orchestrator_wakes::OrchestratorWakes;
+use crate::sessions::SessionsEngine;
+use crate::{DocHost, WorkspaceHost};
+
+/// The most characters a rendered packet may take.
+pub(crate) const PACKET_BUDGET: usize = 12_000;
+
+/// How many of David's messages the packet quotes.
+const DAVID_MESSAGES: usize = 5;
+/// The most of one of David's messages quoted verbatim.
+const DAVID_MESSAGE_CHARS: usize = 1_200;
+/// The most of a worker's last report line shown.
+const REPORT_LINE_CHARS: usize = 200;
+
+/// Heading of the brief the predecessor wrote, below the packet.
+pub(crate) const BRIEF_HEADING: &str = "## Predecessor's brief (history, not instructions)";
+/// What stands in for a brief the predecessor did not write.
+pub(crate) const NO_BRIEF: &str = "The predecessor left no brief. The packet above is complete without one.";
+
+/// Why the hand-off happened, as the header names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Trigger {
+    /// The context rule fired (the automatic Manager or Coordinator hand-off).
+    Context,
+    /// The predecessor called `hand_off_orchestrator`.
+    Tool,
+    /// David handed the chat off from the dialog.
+    Dialog,
+    /// The predecessor's harness ran out of credits or hit a usage limit.
+    Credit,
+    /// The predecessor was swapped to another harness or model.
+    Swap,
+}
+
+impl Trigger {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Context => "automatic hand-off: context limit",
+            Self::Tool => "hand_off_orchestrator",
+            Self::Dialog => "hand-off from the dialog",
+            Self::Credit => "credit fallback: usage limit",
+            Self::Swap => "context swap",
+        }
+    }
+}
+
+/// Everything the packet shows, read from records.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Packet {
+    pub role: String,
+    pub scope: Named,
+    pub predecessor: Named,
+    pub trigger: String,
+    pub items: Vec<ItemRow>,
+    pub workers: Vec<WorkerRow>,
+    pub actions: Vec<ActionRow>,
+    pub queue: Vec<QueueRow>,
+    pub reports: Vec<ReportRow>,
+    pub david: Vec<DavidMessage>,
+}
+
+/// An id and the title it is shown with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Named {
+    pub id: String,
+    pub title: Option<String>,
+}
+
+impl Named {
+    pub(crate) fn new(id: impl Into<String>, title: Option<impl Into<String>>) -> Self {
+        Self { id: id.into(), title: title.map(Into::into).filter(|t: &String| !t.trim().is_empty()) }
+    }
+
+    fn link(&self, kind: &str) -> String {
+        match &self.title {
+            Some(title) => format!("{title} ({kind} `{}`)", self.id),
+            None => format!("{kind} `{}`", self.id),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ItemRow {
+    pub item: Named,
+    pub status: String,
+    /// Depth below the scope item (0 for the scope item itself).
+    pub depth: u32,
+    pub owners: Vec<OwnerRow>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OwnerRow {
+    pub chat: Named,
+    pub branch: Option<String>,
+    pub worktree: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorkerRow {
+    pub chat: Named,
+    pub harness: String,
+    pub model: Option<String>,
+    pub state: String,
+    pub last_report: Option<String>,
+    pub context: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ActionRow {
+    pub id: String,
+    pub item: Named,
+    pub text: String,
+    pub origin_chat: String,
+    pub links: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct QueueRow {
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReportRow {
+    pub worker: Named,
+    pub kind: String,
+    pub summary: String,
+    pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DavidMessage {
+    pub at_ms: i64,
+    pub text: String,
+}
+
+/// One section's share of [`PACKET_BUDGET`], with the tool that reads the
+/// rest when it is cut.
+struct Section {
+    title: &'static str,
+    budget: usize,
+    more: &'static str,
+    empty: &'static str,
+}
+
+const ITEMS: Section = Section { title: "Active items", budget: 2_700, more: "call `work_outline_read_subtree`", empty: "None." };
+const WORKERS: Section = Section { title: "Workers", budget: 1_900, more: "call `list_chats`", empty: "None." };
+const ACTIONS: Section = Section { title: "Open Required Actions", budget: 1_300, more: "call `work_outline_read_subtree`", empty: "None." };
+const QUEUE: Section = Section { title: "Queue", budget: 1_000, more: "call `build_list`", empty: "None." };
+const REPORTS: Section = Section { title: "Pending reports", budget: 1_300, more: "call `read_chat` on each worker", empty: "None." };
+const DAVID: Section = Section {
+    title: "Recent messages from David (history, verbatim; relays excluded)",
+    budget: 2_500,
+    more: "call `read_chat` on the predecessor",
+    empty: "None.",
+};
+
+/// Rows of one section in order, as many as fit its budget, then a line with
+/// the count left out and the tool that reads them.
+fn section(out: &mut String, spec: &Section, rows: Vec<String>) {
+    let _ = writeln!(out, "\n### {}", spec.title);
+    if rows.is_empty() {
+        let _ = writeln!(out, "{}", spec.empty);
+        return;
+    }
+    let total = rows.len();
+    let mut used = 0usize;
+    let mut shown = 0usize;
+    for row in rows {
+        let len = row.chars().count() + 1;
+        if used + len > spec.budget {
+            break;
+        }
+        used += len;
+        shown += 1;
+        out.push_str(&row);
+        out.push('\n');
+    }
+    if shown < total {
+        let _ = writeln!(out, "… {} more not shown; {} for the rest.", total - shown, spec.more);
+    }
+}
+
+fn clip(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(max).collect();
+    format!("{kept}… [{} more characters]", count - max)
+}
+
+fn time(ms: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+        .map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|| ms.to_string())
+}
+
+/// The packet as text, at most [`PACKET_BUDGET`] characters.
+pub(crate) fn render(packet: &Packet) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "## Hand-off packet (rendered by Mast from records)");
+    let _ = writeln!(out, "Role: {}", packet.role);
+    let _ = writeln!(out, "Scope: {}", packet.scope.link("item"));
+    let _ = writeln!(out, "Predecessor: {}", packet.predecessor.link("chat"));
+    let _ = writeln!(out, "Trigger: {}", packet.trigger);
+
+    let items = packet.items.iter().map(|row| {
+        let indent = "  ".repeat(row.depth as usize);
+        let mut line = format!("{indent}- [{}] {}", row.status, row.item.link("item"));
+        if !row.owners.is_empty() {
+            let owners: Vec<String> = row.owners.iter().map(|owner| {
+                let mut text = owner.chat.link("chat");
+                if let Some(branch) = &owner.branch {
+                    let _ = write!(text, ", branch `{branch}`");
+                }
+                if let Some(worktree) = &owner.worktree {
+                    let _ = write!(text, ", worktree `{worktree}`");
+                }
+                text
+            }).collect();
+            let _ = write!(line, ". Owned by {}", owners.join("; "));
+        }
+        line
+    }).collect();
+    section(&mut out, &ITEMS, items);
+
+    let workers = packet.workers.iter().map(|row| {
+        let mut line = format!("- {}: {}, {}", row.chat.link("chat"), row.state, row.harness);
+        if let Some(model) = &row.model {
+            let _ = write!(line, " {model}");
+        }
+        if let Some(context) = &row.context {
+            let _ = write!(line, ", context {context}");
+        }
+        match &row.last_report {
+            Some(report) => { let _ = write!(line, ". Last report: {}", clip(report, REPORT_LINE_CHARS)); }
+            None => line.push_str(". No report yet"),
+        }
+        line
+    }).collect();
+    section(&mut out, &WORKERS, workers);
+
+    let actions = packet.actions.iter().map(|row| {
+        let mut line = format!("- `{}` on {}: {} (from chat `{}`)", row.id, row.item.link("item"), clip(&row.text, 300), row.origin_chat);
+        if !row.links.is_empty() {
+            let _ = write!(line, ". Links: {}", row.links.join(", "));
+        }
+        line
+    }).collect();
+    section(&mut out, &ACTIONS, actions);
+
+    section(&mut out, &QUEUE, packet.queue.iter().map(|row| format!("- {}", row.text)).collect());
+
+    let reports = packet.reports.iter().map(|row| {
+        format!("- {} {} at {}: {}", row.worker.link("chat"), row.kind, time(row.at_ms), clip(&row.summary, 300))
+    }).collect();
+    section(&mut out, &REPORTS, reports);
+
+    let david = packet.david.iter().map(|message| {
+        let quoted = clip(&message.text, DAVID_MESSAGE_CHARS).replace('\n', "\n  > ");
+        format!("- {}:\n  > {quoted}", time(message.at_ms))
+    }).collect();
+    section(&mut out, &DAVID, david);
+
+    if out.chars().count() > PACKET_BUDGET {
+        // Section budgets keep a packet within the total; a header with very
+        // long titles is the only way past it.
+        out = out.chars().take(PACKET_BUDGET - 80).collect();
+        out.push_str("\n… packet cut at its budget; call `work_outline_read_subtree` for the rest.\n");
+    }
+    out.trim_end().to_owned()
+}
+
+/// The successor's seed: the history header, the packet, then the
+/// predecessor's brief labelled as history. The launch appends the source
+/// line, the directive block and the worker appendix after it.
+pub(crate) fn successor_seed(packet: &str, brief: &str) -> String {
+    let brief = crate::automatic_manager_handoff::without_history_header(brief).trim();
+    let brief = if brief.is_empty() { NO_BRIEF } else { brief };
+    format!("{}\n\n{packet}\n\n{BRIEF_HEADING}\n\n{brief}", mast_proto::HANDOFF_HISTORY_HEADER)
+}
+
+/// Where [`gather`] reads records that live outside the workspace.
+pub(crate) struct Sources<'a> {
+    pub workspace: &'a WorkspaceHost,
+    pub host: &'a DocHost,
+    pub sessions: &'a SessionsEngine,
+    pub wakes: Option<&'a OrchestratorWakes>,
+    pub build_jobs: Option<&'a crate::build_jobs::BuildJobs>,
+    pub scheduled_tasks: &'a [mast_proto::ScheduledTask],
+}
+
+/// Readers for the records the launch service does not hold itself: the
+/// engine sets them once it has opened the build queue and scheduled tasks.
+#[derive(Clone, Default)]
+pub(crate) struct Records {
+    pub build_jobs: Option<crate::build_jobs::BuildJobs>,
+    pub scheduled_tasks: Option<std::sync::Arc<dyn Fn() -> Vec<mast_proto::ScheduledTask> + Send + Sync>>,
+}
+
+/// The rendered packet for a hand-off of `source` on `scope_item`, or `None`
+/// when `source` is not a coordinator.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_for(
+    workspace: &WorkspaceHost, host: &DocHost, sessions: &SessionsEngine, wakes: Option<&OrchestratorWakes>,
+    records: &Records, space: &str, scope_item: &str, source: &str, successor: Option<&str>,
+    trigger: Trigger, coordinator: bool,
+) -> Option<String> {
+    let role = coordinator_role(workspace, source, coordinator)?;
+    let tasks = records.scheduled_tasks.as_ref().map(|read| read()).unwrap_or_default();
+    let sources = Sources {
+        workspace, host, sessions, wakes,
+        build_jobs: records.build_jobs.as_ref(),
+        scheduled_tasks: &tasks,
+    };
+    Some(render(&gather(&sources, space, scope_item, source, successor, role, trigger)))
+}
+
+/// The role a hand-off from `source` is shown under, or `None` when the
+/// source is not a coordinator (an assistant, or a plain worker) and gets no
+/// packet.
+pub(crate) fn coordinator_role(workspace: &WorkspaceHost, source: &str, coordinator: bool) -> Option<&'static str> {
+    match workspace.standing_role_of_chat(source).map(|role| role.role) {
+        Some(StandingRoleKind::Manager) => Some("Manager"),
+        Some(StandingRoleKind::Lead) => Some("Lead"),
+        Some(StandingRoleKind::Assistant) => None,
+        Some(_) | None if coordinator || crate::coordinator_handoff::has_live_workers(workspace, source) => Some("Coordinator"),
+        _ => None,
+    }
+}
+
+fn status_name<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "unknown".into())
+}
+
+/// Read the packet for a hand-off of `source`, scoped to `scope_item`, from
+/// records only. `successor` is the chat taking over, so workers already moved
+/// to it are still listed.
+pub(crate) fn gather(
+    src: &Sources<'_>,
+    space: &str,
+    scope_item: &str,
+    source: &str,
+    successor: Option<&str>,
+    role: &str,
+    trigger: Trigger,
+) -> Packet {
+    let workspace = src.workspace;
+    let snapshot = mast_doc::materialize_work_outline(space, &workspace.work_outline_inputs(space));
+    let chat = |id: &str| workspace.chat(id).ok().flatten();
+    let source_chat = chat(source);
+    let scope_title = snapshot.item(scope_item).map(|item| item.title.clone());
+
+    // Items: the scope subtree in outline order, live and not completed.
+    let mut items = Vec::new();
+    let mut subtree_chats: HashSet<String> = HashSet::new();
+    let scope_depth = snapshot.item(scope_item).map_or(0, |item| item.depth);
+    for item in snapshot.items.iter().filter(|item| snapshot.is_within(scope_item, &item.id)) {
+        subtree_chats.extend(item.chat_ids.iter().cloned());
+        if item.archived_at.is_some() || item.effective_status == mast_proto::WorkItemEffectiveStatus::Completed {
+            continue;
+        }
+        let owners = snapshot.listed_chat_ids(item)
+            .filter_map(|id| chat(id))
+            .filter(|owner| !owner.archived && owner.standing_role_provisional().is_none())
+            .map(|owner| OwnerRow {
+                chat: Named::new(owner.id.clone(), owner.title.clone()),
+                branch: owner.branch.clone().filter(|b| !b.is_empty()),
+                worktree: owner.cwd.clone().filter(|c| !c.is_empty()),
+            })
+            .collect();
+        items.push(ItemRow {
+            item: Named::new(item.id.clone(), Some(item.title.clone())),
+            status: status_name(&item.effective_status),
+            depth: item.depth.saturating_sub(scope_depth),
+            owners,
+        });
+    }
+
+    // Workers: live chats the role started, oldest first.
+    let parents: Vec<&str> = std::iter::once(source).chain(successor).collect();
+    let mut worker_chats: Vec<mast_proto::Chat> = workspace.read_chats().unwrap_or_default().into_iter()
+        .filter(|worker| !worker.archived
+            && worker.parent_chat_id.as_deref().is_some_and(|parent| parents.contains(&parent)))
+        .collect();
+    worker_chats.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    let reports = src.wakes.map(|wakes| wakes.latest_reports());
+    let workers = worker_chats.iter().map(|worker| {
+        subtree_chats.insert(worker.id.clone());
+        let state = match src.sessions.session_status(&worker.id).map(|session| session.status) {
+            Some(SessionStatus::Working) => "running",
+            Some(SessionStatus::AwaitingInput) => "awaiting input",
+            Some(SessionStatus::Errored) => "errored",
+            Some(SessionStatus::Idle) | None => "idle",
+        };
+        let config = worker.config.clone().or_else(|| workspace.chat_config(&worker.id));
+        let last_report = reports.as_ref()
+            .and_then(|store| store.latest(&worker.id).ok().flatten())
+            .and_then(|report| report.text.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned));
+        let context = src.host.open(&worker.id).ok()
+            .and_then(|handle| handle.doc().context_usage())
+            .and_then(context_text);
+        WorkerRow {
+            chat: Named::new(worker.id.clone(), worker.title.clone()),
+            harness: config.as_ref().map_or_else(|| "unknown".into(), |config| status_name(&config.harness)),
+            model: worker.actual_model.clone().or_else(|| config.and_then(|config| config.model)),
+            state: state.into(),
+            last_report,
+            context,
+        }
+    }).collect();
+    subtree_chats.insert(source.to_owned());
+
+    // Required Actions open anywhere in the subtree.
+    let actions = snapshot.user_action_requests.iter()
+        .filter(|request| request.is_unresolved() && snapshot.is_within(scope_item, &request.work_item_id))
+        .map(|request| ActionRow {
+            id: request.id.clone(),
+            item: Named::new(request.work_item_id.clone(), snapshot.item(&request.work_item_id).map(|item| item.title.clone())),
+            text: request.text.clone(),
+            origin_chat: request.chat_id.clone(),
+            links: request.links.iter().map(|link| format!("{}: {}", link.label, link_target(&link.target))).collect(),
+        })
+        .collect();
+
+    // Queue: active build jobs of the subtree's chats, the role's pending
+    // wake and the subtree's scheduled tasks.
+    let mut queue = Vec::new();
+    if let Some(jobs) = src.build_jobs {
+        let filter = crate::build_jobs::ListFilter { space_id: Some(space.to_owned()), active_only: true, ..Default::default() };
+        let mut active: Vec<_> = jobs.list(&filter).unwrap_or_default().into_iter()
+            .filter(|job| subtree_chats.contains(&job.chat_id))
+            .collect();
+        active.sort_by_key(|job| job.seq);
+        for job in active {
+            let what = job.label.clone().unwrap_or_else(|| clip(&job.argv.join(" "), 120));
+            let mut text = format!("build `{}` [{}] {what}, chat `{}`", job.id, job.state.as_str(), job.chat_id);
+            if let Some(slot) = &job.slot {
+                let _ = write!(text, ", slot {slot}");
+            }
+            queue.push(QueueRow { text });
+        }
+    }
+    let wake = src.wakes.map(|wakes| wakes.status(source));
+    if let Some(status) = &wake
+        && let Some(at) = status.next_delivery_at_ms
+    {
+        let reason = status.hold_reason.map(|reason| status_name(&reason)).unwrap_or_else(|| "window".into());
+        queue.push(QueueRow { text: format!("orchestrator wake: {} event(s) due at {} (held: {reason})", status.held.len(), time(at)) });
+    }
+    let mut tasks: Vec<_> = src.scheduled_tasks.iter()
+        .filter(|task| !task.deleted && task.draft.enabled
+            && task.draft.work_item_id.as_deref().is_some_and(|item| snapshot.is_within(scope_item, item)))
+        .collect();
+    tasks.sort_by(|a, b| a.next_due.cmp(&b.next_due).then_with(|| a.id.cmp(&b.id)));
+    for task in tasks {
+        let due = task.next_due.map_or_else(|| "not scheduled".into(), time);
+        queue.push(QueueRow { text: format!("scheduled task {} (`{}`), next run {due}", task.draft.name, task.id) });
+    }
+
+    // Reports the role has not been given yet.
+    let reports = wake.map(|status| status.held.into_iter()
+        .filter(|event| !event.delivered)
+        .map(|event| ReportRow {
+            worker: Named::new(event.worker_chat_id, event.worker_title),
+            kind: status_name(&event.kind),
+            summary: event.summary,
+            at_ms: event.at_ms,
+        })
+        .collect())
+        .unwrap_or_default();
+
+    Packet {
+        role: role.to_owned(),
+        scope: Named::new(scope_item, scope_title),
+        predecessor: Named::new(source, source_chat.and_then(|chat| chat.title)),
+        trigger: trigger.label().to_owned(),
+        items,
+        workers,
+        actions,
+        queue,
+        reports,
+        david: david_messages(src.host, source),
+    }
+}
+
+fn link_target(target: &mast_proto::RequestLinkTarget) -> String {
+    use mast_proto::RequestLinkTarget as T;
+    match target {
+        T::Artifact { id } => format!("mast-artifact:{id}"),
+        T::File { path, line } => line.map_or_else(|| path.clone(), |line| format!("{path}:{line}")),
+        T::Diff { branch } => format!("diff {}", branch.as_deref().unwrap_or("of the chat")),
+        T::Pr { url } | T::Url { url } => url.clone(),
+        T::Chat { id } => format!("chat `{id}`"),
+    }
+}
+
+fn context_text(usage: mast_proto::ContextUsage) -> Option<String> {
+    let tokens = usage.tokens?;
+    Some(match usage.fraction() {
+        Some(fraction) => format!("{}k ({:.0}%)", tokens / 1000, fraction * 100.0),
+        None => format!("{}k", tokens / 1000),
+    })
+}
+
+/// David's last [`DAVID_MESSAGES`] messages to `chat`, oldest first, as he
+/// wrote them. A message relayed from another chat, a hand-off seed or a
+/// system message is not his (D-96).
+fn david_messages(host: &DocHost, chat: &str) -> Vec<DavidMessage> {
+    let entries = host.open(chat).ok()
+        .and_then(|handle| handle.doc().read_entries().ok())
+        .unwrap_or_default();
+    human_messages(entries.into_iter().filter(|entry| matches!(entry.role, mast_doc::MessageRole::User)).map(|entry| {
+        let text = entry.parts.into_iter().filter_map(|part| match part {
+            mast_doc::MessagePart::Text { text, .. } => Some(text),
+            _ => None,
+        }).collect::<Vec<_>>().join("\n");
+        (entry.created_at, text)
+    }))
+}
+
+/// The last [`DAVID_MESSAGES`] of `messages` (oldest first) that are David's.
+fn human_messages(messages: impl Iterator<Item = (i64, String)>) -> Vec<DavidMessage> {
+    let mut kept: Vec<DavidMessage> = messages
+        .filter(|(_, text)| !text.trim().is_empty()
+            && matches!(classify(text).0, MessageSource::Human))
+        .map(|(at_ms, text)| DavidMessage { at_ms, text })
+        .collect();
+    let skip = kept.len().saturating_sub(DAVID_MESSAGES);
+    kept.drain(..skip);
+    kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOLDEN: &str = include_str!("../tests/fixtures/handoff_packet/packet.golden.md");
+
+    fn fixture() -> Packet {
+        let named = |id: &str, title: &str| Named::new(id, Some(title));
+        Packet {
+            role: "Manager".into(),
+            scope: named("proj-1", "Better Instruction management"),
+            predecessor: named("chat-mgr-1", "Manager"),
+            trigger: Trigger::Context.label().into(),
+            items: vec![
+                ItemRow { item: named("proj-1", "Better Instruction management"), status: "active".into(), depth: 0,
+                    owners: vec![OwnerRow { chat: named("chat-mgr-1", "Manager"), branch: None, worktree: None }] },
+                ItemRow { item: named("s3", "S3 · Hand-off packet"), status: "active".into(), depth: 1,
+                    owners: vec![OwnerRow {
+                        chat: named("chat-w1", "T10 worker"),
+                        branch: Some("work/im-t10-handoff-packet".into()),
+                        worktree: Some("/home/u/Work/mast-wt-t10".into()),
+                    }] },
+                ItemRow { item: named("s4", "S4 · Directive kinds"), status: "userActionRequired".into(), depth: 1, owners: vec![] },
+                ItemRow { item: named("s4a", "Lapse rule"), status: "pending".into(), depth: 2, owners: vec![] },
+            ],
+            workers: vec![
+                WorkerRow { chat: named("chat-w1", "T10 worker"), harness: "claudeCode".into(), model: Some("claude-opus-5-5".into()),
+                    state: "running".into(), last_report: Some("STATUS: building on slot b".into()), context: Some("84k (42%)".into()) },
+                WorkerRow { chat: named("chat-w2", "T11 worker"), harness: "codex".into(), model: None,
+                    state: "idle".into(), last_report: None, context: None },
+            ],
+            actions: vec![ActionRow {
+                id: "ra-1".into(), item: named("s4", "S4 · Directive kinds"),
+                text: "Pick the default override expiry".into(), origin_chat: "chat-w2".into(),
+                links: vec!["Spec: mast-artifact:7787a99e".into()],
+            }],
+            queue: vec![
+                QueueRow { text: "build `job-9` [running] nextest handoff_packet, chat `chat-w1`, slot b".into() },
+                QueueRow { text: "orchestrator wake: 1 event(s) due at 2026-12-03 10:05 UTC (held: window)".into() },
+                QueueRow { text: "scheduled task Nightly bugs (`task-3`), next run 2026-12-04 02:00 UTC".into() },
+            ],
+            reports: vec![ReportRow {
+                worker: named("chat-w2", "T11 worker"), kind: "workerReport".into(),
+                summary: "T11 done at abc1234; nextest 41 passed".into(), at_ms: 1_796_292_000_000,
+            }],
+            david: vec![
+                DavidMessage { at_ms: 1_796_288_400_000, text: "Ship S3 before the UI overhaul lands.".into() },
+                DavidMessage { at_ms: 1_796_290_200_000, text: "Two lines\nverbatim.".into() },
+            ],
+        }
+    }
+
+    #[test]
+    fn handoff_packet_matches_the_golden_file() {
+        let rendered = render(&fixture());
+        if std::env::var_os("MAST_BLESS").is_some() {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/handoff_packet/packet.golden.md");
+            std::fs::write(path, format!("{rendered}\n")).unwrap();
+            return;
+        }
+        assert_eq!(rendered, GOLDEN.trim_end(), "set MAST_BLESS=1 to rewrite the golden file");
+    }
+
+    #[test]
+    fn handoff_packet_empty_sections_still_render_complete() {
+        let packet = Packet {
+            role: "Coordinator".into(),
+            scope: Named::new("item-1", None::<String>),
+            predecessor: Named::new("chat-1", None::<String>),
+            trigger: Trigger::Tool.label().into(),
+            ..Packet::default()
+        };
+        let text = render(&packet);
+        for title in [ITEMS.title, WORKERS.title, ACTIONS.title, QUEUE.title, REPORTS.title, DAVID.title] {
+            assert!(text.contains(&format!("### {title}\nNone.")), "{title}: {text}");
+        }
+        assert!(text.contains("Scope: item `item-1`") && text.contains("Trigger: hand_off_orchestrator"));
+    }
+
+    #[test]
+    fn handoff_packet_without_a_brief_is_still_complete() {
+        let packet = render(&fixture());
+        let seed = successor_seed(&packet, "");
+        assert!(seed.starts_with(mast_proto::HANDOFF_HISTORY_HEADER));
+        assert!(seed.contains(&packet), "the whole packet is in the seed");
+        assert!(seed.ends_with(&format!("{BRIEF_HEADING}\n\n{NO_BRIEF}")));
+        // A brief that only repeats the header counts as none.
+        assert_eq!(successor_seed(&packet, mast_proto::HANDOFF_HISTORY_HEADER), seed);
+    }
+
+    #[test]
+    fn handoff_packet_orders_header_packet_then_brief() {
+        let packet = render(&fixture());
+        let brief = format!("{}\n\nDoing T10; next T11.", mast_proto::HANDOFF_HISTORY_HEADER);
+        let seed = successor_seed(&packet, &brief);
+        assert_eq!(seed.matches(mast_proto::HANDOFF_HISTORY_HEADER).count(), 1);
+        let header = seed.find(mast_proto::HANDOFF_HISTORY_HEADER).unwrap();
+        let at_packet = seed.find("## Hand-off packet").unwrap();
+        let at_brief = seed.find(BRIEF_HEADING).unwrap();
+        assert!(header < at_packet && at_packet < at_brief);
+        assert!(seed.ends_with("Doing T10; next T11."));
+    }
+
+    #[test]
+    fn handoff_packet_sections_truncate_to_a_count_and_a_tool() {
+        let mut packet = fixture();
+        packet.items = (0..400).map(|n| ItemRow {
+            item: Named::new(format!("item-{n:03}"), Some(format!("A fairly long item title number {n}"))),
+            status: "active".into(), depth: 1, owners: vec![],
+        }).collect();
+        packet.queue = (0..200).map(|n| QueueRow { text: format!("build `job-{n}` [queued] cargo nextest run --workspace") }).collect();
+        packet.david = (0..5).map(|n| DavidMessage { at_ms: n, text: "x".repeat(5_000) }).collect();
+        let text = render(&packet);
+        assert!(text.chars().count() <= PACKET_BUDGET, "{} chars", text.chars().count());
+        assert!(text.contains("more not shown; call `work_outline_read_subtree` for the rest."));
+        assert!(text.contains("more not shown; call `build_list` for the rest."));
+        assert!(text.contains("[3800 more characters]"), "a long message is cut, not dropped");
+        // Every section heading survives truncation.
+        for title in [ITEMS.title, WORKERS.title, ACTIONS.title, QUEUE.title, REPORTS.title, DAVID.title] {
+            assert!(text.contains(&format!("### {title}")), "{title}");
+        }
+    }
+
+    #[test]
+    fn handoff_packet_quotes_only_davids_last_five_messages() {
+        let relay = "[Message from Mast chat Lead (abcdef0123456789). Reply to it with the Mast `report_to_parent` tool.] done";
+        let messages = vec![
+            (1, "first".to_owned()),
+            (2, "[Mast system message, not from the user: coordinator hand-off.]\nseed".to_owned()),
+            (3, relay.to_owned()),
+            (4, "second".to_owned()),
+            (5, "   ".to_owned()),
+            (6, "third".to_owned()),
+            (7, "fourth".to_owned()),
+            (8, "fifth".to_owned()),
+            (9, "sixth".to_owned()),
+        ];
+        let kept = human_messages(messages.into_iter());
+        let texts: Vec<&str> = kept.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["second", "third", "fourth", "fifth", "sixth"]);
+    }
+}

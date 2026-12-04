@@ -57,6 +57,7 @@ pub mod git_gate;
 mod http_error;
 pub mod instance_lock;
 mod approval_proposals;
+mod handoff_packet;
 mod handoff_role_file;
 mod handoff_roles;
 pub mod instruction_delivery;
@@ -649,6 +650,7 @@ impl EngineCore {
             )
         });
         let scheduled_tasks = scheduled_tasks::ScheduledTasks::open(profile.store_root(), profile.device_root(), workspace.clone(), doc_host.clone(), sessions.clone(), registry.clone(), work_item_launch.clone(), orchestrator_wakes.clone())?;
+        work_item_launch.set_packet_scheduled_tasks(Arc::new(scheduled_tasks.tasks_reader()));
         let external_import = external_import::ExternalSessionImporter::new(
             store_for_import.clone(),
             &device_id,
@@ -1011,6 +1013,9 @@ impl EngineCore {
         let work_queue_cancel = tokio_util::sync::CancellationToken::new();
         let build_queue = build_jobs::startup::open(data_dir, Arc::new(BuildWake(doc_host.clone())));
         let review_dispatch = review_dispatch.with_approved_build_verdicts(build_queue.is_ok());
+        if let Ok(jobs) = &build_queue {
+            work_item_launch.set_packet_build_jobs(jobs.clone());
+        }
         match &build_queue {
             Ok(_) => {}
             Err(reason @ build_jobs::startup::Unavailable::Invalid(_)) => {

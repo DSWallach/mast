@@ -571,6 +571,9 @@ pub struct WorkItemLaunchService {
     quota: Arc<Mutex<Option<Arc<dyn LaunchQuotaGate>>>>,
     /// Set by integration tests whose fake harnesses have no provider to read.
     quota_off: Arc<std::sync::atomic::AtomicBool>,
+    /// The build queue and scheduled tasks a hand-off packet reads (set by
+    /// the engine once they are open; empty on bare services).
+    packet_records: Arc<Mutex<crate::handoff_packet::Records>>,
 }
 
 /// Asks the quota broker whether a worker may start on a harness.
@@ -674,7 +677,34 @@ impl WorkItemLaunchService {
             peer_leads: Arc::new(Mutex::new(std::collections::HashMap::new())),
             quota: Arc::new(Mutex::new(None)),
             quota_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            packet_records: Arc::default(),
         }
+    }
+
+    /// Let hand-off packets list the build queue's jobs.
+    pub(crate) fn set_packet_build_jobs(&self, jobs: crate::build_jobs::BuildJobs) {
+        self.packet_records.lock().unwrap_or_else(|e| e.into_inner()).build_jobs = Some(jobs);
+    }
+
+    /// Let hand-off packets list scheduled tasks.
+    pub(crate) fn set_packet_scheduled_tasks(
+        &self, read: Arc<dyn Fn() -> Vec<mast_proto::ScheduledTask> + Send + Sync>,
+    ) {
+        self.packet_records.lock().unwrap_or_else(|e| e.into_inner()).scheduled_tasks = Some(read);
+    }
+
+    /// The hand-off packet for `source` handing `scope_item` to `successor`,
+    /// rendered from records now; `None` when `source` coordinates nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn handoff_packet(
+        &self, wakes: Option<&crate::orchestrator_wakes::OrchestratorWakes>, space: &str, scope_item: &str,
+        source: &str, successor: Option<&str>, trigger: crate::handoff_packet::Trigger, coordinator: bool,
+    ) -> Option<String> {
+        let records = self.packet_records.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        crate::handoff_packet::render_for(
+            &self.workspace, &self.doc_host, &self.sessions, wakes, &records,
+            space, scope_item, source, successor, trigger, coordinator,
+        )
     }
 
     #[cfg(debug_assertions)]
@@ -1780,8 +1810,17 @@ impl WorkItemLaunchService {
         let Some(source_chat) = source_chat.filter(|_| real_hand_off) else {
             if swap_item.is_some() { return Err(conflict("the worker became ineligible for the swap")); }
             let mut request = self.handoff_successor_request(&request, stalled)?;
-            // Not a recorded hand-off, so the launch does not add the
-            // directive list itself.
+            // Not a recorded hand-off, so the launch adds neither the packet
+            // nor the directive list itself: the packet goes ahead of the
+            // brief, the directive list after it.
+            if let Some(space) = &stalled_space
+                && let Some(packet) = self.handoff_packet(
+                    Some(wakes), space, &request.work_item_id, stalled, Some(&successor),
+                    crate::handoff_packet::Trigger::Credit, false,
+                )
+            {
+                request.initial_prompt.text = crate::handoff_packet::successor_seed(&packet, &request.initial_prompt.text);
+            }
             if let Some(space) = &stalled_space
                 && let Some(directives) = crate::directives::render::handoff_directives(
                     &self.workspace, space, &request.work_item_id, stalled_started, crate::now_ms(),
@@ -2863,7 +2902,25 @@ No active workers.");
                 .check_standing_role_hand_off(source, &chat_id, None)
                 .map_err(conflict)?;
         }
-        if saved_automatic_command.is_none() && let Some((wakes, source, _, _)) = hand_off {
+        if saved_automatic_command.is_none() && let Some((wakes, source, origin, _)) = hand_off {
+            // A coordinator's successor gets the engine's packet first, then
+            // the brief, both under one history header (D-94). Rendered
+            // before any worker moves, so it lists them under the source.
+            let trigger = match (automatic, origin, swap_source) {
+                (Some(intent), _, _) if intent.credit_entry.is_some() => crate::handoff_packet::Trigger::Credit,
+                (Some(_), _, _) => crate::handoff_packet::Trigger::Context,
+                (None, _, Some(_)) => crate::handoff_packet::Trigger::Swap,
+                (None, HandOffOrigin::Agent, None) => crate::handoff_packet::Trigger::Tool,
+                // A credit stop hands off as the user would, with a record of its own.
+                (None, HandOffOrigin::User { .. }, None) if crate::credit_fallback::has_record(&self.workspace, source) => {
+                    crate::handoff_packet::Trigger::Credit
+                }
+                (None, HandOffOrigin::User { .. }, None) => crate::handoff_packet::Trigger::Dialog,
+            };
+            let coordinator = automatic.is_some_and(|intent| intent.coordinator);
+            if let Some(packet) = self.handoff_packet(Some(wakes), &space_id, &p.work_item_id, source, Some(&chat_id), trigger, coordinator) {
+                request.prompt = crate::handoff_packet::successor_seed(&packet, &request.prompt);
+            }
             // The summary is the predecessor's own words: history. A seed that
             // already carries the header is not labelled twice.
             let header = history_header_prefix(&request.prompt);
