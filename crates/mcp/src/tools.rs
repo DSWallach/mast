@@ -1578,8 +1578,9 @@ impl Tools {
         // (caller, key) operation, so retries replay.
         let launched = match (&work_item_id, agent_key.as_deref(), &args.prompt) {
             (Some(item), Some(key), Some(prompt)) => {
-                // The engine fills an unnamed model from the Space's worker
-                // default; an explicit model or a validated window pins it.
+                // The engine fills an unnamed model from the role default
+                // (`modelOmitted` below), even when a window was checked
+                // against the local default model here.
                 let mut launch_config = config.clone();
                 if args.model.as_deref().is_none_or(|m| m.trim().is_empty())
                     && launch_config.model_options.is_empty()
