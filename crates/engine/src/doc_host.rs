@@ -5859,6 +5859,11 @@ impl DocHost {
         {
             return;
         }
+        // Test seam: a drain held after it read the chat as live, so the
+        // archive (and its interrupt) can land before it dispatches.
+        while sessions.agent_tokens().manager_status().test_hook("queue_drain_after_archive_check", &handle.chat_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let _delivery = handle.delivery_lock.lock().await;
         if !self.recover_queued_steers(handle, &sessions) {
             tracing::debug!(chat = %handle.chat_id, "queue drain stopped: a queued steer could not be recovered");

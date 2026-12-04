@@ -4,7 +4,7 @@
   - Automatic hand-off, missed under load: a fresh harness session cleared the chat's context usage only once its driver started, after the turn already showed as in flight. A usage report written in between was wiped, the turn was judged with no usage, and the hand-off never fired. The clear now happens before the run is published.
   - Automatic hand-off, late usage: a turn judged before its context usage arrived was marked judged for good. Usage that settles after the turn ends is now judged on the next recheck, and the "did not report its context window" notice is written once per turn.
   - Hand-off: rows held behind a successor's pending command now move forward as soon as the successor drains it, via a kick from the drain. A missed kick still lands on a backoff that is now capped at 8 s, where before it doubled up to 60 s.
-  - Archived side chats: an archived side chat no longer re-drains its queue.
+  - Archived side chats: an archived side chat no longer re-drains its queue. A queued row whose drain started just before the archive is now refused when it tries to start, instead of un-archiving the side chat and running.
   - Wall-clock budget tests:
     - The tests: `mutations_stay_fast_on_a_large_local_registry`, `checkout_index_budget_and_no_changes` and `layout_budget_reuses_revision_and_bucket`.
     - They are now enforced only under the new nextest `budget` profile, which runs one test at a time. `scripts/run_release_tests.sh` runs that profile in its budget step.

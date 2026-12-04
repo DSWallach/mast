@@ -1714,7 +1714,13 @@ impl SessionsEngine {
                 return Err(EngineError::Other(format!(
                     "this chat was handed off to chat {successor}; only the successor can act")));
             }
-            if workspace.chat(chat_id)?.is_some_and(|chat| chat.archived) {
+            if let Some(chat) = workspace.chat(chat_id)? && chat.archived {
+                // An archived side chat stops for good (`retire_side_chat`):
+                // a queued row or resume that raced the archive is refused,
+                // never started, and never un-archives it.
+                if chat.is_side_chat() {
+                    return Err(EngineError::Other("this side chat was archived; it does not run again".into()));
+                }
                 workspace.set_chat_archived(chat_id, false)?;
             }
         }

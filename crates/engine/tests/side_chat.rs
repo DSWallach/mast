@@ -502,6 +502,43 @@ async fn archiving_a_side_chat_interrupts_its_turn_and_drops_its_queue() {
     rig.core.shutdown().await;
 }
 
+/// A drain that read the side chat as live, then lost the race to the
+/// archive: once the archive commits, its row is refused, never started, and
+/// the side chat stays archived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drain_that_raced_the_archive_never_starts_the_archived_side_chat() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let rig = rig(true).await;
+    rig.open_side_chat().await;
+    rig.start(SIDE, "[hold] a long question").await;
+    let (reached, hold) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+    let (seen, held) = (reached.clone(), hold.clone());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if event != "queue_drain_after_archive_check" || chat != SIDE { return false; }
+        seen.store(true, Relaxed);
+        held.load(Relaxed)
+    })));
+    rig.core.doc_host.queue_message(SIDE, "a follow-up", Vec::new()).unwrap();
+    wait_for(|| reached.load(Relaxed), "the drain past its archive check").await;
+    rig.client
+        .call(
+            mast_rpc::methods::MUTATE,
+            serde_json::json!({ "op": "setChatArchived", "chatId": SIDE, "archived": true }),
+        )
+        .await
+        .unwrap();
+    wait_for(|| !rig.core.sessions.turn_in_flight(SIDE), "the archive to interrupt the turn").await;
+    hold.store(false, Relaxed);
+    // The reaper drops the queue only after the held drain lets go of it.
+    wait_for(|| queue_ids(&rig, SIDE).is_empty(), "the archived side chat's queue to drop").await;
+    assert_eq!(rig.requests().len(), 1, "the follow-up ran after the archive: {:?}",
+        rig.requests().iter().map(|r| (r.prompt.clone(), r.resume.clone())).collect::<Vec<_>>());
+    assert!(rig.core.workspace.chat(SIDE).unwrap().unwrap().archived);
+    assert!(!rig.core.sessions.turn_in_flight(SIDE));
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn boot_archives_side_chats_left_without_a_pane() {
     let rig = rig(true).await;
