@@ -9833,6 +9833,8 @@ async fn scheduled_run_parent(rig: &Rig, id: &str, item: &str) -> Option<String>
     rig.core.scheduled_tasks.tick(chrono::Utc::now().timestamp_millis()).await.unwrap();
     let snapshot = rig.core.scheduled_tasks.request(mast_proto::ScheduledTasksRequest::List).await.unwrap();
     let chat = snapshot.runs.iter().find(|run| run.task_id == id).and_then(|run| run.chat_id.clone())?;
+    // The run names its chat before the dispatch that `RunNow` started creates it.
+    wait_for(|| rig.core.workspace.chat(&chat).unwrap().is_some(), "the scheduled run's chat").await;
     rig.core.workspace.chat(&chat).unwrap().unwrap().parent_chat_id
 }
 
