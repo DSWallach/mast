@@ -13,7 +13,7 @@ fn request(id: &str, item: &str, key: Option<&str>, open: bool) -> UserActionReq
     let mut value = json!({
         "id": id, "workItemId": item, "text": format!("Decide {id}"),
         "options": [{"id": "a", "label": "Approve"}],
-        "createdAt": 1,
+        "createdAt": 1, "chatId": "sm",
     });
     if let Some(key) = key {
         value["dedupeKey"] = json!(key);
@@ -56,6 +56,15 @@ fn artifact(id: &str, role: Option<&str>, item: Option<&str>, revisions: &[(u32,
     .unwrap()
 }
 
+/// Space Manager `sm` (formerly `sm0`); no outline items.
+fn sm() -> StandingRole {
+    role("sm", &["sm0", "sm"])
+}
+
+fn ask_scope<'a>(role: &'a StandingRole, requests: &'a [UserActionRequestView]) -> AskScope<'a> {
+    AskScope { role, items: &[], requests }
+}
+
 fn pin() -> ArtifactPin {
     ArtifactPin { artifact_id: "status".into(), revision: 3, device_id: "dev".into(), run_at: 1 }
 }
@@ -74,7 +83,7 @@ fn the_section_is_the_space_managers_summary_and_one_line_per_project() {
             {"itemId": "c", "name": "", "state": ""},
         ],
     }));
-    let out = space_status(Some(&status), Some(pin()), &[], NY);
+    let out = space_status(StatusRecord::Read(&status), Some(pin()), &ask_scope(&sm(), &[]), NY);
     assert_eq!(out.section.summary, "Ship v0.3.15 today. Then P3.");
     assert_eq!(out.section.artifact, Some(pin()));
     assert_eq!(
@@ -87,25 +96,38 @@ fn the_section_is_the_space_managers_summary_and_one_line_per_project() {
     );
     assert!(out.asks.is_empty());
 
-    let empty = space_status(Some(&record(json!({"updatedAtMs": 1_796_306_400_000_i64}))), None, &[], NY);
+    let bare = record(json!({"updatedAtMs": 1_796_306_400_000_i64}));
+    let empty = space_status(StatusRecord::Read(&bare), None, &ask_scope(&sm(), &[]), NY);
     assert_eq!(empty.section.summary, "0 projects as of Dec 3 09:00");
 }
 
 #[test]
 fn no_record_yet_still_shows_the_section() {
-    let out = space_status(None, None, &[request("r1", "x", Some("k"), true)], NY);
+    let requests = [request("r1", "x", Some("k"), true)];
+    let out = space_status(StatusRecord::Missing, Some(pin()), &ask_scope(&sm(), &requests), NY);
     assert_eq!(out.section.summary, NO_STATUS_YET);
     assert!(out.section.project_lines.is_empty() && out.asks.is_empty() && out.section.artifact.is_none());
 }
 
 #[test]
+fn an_unreadable_record_says_so_and_keeps_its_pin() {
+    let requests = [request("r1", "x", Some("k"), true)];
+    let out = space_status(StatusRecord::Unreadable, Some(pin()), &ask_scope(&sm(), &requests), NY);
+    assert_eq!(out.section.summary, STATUS_UNREADABLE);
+    assert_ne!(out.section.summary, NO_STATUS_YET);
+    assert_eq!(out.section.artifact, Some(pin()));
+    assert!(out.section.project_lines.is_empty() && out.asks.is_empty());
+}
+
+#[test]
 fn project_lines_stop_at_the_cap_with_a_count() {
     let projects: Vec<_> = (0..25).map(|i| json!({"itemId": format!("p{i:02}"), "name": format!("P{i:02}")})).collect();
-    let out = space_status(Some(&record(json!({"updatedAtMs": 1, "projects": projects}))), None, &[], NY);
+    let many = record(json!({"updatedAtMs": 1, "projects": projects}));
+    let out = space_status(StatusRecord::Read(&many), None, &ask_scope(&sm(), &[]), NY);
     assert_eq!(out.section.project_lines.len(), MAX_PROJECT_LINES + 1);
     assert_eq!(out.section.project_lines.last().unwrap(), "+5 more");
     let long = record(json!({"updatedAtMs": 1, "summary": "s ".repeat(400), "projects": [{"itemId": "x", "name": "t".repeat(500)}]}));
-    let out = space_status(Some(&long), None, &[], NY);
+    let out = space_status(StatusRecord::Read(&long), None, &ask_scope(&sm(), &[]), NY);
     assert!(out.section.project_lines[0].chars().count() <= MAX_PROJECT_LINE_CHARS);
     assert!(out.section.summary.chars().count() <= MAX_SUMMARY_CHARS);
 }
@@ -129,7 +151,7 @@ fn asks_are_the_space_managers_asks_that_are_still_open_required_actions() {
     ];
     let mut requests = requests.to_vec();
     requests[1].created_at = 0;
-    let out = space_status(Some(&status), None, &requests, NY);
+    let out = space_status(StatusRecord::Read(&status), None, &ask_scope(&sm(), &requests), NY);
     assert_eq!(out.asks.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(), ["k", "r3"]);
     assert_eq!(out.asks[0].card.as_deref(), Some("r1"));
     assert_eq!(out.asks[0].title, "Approve the release");
@@ -148,6 +170,53 @@ fn asks_are_the_space_managers_asks_that_are_still_open_required_actions() {
     apply_space_status(&mut edition, out);
     assert_eq!(edition.asks.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(), ["k", "r3"]);
     assert!(edition.space_status.is_some());
+}
+
+#[test]
+fn asks_link_only_the_space_managers_requests_inside_the_named_project() {
+    let tree = [("pa", None), ("pa-child", Some("pa")), ("pb", None), ("pb-child", Some("pb")), ("sm-item", None)];
+    let items: Vec<mast_proto::WorkItemView> = tree
+        .iter()
+        .map(|(id, parent)| json!({"id": id, "spaceId": "sp", "parentWorkItemId": parent}))
+        .map(|v| serde_json::from_value(v).unwrap())
+        .collect();
+    let status = record(json!({
+        "updatedAtMs": 1,
+        "projects": [{"itemId": "pa", "name": "A"}, {"itemId": "pb", "name": "B"}],
+        "asks": [
+            {"title": "Other chat's key", "dedupeKey": "shared"},
+            {"title": "A only", "dedupeKey": "a-key", "project": "pa"},
+            {"title": "Own item", "dedupeKey": "own", "project": "pb"},
+            {"title": "Former holder", "dedupeKey": "former"},
+        ],
+    }));
+    let by = |mut r: UserActionRequestView, chat: &str, at: i64| {
+        r.chat_id = chat.into();
+        r.created_at = at;
+        r
+    };
+    let requests = [
+        // Older, same key, but raised by another chat: never linked.
+        by(request("x1", "pa", Some("shared"), true), "worker", 0),
+        by(request("s1", "pa", Some("shared"), true), "sm", 5),
+        // Older, same key, but under project B: never linked to an A ask.
+        by(request("x2", "pb-child", Some("a-key"), true), "sm", 0),
+        by(request("s2", "pa-child", Some("a-key"), true), "sm", 5),
+        // On the Space Manager's own item (no project): still linked.
+        by(request("s3", "sm-item", Some("own"), true), "sm", 5),
+        // A system request with the key: never linked.
+        by(request("x4", "pa", Some("former"), true), "", 0),
+        by(request("s4", "pa", Some("former"), true), "sm0", 5),
+    ];
+    let scope = AskScope { role: &sm(), items: &items, requests: &requests };
+    let out = space_status(StatusRecord::Read(&status), None, &scope, NY);
+    let cards: Vec<_> = out.asks.iter().map(|a| (a.key.as_str(), a.card.as_deref().unwrap())).collect();
+    assert_eq!(cards, [("shared", "s1"), ("a-key", "s2"), ("own", "s3"), ("former", "s4")]);
+
+    // An ask naming project A with only a project-B request is dropped.
+    let only_b = [by(request("x2", "pb-child", Some("a-key"), true), "sm", 0)];
+    let scope = AskScope { role: &sm(), items: &items, requests: &only_b };
+    assert!(space_status(StatusRecord::Read(&status), None, &scope, NY).asks.is_empty());
 }
 
 #[test]
