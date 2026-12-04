@@ -330,14 +330,14 @@ fn override_line(view: &DirectiveView, views: &[DirectiveView], options: &BlockO
     if view.weight != DirectiveWeight::Override {
         return format!("{entry} (overrides {target}; it names no instruction or lapse time, so it does not outrank one)");
     }
-    let mut line = format!("{entry} (overrides {target} {})", lapse_phrase(view));
+    let mut note = String::new();
     if let Some(DirectiveOverrides::Instruction { instruction_id }) = &view.overrides
         && let Some(winner) = override_for_instruction(views, instruction_id)
         && winner.id != view.id
     {
-        line.push_str(&format!("; {} is newer and takes precedence for it", winner.label));
+        note = format!("; {} is newer and takes precedence for it", winner.label);
     }
-    line
+    format!("{entry} (overrides {target} {}{note})", lapse_phrase(view))
 }
 
 /// Render the block for a project's set, or `None` when it has no active,

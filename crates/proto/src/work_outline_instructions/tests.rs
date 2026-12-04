@@ -439,7 +439,7 @@ fn the_ladder_is_host_owned_and_no_synced_field_changes_what_is_delivered() {
         delivered.rendered,
         format!("{stored}\n{PRECEDENCE_LADDER_GUIDANCE}")
     );
-    assert!(delivered.rendered.contains("5. History:"));
+    assert!(delivered.rendered.contains("9. History:"));
 
     // A revision pinned before the ladder: its own bytes re-render exactly,
     // and the delivered text is those bytes plus the same host block.
