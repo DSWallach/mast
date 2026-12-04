@@ -218,6 +218,24 @@ impl Store {
             run_rows(&c, &mut q, params![id, before])
         })
     }
+    /// Every run of `task_id` that belongs to `[from, to)`: a manual run by
+    /// when it was started, any other by its occurrence. Unpaginated, so a
+    /// busy day is complete. A run row is never created long before its
+    /// occurrence, which bounds the scan by `created_at`; a late catch-up run
+    /// is still found.
+    pub fn runs_belonging(&self, task_id: &str, from: i64, to: i64) -> Result<Vec<ScheduledRun>, EngineError> {
+        blocking(|| {
+            let c = self.0.lock().map_err(fail)?;
+            let mut q = c
+                .prepare(
+                    "SELECT body FROM runs WHERE task_id=?1 AND created_at>=?2-3600000 AND \
+                     (CASE WHEN json_extract(body,'$.manual') THEN created_at ELSE json_extract(body,'$.scheduledFor') END) BETWEEN ?2 AND ?3-1 \
+                     ORDER BY created_at,id",
+                )
+                .map_err(fail)?;
+            run_rows(&c, &mut q, params![task_id, from, to])
+        })
+    }
     /// Each task's newest run, which the paginated history can leave out
     /// for a task that runs rarely.
     pub fn latest_per_task(&self) -> Result<Vec<ScheduledRun>, EngineError> {
@@ -608,6 +626,34 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(store.active().unwrap().len(), 1);
         assert_eq!(store.runs(None, None).unwrap()[0].snapshot.name, "Daily");
+    }
+    #[test]
+    fn runs_belonging_returns_a_whole_busy_day_by_occurrence() {
+        const DAY: i64 = 86_400_000;
+        const TEN_MIN: i64 = 600_000;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let task = task(dir.path());
+        store.save(task.clone(), 0, "save", "inputs").unwrap();
+        // Yesterday every 10 minutes; its last occurrence ran late, the next
+        // morning.
+        for i in 0..144 {
+            let at = DAY + i * TEN_MIN;
+            let created = if i == 143 { 2 * DAY + 8 * 3_600_000 } else { at };
+            store.claim(&task, at, created, None, None).unwrap();
+        }
+        // A manual run started yesterday at noon.
+        store.claim(&task, DAY + 12 * 3_600_000, DAY + 12 * 3_600_000 + 5, Some(("manual-1", "in")), None).unwrap();
+        // This morning's runs, more than the paginated history keeps.
+        for i in 0..60 {
+            store.claim(&task, 2 * DAY + i * TEN_MIN, 2 * DAY + i * TEN_MIN, None, None).unwrap();
+        }
+        let yesterday = store.runs_belonging("task", DAY, 2 * DAY).unwrap();
+        assert_eq!(yesterday.len(), 145);
+        assert!(yesterday.iter().any(|r| r.scheduled_for == DAY + 143 * TEN_MIN));
+        assert_eq!(yesterday.iter().filter(|r| r.manual).count(), 1);
+        assert_eq!(store.runs_belonging("task", 2 * DAY, 3 * DAY).unwrap().len(), 60);
+        assert!(store.runs_belonging("other", DAY, 2 * DAY).unwrap().is_empty());
     }
     #[test]
     fn an_older_engine_rewrite_keeps_the_notion_setting() {

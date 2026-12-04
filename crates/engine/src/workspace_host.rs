@@ -271,9 +271,17 @@ struct WorkspaceHostInner {
     /// whole truth, so local writes settle into it instead of queueing
     /// forever (see `RegistryDoc::settle_pending_locally`).
     local_authority: std::sync::atomic::AtomicBool,
+    /// Whether briefing rows may be written (`briefing-v1` advertised; see
+    /// [`BRIEFING_NOT_ENABLED`]).
+    briefing_writes: std::sync::atomic::AtomicBool,
     /// Test hook: `reparent_chat_children` fails while set.
     fail_reparent: std::sync::atomic::AtomicBool,
 }
+
+/// The refusal for any briefing row write while this build does not
+/// advertise `briefing-v1`: until the edge is verified, nothing writes
+/// briefing rows, so nothing of them syncs.
+pub const BRIEFING_NOT_ENABLED: &str = "The Daily Briefing is not enabled yet.";
 
 /// "This peer is alive" callback (device id) — see `WorkspaceHost::set_peer_alive_hook`.
 pub type PeerAliveHook = Arc<dyn Fn(&str) + Send + Sync>;
@@ -573,6 +581,7 @@ impl WorkspaceHost {
                 doc_debt: Mutex::new(None),
                 approval_proposals: Default::default(),
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
+                briefing_writes: std::sync::atomic::AtomicBool::new(mast_proto::capabilities::briefing_enabled()),
                 fail_reparent: std::sync::atomic::AtomicBool::new(false),
             }),
         };
@@ -2467,6 +2476,68 @@ impl WorkspaceHost {
     /// Save a project's spec-orchestration state. `false` when unchanged.
     pub(crate) fn put_orchestration_state(&self, value: &mast_proto::OrchestrationState) -> Result<bool, String> {
         self.mutate(|doc| doc.put_orchestration_state(value).map_err(|error| error.to_string()))
+    }
+
+    // ── Daily Briefing rows (chunked; see `mast_doc::registry::briefing_rows`) ──
+
+    /// One briefing row; an error for a torn or unreadable row.
+    pub fn briefing_row<T: serde::de::DeserializeOwned>(&self, kind: &str, id: &str) -> Result<Option<T>, String> {
+        self.read(|doc| doc.briefing_row(kind, id))
+    }
+
+    /// Every live briefing row of `kind` whose index fields pass `filter`.
+    pub fn briefing_rows<T: serde::de::DeserializeOwned>(
+        &self,
+        kind: &str,
+        filter: impl Fn(&std::collections::BTreeMap<String, serde_json::Value>) -> bool,
+    ) -> Vec<(String, Result<T, String>)> {
+        self.read(|doc| doc.briefing_rows(kind, filter))
+    }
+
+    /// Ids of the live briefing rows of `kind` whose index fields pass `filter`.
+    pub fn briefing_row_ids(
+        &self,
+        kind: &str,
+        filter: impl Fn(&std::collections::BTreeMap<String, serde_json::Value>) -> bool,
+    ) -> Vec<String> {
+        self.read(|doc| doc.briefing_row_ids(kind, filter))
+    }
+
+    /// Write a briefing row. `false` when unchanged.
+    pub(crate) fn put_briefing_row<T: serde::Serialize>(
+        &self,
+        kind: &str,
+        id: &str,
+        index: std::collections::BTreeMap<String, serde_json::Value>,
+        value: &T,
+    ) -> Result<bool, String> {
+        if !self.briefing_writes_enabled() {
+            return Err(BRIEFING_NOT_ENABLED.into());
+        }
+        self.mutate(|doc| doc.put_briefing_row(kind, id, index, value).map_err(|error| error.to_string()))
+    }
+
+    /// Delete a briefing row and its parts. `false` when it was not live,
+    /// or while briefing writes are off.
+    pub(crate) fn delete_briefing_row(&self, kind: &str, id: &str) -> bool {
+        self.briefing_writes_enabled() && self.mutate(|doc| doc.delete_briefing_row(kind, id))
+    }
+
+    /// Whether this host writes briefing rows ([`BRIEFING_NOT_ENABLED`]).
+    pub fn briefing_writes_enabled(&self) -> bool {
+        self.inner.briefing_writes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Turn briefing writes on or off for this host (tests run the writer
+    /// before `briefing-v1` is advertised).
+    #[cfg(test)]
+    pub(crate) fn set_briefing_writes(&self, on: bool) {
+        self.inner.briefing_writes.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Change marker of the briefing rows.
+    pub fn briefing_generation(&self) -> u64 {
+        self.read(|doc| doc.kinds_generation(mast_proto::briefing::BRIEFING_KINDS))
     }
 
     /// Change marker of the artifact rows.

@@ -147,6 +147,46 @@ pub fn next(schedule: &TaskSchedule, after: i64) -> Result<Option<i64>, String> 
         }
     }
 }
+/// Every occurrence of `schedule` in `[start, end)` (epoch ms), oldest first,
+/// with the scheduler's own rules: cron is evaluated in the schedule's zone, a
+/// nonexistent local time is skipped and a repeated local time occurs once.
+/// Ranges longer than two days are refused (this is a per-day helper).
+pub fn occurrences_between(
+    schedule: &TaskSchedule,
+    start: i64,
+    end: i64,
+) -> Result<Vec<i64>, String> {
+    const MAX_RANGE_MS: i64 = 2 * 24 * 60 * 60_000;
+    if end <= start {
+        return Ok(Vec::new());
+    }
+    if end - start > MAX_RANGE_MS {
+        return Err("Occurrence range is longer than two days".into());
+    }
+    match schedule {
+        TaskSchedule::Once { at } => Ok((start..end).contains(at).then_some(*at).into_iter().collect()),
+        TaskSchedule::Cron {
+            expression,
+            timezone,
+        } => {
+            let cron = Cron::parse(expression, timezone)?;
+            // First whole minute at or after `start`.
+            let mut at = start.div_euclid(60_000) * 60_000;
+            if at < start {
+                at += 60_000;
+            }
+            let mut out = Vec::new();
+            while at < end {
+                if cron.matches(at) {
+                    out.push(at);
+                }
+                at += 60_000;
+            }
+            Ok(out)
+        }
+    }
+}
+
 pub fn latest_due(
     schedule: &TaskSchedule,
     first: i64,
@@ -209,6 +249,27 @@ mod tests {
             next(&schedule("30 1 * * *"), ms("2026-11-01T05:30:00Z")).unwrap(),
             Some(ms("2026-11-02T06:30:00Z"))
         );
+    }
+    #[test]
+    fn occurrences_in_a_range() {
+        let day = (ms("2026-12-03T05:00:00Z"), ms("2026-12-04T05:00:00Z"));
+        assert_eq!(
+            occurrences_between(&schedule("*/30 9-17 * * 1-5"), day.0, day.1).unwrap().len(),
+            18
+        );
+        // Spring forward: 02:30 does not exist on 8 March in New York.
+        let spring = (ms("2026-03-08T05:00:00Z"), ms("2026-03-09T04:00:00Z"));
+        assert!(occurrences_between(&schedule("30 2 * * *"), spring.0, spring.1).unwrap().is_empty());
+        // Fall back: 01:30 happens twice on 1 November and runs once.
+        let fall = (ms("2026-11-01T04:00:00Z"), ms("2026-11-02T05:00:00Z"));
+        assert_eq!(
+            occurrences_between(&schedule("30 1 * * *"), fall.0, fall.1).unwrap(),
+            vec![ms("2026-11-01T05:30:00Z")]
+        );
+        let once = TaskSchedule::Once { at: ms("2026-12-03T19:00:00Z") };
+        assert_eq!(occurrences_between(&once, day.0, day.1).unwrap().len(), 1);
+        assert!(occurrences_between(&once, day.1, day.1 + 1000).unwrap().is_empty());
+        assert!(occurrences_between(&once, 0, ms("2026-12-03T00:00:00Z")).is_err());
     }
     #[test]
     fn coalesces() {
