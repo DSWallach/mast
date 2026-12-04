@@ -246,6 +246,40 @@ fn session_ended(status: Option<mast_proto::SessionStatus>, ran: bool, stalled: 
     }
 }
 
+impl EngineRpc {
+    /// The decision model's placements for a run's clauses: empty unless
+    /// import classification is in `suggest` mode, and never later than
+    /// [`crate::decision_suggestions::IMPORT_DEADLINE`].
+    async fn import_classification_hints(
+        &self,
+        fresh: &[agents_files::Clause],
+        now: i64,
+    ) -> crate::decision_suggestions::ClassificationHints {
+        use mast_proto::decision_suggestions::{DecisionSuggestionFeature, DecisionSuggestionMode};
+        let suggestions = crate::decision_suggestions::shared(&self.workspace.store_root());
+        let inputs = agents_files::classification_inputs(fresh);
+        match suggestions.mode(DecisionSuggestionFeature::ImportClassification) {
+            DecisionSuggestionMode::Suggest if !inputs.is_empty() => {
+                // Spawned, so answers that arrive after the deadline are still
+                // logged (and shown on the proposals).
+                let task = tokio::spawn(async move { suggestions.classify_clauses(&inputs, now).await });
+                tokio::time::timeout(crate::decision_suggestions::IMPORT_DEADLINE, task)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            }
+            DecisionSuggestionMode::Shadow if !inputs.is_empty() => {
+                tokio::spawn(async move {
+                    suggestions.classify_clauses(&inputs, now).await;
+                });
+                Default::default()
+            }
+            _ => Default::default(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,39 +323,5 @@ mod tests {
         assert!(!session_ended(Some(SessionStatus::Working), false, true));
         assert!(!session_ended(Some(SessionStatus::AwaitingInput), true, true));
         assert!(session_ended(Some(SessionStatus::Errored), false, false));
-    }
-}
-
-impl EngineRpc {
-    /// The decision model's placements for a run's clauses: empty unless
-    /// import classification is in `suggest` mode, and never later than
-    /// [`crate::decision_suggestions::IMPORT_DEADLINE`].
-    async fn import_classification_hints(
-        &self,
-        fresh: &[agents_files::Clause],
-        now: i64,
-    ) -> crate::decision_suggestions::ClassificationHints {
-        use mast_proto::decision_suggestions::{DecisionSuggestionFeature, DecisionSuggestionMode};
-        let suggestions = crate::decision_suggestions::shared(&self.workspace.store_root());
-        let inputs = agents_files::classification_inputs(fresh);
-        match suggestions.mode(DecisionSuggestionFeature::ImportClassification) {
-            DecisionSuggestionMode::Suggest if !inputs.is_empty() => {
-                // Spawned, so answers that arrive after the deadline are still
-                // logged (and shown on the proposals).
-                let task = tokio::spawn(async move { suggestions.classify_clauses(&inputs, now).await });
-                tokio::time::timeout(crate::decision_suggestions::IMPORT_DEADLINE, task)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default()
-            }
-            DecisionSuggestionMode::Shadow if !inputs.is_empty() => {
-                tokio::spawn(async move {
-                    suggestions.classify_clauses(&inputs, now).await;
-                });
-                Default::default()
-            }
-            _ => Default::default(),
-        }
     }
 }
