@@ -639,10 +639,11 @@ fn a_rail_question_row_scrolls_to_its_card_and_focuses_the_document(cx: &mut Tes
         })
         .expect("card")
     };
-    for id in ["Q-2", "Q-1"] {
-        let row = vcx
-            .debug_bounds(&format!("artifact-rail-question-{id}"))
-            .expect("rail row");
+    for (id, selector) in [
+        ("Q-2", "artifact-rail-question-Q-2"),
+        ("Q-1", "artifact-rail-question-Q-1"),
+    ] {
+        let row = vcx.debug_bounds(selector).expect("rail row");
         vcx.simulate_click(row.center(), gpui::Modifiers::default());
         settle(vcx);
         assert_eq!(top_block(&tab, vcx), card(vcx, id), "{id}: its card is at the top");
