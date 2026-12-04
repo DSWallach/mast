@@ -3168,7 +3168,7 @@ impl Shell {
         }));
     }
 
-    fn archive_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn archive_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {
         self.set_chat_archived(chat_id, true, cx);
     }
 
@@ -3457,7 +3457,12 @@ impl Shell {
         true
     }
 
-    fn set_chat_pinned(&mut self, chat_id: String, pinned: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_chat_pinned(
+        &mut self,
+        chat_id: String,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) {
         // A native scheduled run pins its task, so every menu and shortcut that
         // pins a chat keeps those runs out of Pinned.
         if let Some(task) = self.scheduled_task_of_chat(&chat_id, cx) {
