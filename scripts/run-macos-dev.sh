@@ -7,7 +7,6 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 command -v cargo >/dev/null 2>&1 || PATH="$HOME/.cargo/bin:$PATH"
-VERSION="$(grep -m1 '^version' "$ROOT/Cargo.toml" | sed 's/.*"\(.*\)".*/\1/')"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 DEV_ROOT="$TARGET_DIR/macos-dev"
 APP="$DEV_ROOT/Mast Dev.app"
@@ -26,7 +25,9 @@ cargo build -p mast
 
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources" "$DATA_DIR"
 install -m 755 "$TARGET_DIR/debug/mast" "$CONTENTS/MacOS/mast"
-sed "s/__VERSION__/$VERSION/g" "$ROOT/dist/macos/Info-dev.plist" >"$CONTENTS/Info.plist"
+cp "$ROOT/dist/macos/Info-dev.plist" "$CONTENTS/Info.plist"
+python3 "$ROOT/scripts/macos-bundle-version.py" "$CONTENTS/Info.plist"
+python3 "$ROOT/scripts/macos-bundle-version.py" --check "$CONTENTS/Info.plist"
 plutil -replace LSEnvironment.MAST_DATA_DIR -string "$DATA_DIR" "$CONTENTS/Info.plist"
 plutil -replace LSEnvironment.MAST_IPC_PORT -string "$IPC_PORT" "$CONTENTS/Info.plist"
 
