@@ -270,6 +270,17 @@ impl ScheduledTasks {
                 .unwrap_or_default()
         }
     }
+    /// Every live task, read without holding the scheduler, for the
+    /// hand-off packet's queue section.
+    pub(crate) fn tasks_reader(&self) -> impl Fn() -> Vec<mast_proto::ScheduledTask> + Send + Sync + 'static {
+        let store = self.0.store.clone();
+        move || {
+            store
+                .tasks()
+                .map(|tasks| tasks.into_iter().filter(|task| !task.deleted).collect())
+                .unwrap_or_default()
+        }
+    }
     pub fn briefing_index_reader(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let store = self.0.store.clone();
         move || store.briefing_index().unwrap_or(false)

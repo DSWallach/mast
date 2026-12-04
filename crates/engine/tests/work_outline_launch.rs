@@ -2088,7 +2088,7 @@ async fn manager_context_threshold_starts_successor_with_project_status() {
     // successor yet. Then move the wake clock past the window instead of sleeping the
     // real 120 s and evaluate the successor. The hook exists only in debug builds and the
     // shift lasts for the rest of the test.
-    assert!(!rig.mock.turns().iter().any(|turn| turn.prompt.contains("pending handoff wake")),
+    assert!(!rig.mock.turns().iter().any(|turn| outside_packet(&turn.prompt).contains("pending handoff wake")),
         "the transferred wake must stay held until the wake window elapses");
     const PAST_THE_WINDOW_MS: i64 = WAKE_WINDOW_MS + 1_000;
     rig.core.orchestrator_wakes.test_advance_clock(PAST_THE_WINDOW_MS);
@@ -2637,7 +2637,7 @@ async fn manager_hand_off_waits_for_a_message_steered_into_its_live_turn() {
     assert_eq!(turns[steered].run_index, turns[live].run_index, "the steered message ran on the Manager's own run");
     assert_ne!(turns[steered].run_index, turns[successor_turn].run_index);
     settle(&rig, &successor).await;
-    assert_eq!(rig.mock.turns().iter().filter(|turn| turn.prompt.contains("Steered mid-turn")).count(), 1);
+    assert_eq!(rig.mock.turns().iter().filter(|turn| outside_packet(&turn.prompt).contains("Steered mid-turn")).count(), 1);
     assert!(rig.core.doc_host.open(&source).unwrap().doc().read_queue().unwrap().is_empty());
     rig.core.shutdown().await;
 }
@@ -2682,7 +2682,7 @@ async fn message_sent_after_the_hand_off_intent_is_saved_runs_once() {
     settle(&rig, &successor).await;
     wait_for(|| rig.core.doc_host.open(&source).unwrap().doc().read_queue().unwrap().is_empty(), "the source queue to empty").await;
     let turns = rig.mock.turns();
-    assert_eq!(turns.iter().filter(|turn| turn.prompt.contains("Sent after the intent")).count(), 1, "{turns:?}");
+    assert_eq!(turns.iter().filter(|turn| outside_packet(&turn.prompt).contains("Sent after the intent")).count(), 1, "{turns:?}");
     assert_eq!(turns.iter().filter(|turn| turn.prompt.contains("checkpoint evidence")).count(), 1);
     rig.core.shutdown().await;
 }
@@ -2790,15 +2790,16 @@ async fn automatic_handoff_resumes_frozen_intent_after_transfer_and_restart() {
         "the original successor's first harness start").await;
     let successors = mock.turns().into_iter().filter(|turn| turn.prompt.contains("coordinator hand-off")).collect::<Vec<_>>();
     assert_eq!(successors.len(), 1);
-    assert!(successors[0].prompt.contains("Original worker title"));
-    assert!(!successors[0].prompt.contains("Later worker title"));
-    assert!(!successors[0].prompt.contains(later_turn));
+    let frozen = outside_packet(&successors[0].prompt);
+    assert!(frozen.contains("Original worker title"));
+    assert!(!frozen.contains("Later worker title"));
+    assert!(!frozen.contains(later_turn));
     let tokens = restarted.sessions.agent_tokens();
     assert_eq!(tokens.admin().live(&source), Some(intervening_grant));
     assert!(tokens.admin().live(&pending.to_chat_id).is_none());
     assert!(restarted.workspace.chat(&source).unwrap().unwrap().archived);
     assert_eq!(mock.turns().len(), starts_before + 1);
-    assert!(mock.turns().iter().all(|turn| !turn.prompt.contains(report_text)));
+    assert!(mock.turns().iter().all(|turn| !outside_packet(&turn.prompt).contains(report_text)));
     mock.hold_matching(None);
     mock.release();
     wait_for(|| restarted.sessions.session_status(&pending.to_chat_id).is_some_and(|status|
@@ -4755,7 +4756,20 @@ fn queue_ids(core: &EngineCore, chat: &str) -> Vec<String> {
 }
 
 fn mock_turns_with(mock: &InstructionMockHarness, text: &str) -> usize {
-    mock.turns().iter().filter(|turn| turn.prompt.contains(text)).count()
+    mock.turns().iter().filter(|turn| outside_packet(&turn.prompt).contains(text)).count()
+}
+
+/// A prompt without its hand-off packet. The packet quotes the user's recent
+/// messages, worker titles and held reports as history, so a check that a
+/// message or report ran once must look past it.
+fn outside_packet(prompt: &str) -> String {
+    match prompt.find("## Hand-off packet") {
+        Some(start) => {
+            let end = prompt.find("## Predecessor's brief").unwrap_or(prompt.len());
+            format!("{}{}", &prompt[..start], &prompt[end..])
+        }
+        None => prompt.to_owned(),
+    }
 }
 
 /// Runs the mock was asked to start, including ones that failed before their turn began.

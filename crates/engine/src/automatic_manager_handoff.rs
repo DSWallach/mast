@@ -771,16 +771,25 @@ pub(crate) fn manager_prompt(
     if let Some(ledger) = ledger {
         let ledger = ledger.ledger(project);
         let digest = crate::living_docs::build_doc_ledger_summary(Default::default(), &ledger.rows, None);
+        let mut current = Vec::new();
         if !digest.summary.pending_rows.is_empty() {
-            prompt.push_str("\n\n");
-            prompt.push_str(&crate::living_docs::render_handoff_section(&digest.summary));
+            current.push(crate::living_docs::render_handoff_section(&digest.summary));
         }
         let pointer = format!(".mast/artifacts/{project}/project-memory.md");
         if let Some(section) =
             crate::living_docs::dreaming::render_dream_section(ledger.last_dream.as_ref(), &pointer)
         {
+            current.push(section);
+        }
+        // Mast's own records, not the predecessor's words: under a heading
+        // the hand-off packet keeps outside the brief.
+        if !current.is_empty() {
             prompt.push_str("\n\n");
-            prompt.push_str(&section);
+            prompt.push_str(crate::handoff_packet::LEDGER_HEADING);
+            for section in current {
+                prompt.push_str("\n\n");
+                prompt.push_str(&section);
+            }
         }
     }
     prompt

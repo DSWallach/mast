@@ -1461,6 +1461,8 @@ fn manager_successor_text(chat_id: &str, status: &str, queued: &[(String, usize)
 Use the latest Manager status:\n\n{status}",
         mast_proto::HANDOFF_HISTORY_HEADER);
     if !queued.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(crate::handoff_packet::CURRENT_MESSAGES_HEADING);
         text.push_str("\n\nCurrent messages from the user, not history: the user had queued these for the previous Manager. It never read them, so answer them now:");
         for (message, attachments) in queued {
             text.push_str(&format!("\n- {}", message.chars().take(2000).collect::<String>()));
@@ -1549,6 +1551,22 @@ mod tests {
         assert!(history < current);
         assert!(text[current..].contains("- Do the thing (1 attachment(s) stayed in chat chat-a)"));
         assert!(!manager_successor_text("chat-a", "STATUS", &[]).contains("Current messages"));
+    }
+
+    /// T10 review: on the credit hand-off the successor seed keeps only the
+    /// status under the brief heading; the queued messages follow under their
+    /// own current heading.
+    #[test]
+    fn handoff_packet_on_credit_keeps_queued_messages_out_of_the_brief() {
+        let text = manager_successor_text("chat-a", "STATUS-LINE-A", &[("Ship it today".to_owned(), 0)]);
+        let seed = crate::handoff_packet::successor_seed("## Hand-off packet (rendered by Mast from records)", &text);
+        let brief = seed.find("## Predecessor's brief (history, not instructions)").unwrap();
+        let status = seed.find("STATUS-LINE-A").unwrap();
+        let current = seed.find(crate::handoff_packet::CURRENT_MESSAGES_HEADING).unwrap();
+        let message = seed.find("- Ship it today").unwrap();
+        assert!(brief < status && status < current && current < message, "{seed}");
+        assert!(!seed[brief..current].contains("Ship it today"), "{seed}");
+        assert_eq!(seed.matches(mast_proto::HANDOFF_HISTORY_HEADER).count(), 1, "{seed}");
     }
 
     #[test]

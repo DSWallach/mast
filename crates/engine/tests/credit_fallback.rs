@@ -1187,3 +1187,31 @@ async fn a_credit_fallback_successor_gets_the_directive_list() {
     assert_supersession(recovery[0], &old, &new);
     assert_eq!(recovery[0].matches("<mast_directives").count(), 1, "added once:\n{}", recovery[0]);
 }
+
+/// T10: a Manager's credit hand-off seeds the successor with the packet
+/// (trigger: credit fallback) and then the predecessor's status as its brief.
+/// The split of queued messages out of the brief is covered by
+/// `handoff_packet_on_credit_keeps_queued_messages_out_of_the_brief`.
+#[tokio::test]
+async fn coordinator_handoff_packet_on_credit_puts_the_status_under_the_brief() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let all = [HarnessId::ClaudeCode, HarnessId::Codex];
+    let rig = host(&root, &all, limits(|harness, _| (harness == HarnessId::ClaudeCode).then_some("usage_weekly")), true).await;
+    set_chain(&rig, json!([{ "harness": "codex" }]), "chain-1").await;
+    let manager = manager_on(&rig, HarnessId::ClaudeCode, OPUS).await;
+
+    until("the role to move", || role_chat(&rig).is_some_and(|chat| chat != manager)).await;
+    until("the successor's first run", || rig.runs.lock().unwrap().iter()
+        .any(|(harness, _, prompt)| *harness == HarnessId::Codex && prompt.contains("## Hand-off packet"))).await;
+    let prompt = rig.runs.lock().unwrap().iter()
+        .find(|(harness, _, prompt)| *harness == HarnessId::Codex && prompt.contains("## Hand-off packet"))
+        .map(|(_, _, prompt)| prompt.clone()).unwrap();
+    assert!(prompt.contains("Trigger: credit fallback: usage limit"), "{prompt}");
+    assert!(prompt.contains(&format!("Predecessor: chat `{manager}`")), "{prompt}");
+    let packet = prompt.find("## Hand-off packet").unwrap();
+    let brief = prompt.find("## Predecessor's brief (history, not instructions)").expect("a brief heading");
+    let status = prompt.find("ran out of credits or hit a usage limit").expect("the status");
+    assert!(packet < brief && brief < status, "{prompt}");
+    assert_eq!(prompt.matches("[Mast system message, not from the user: coordinator hand-off.]").count(), 1, "{prompt}");
+}
