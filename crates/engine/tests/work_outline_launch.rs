@@ -10836,7 +10836,9 @@ async fn chat_mid_turn(rig: &Rig, name: &str) -> String {
     let busy = format!("{name}-busy");
     rig.mock.hold_matching(Some(&busy));
     continue_chat(rig, &chat, &busy, &busy).await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&chat), "the turn to start").await;
+    // The harness has the prompt too: a stop that beats it on a loaded host
+    // would end a turn the mock never saw.
+    wait_for(|| rig.core.sessions.turn_in_flight(&chat) && mock_turns_with(&rig.mock, &busy) == 1, "the turn to start").await;
     chat
 }
 
