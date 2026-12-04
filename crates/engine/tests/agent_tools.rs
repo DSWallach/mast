@@ -9068,7 +9068,9 @@ async fn delayed_old_session_closure_cannot_settle_a_newly_dispatched_reminder()
     tracker.set_test_hook(Some(Arc::new(move |event, chat| {
         if event == "close" && chat == CHAT {
             hook_entered.store(true, Ordering::SeqCst);
-            resume_rx.lock().unwrap().recv().unwrap();
+            // A failed assertion drops the sender: let the closure go on, so
+            // the test reports that failure instead of aborting the binary.
+            let _ = resume_rx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
         } else if event == "closed" && chat == CHAT {
             hook_completed.store(true, Ordering::SeqCst);
         }
@@ -9079,7 +9081,9 @@ async fn delayed_old_session_closure_cannot_settle_a_newly_dispatched_reminder()
     let id = tracker.reserve_reminder(CHAT);
     rig.core.doc_host.queue_message_with_id(CHAT, &id, "reminder", Vec::new(), true).await.unwrap();
     wait_for(|| tracker.delivered_reminder(CHAT).as_deref() == Some(id.as_str()), "new run to confirm reminder").await;
-    assert_eq!(rig.harness.spawns.lock().unwrap().len(), 2);
+    // The run confirms the reminder when it registers, before the harness
+    // records its spawn.
+    wait_for(|| rig.harness.spawns.lock().unwrap().len() == 2, "the new run's spawn").await;
     resume_tx.send(()).unwrap();
     wait_for(|| completed.load(Ordering::SeqCst), "old closure report to finish").await;
     tracker.set_test_hook(None);

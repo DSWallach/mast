@@ -12,4 +12,5 @@
   - Test fixes:
     - Rigs: the work_outline_launch, quota_probes and agent_tools rigs now wait for the chat, the turn, the hold or the live feed they then read, instead of assuming the order things happen in.
     - The run_command limit test gates its commands on files instead of `sleep`.
+    - The delayed old-session closure reminder test waits for the new run's spawn, which the harness records after the run confirms the reminder. Its hook no longer panics when a failed assertion drops the sender, so a failure is reported instead of aborting the test binary.
     - Tests that hold a turn now wait until the harness has its prompt, not only until the chat shows a turn in flight. A chat shows the turn before the harness gets the prompt. In that gap, held notes were delivered with the work, and a hold released early carried over to the next turn.
