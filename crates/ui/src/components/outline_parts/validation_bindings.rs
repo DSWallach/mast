@@ -505,8 +505,8 @@ pub fn outline_required_info(selector: String) -> Div {
 }
 
 /// One option of a Choose request: number, label, its consequence and, for
-/// the agent's pick, a badge and a primary Choose button. The caller adds the
-/// click handler; the inner button only styles the click the card receives.
+/// the agent's pick, a vertically centred Recommended badge. The whole card
+/// is the click target; the caller adds the handler.
 pub fn outline_option_card(
     id: SharedString,
     number: usize,
@@ -572,28 +572,19 @@ pub fn outline_option_card(
                 }),
         )
         .when(recommended, |el| {
+            let selector = format!("{id}-recommended");
             el.child(
                 div()
+                    .debug_selector(move || selector.clone())
                     .flex_none()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .px(px(5.0 * scale))
-                            .rounded(px(theme.ui_style.tokens.chip_radius.unwrap_or(4.0)))
-                            .border_1()
-                            .border_color(theme.accent)
-                            .text_size(crate::typography::ui_rems(10.0 + super::layout_type_adjustment(theme)))
-                            .text_color(theme.accent)
-                            .child("Recommended"),
-                    )
-                    .child({
-                        let selector = format!("{id}-choose");
-                        outline_action_button(SharedString::from(selector.clone()), "Choose", enabled, true, theme)
-                            .debug_selector(move || selector.clone())
-                    }),
+                    .self_center()
+                    .px(px(5.0 * scale))
+                    .rounded(px(theme.ui_style.tokens.chip_radius.unwrap_or(4.0)))
+                    .border_1()
+                    .border_color(theme.accent)
+                    .text_size(crate::typography::ui_rems(10.0 + super::layout_type_adjustment(theme)))
+                    .text_color(theme.accent)
+                    .child("Recommended"),
             )
         })
 }

@@ -4501,8 +4501,9 @@ fn required_action_options_render_as_cards_with_one_recommended(cx: &mut TestApp
     assert!(has(vcx, "required-actions-info-cards"), "Details shows its note");
     assert!(has(vcx, "required-actions-option-cards-0"));
     assert!(has(vcx, "required-actions-option-cards-1"));
-    assert!(has(vcx, "required-actions-option-cards-1-choose"));
-    assert!(!has(vcx, "required-actions-option-cards-0-choose"), "only the pick gets the primary button");
+    assert!(has(vcx, "required-actions-option-cards-1-recommended"));
+    assert!(!has(vcx, "required-actions-option-cards-0-recommended"), "only the pick gets the badge");
+    assert!(!has(vcx, "required-actions-option-cards-1-choose"), "no separate Choose pill: the card is the button");
 }
 
 /// One assistant turn of spawn chips, `(id, status)` each.

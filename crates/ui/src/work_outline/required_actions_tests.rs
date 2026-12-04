@@ -1458,7 +1458,7 @@ fn recommended_choice_button_relays_and_resolves_once(cx: &mut gpui::TestAppCont
     }];
     let (overview, calls, vcx) = m4_overview(cx, dir.path(), snapshot, reply_started);
     let list = open_global(&overview, vcx);
-    click(vcx, format!("required-actions-option-{}-0-choose", m4::R_UI));
+    click(vcx, format!("required-actions-option-{}-0", m4::R_UI));
     vcx.run_until_parked();
     assert_eq!(sends(&calls).len(), 1);
     assert!(sends(&calls)[0]["prompt"]["text"].as_str().unwrap().contains("Palette B"));
