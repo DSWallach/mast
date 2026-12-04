@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use super::*;
 use crate::registry::tests::{chat, server_round, space};
 use mast_proto::user_config::{CreateUserInstructionParams, UpdateUserInstructionParams};
-use mast_proto::work_outline::{AssignChatToWorkItemParams, CreateWorkItemParams};
+use mast_proto::work_outline::{
+    AssignChatToWorkItemParams, CreateWorkItemParams, RemoveChatFromWorkItemParams,
+};
 use mast_proto::work_outline_instructions::{
     INSTRUCTION_ENVELOPE_VERSION_MAST_GLOBAL, InstructionApplicationReason, InstructionSourceKind,
     MAST_GLOBAL_SCOPE_TITLE, mast_global_limits, verify_revision_body,
@@ -158,6 +160,34 @@ fn body(doc: &RegistryDoc, revision: &str) -> mast_proto::InstructionRevisionBod
     doc.instruction_revision(revision).unwrap().body
 }
 
+/// The refresh as the engine runs it (`refresh_instruction_revision`, for a
+/// send or a Mast-global push): follow a `Needed` answer for chat `c1` into a
+/// revision on its base and apply it at the next Turn. `None` when nothing is
+/// needed.
+fn refresh(doc: &mut RegistryDoc, op: &str) -> Option<String> {
+    let DirectiveRefresh::Needed { work_item_id, base_revision_id, role, .. } =
+        doc.directive_refresh("c1", NOW, true)
+    else {
+        return None;
+    };
+    let id = apply(
+        doc,
+        WorkOutlineMutation::CreateInstructionRevision(CreateInstructionRevisionParams {
+            work_item_id,
+            operation_id: op.into(),
+            role,
+            base_revision_id: Some(base_revision_id),
+            directives: true,
+            mast_global: true,
+        }),
+    )
+    .unwrap()
+    .revision_id
+    .unwrap();
+    select(doc, &format!("{op}-apply"), &id);
+    Some(id)
+}
+
 #[test]
 fn effective_instructions_put_mast_global_first_then_space_root_then_items() {
     let (mut doc, a, b) = fixture("dev-a", "dev-a");
@@ -249,15 +279,89 @@ fn instruction_revision_of_a_chat_on_device_b_changes_after_a_mast_global_edit_o
     };
     assert!(mast_global_changed);
     assert_eq!(base_revision_id, first);
-    let second = revision(&mut b_doc, "r-2", &item_b, Some(&base_revision_id), true).unwrap();
+    let second = refresh(&mut b_doc, "r-2").expect("a new revision for the chat on B");
+    assert_eq!(b_doc.selected_instruction_revision("c1").unwrap().revision_id, second);
     let (old, new) = (body(&b_doc, &first), body(&b_doc, &second));
     assert_ne!(new.envelope_sha256, old.envelope_sha256);
     assert_ne!(new.hash, old.hash);
     assert_eq!(mast_global_key, Some(mast_proto::mast_global_content_key(&new.entries)));
     let texts: Vec<_> = new.entries.iter().map(|e| e.text.as_str()).collect();
     assert_eq!(texts, ["Prefer small commits.", "Never push to the fedora remote."]);
-    select(&mut b_doc, "s-2", &second);
     assert_eq!(b_doc.directive_refresh("c1", NOW, true), DirectiveRefresh::NotNeeded);
+    assert_eq!(refresh(&mut b_doc, "r-3"), None);
+}
+
+#[test]
+fn instruction_revision_mast_global_reaches_a_chat_with_no_selected_revision() {
+    let (mut doc, _, b) = fixture("dev-a", "dev-a");
+    instruct(&mut doc, "i-b", Some(&b), "Item B rule");
+    // No Mast-global instructions: an unpinned chat stays as it was.
+    assert_eq!(doc.directive_refresh("c1", NOW, true), DirectiveRefresh::NotNeeded);
+    global(&mut doc, "g-1", "Prefer small commits.").unwrap();
+    // An older host is never asked.
+    assert_eq!(doc.directive_refresh("c1", NOW, false), DirectiveRefresh::NotNeeded);
+    let DirectiveRefresh::Needed { base_revision_id, work_item_id, mast_global_changed, .. } =
+        doc.directive_refresh("c1", NOW, true)
+    else {
+        panic!("the unpinned chat gets the Mast-global list");
+    };
+    assert!(mast_global_changed);
+    assert_eq!((base_revision_id.as_str(), work_item_id.as_str()), ("", b.as_str()));
+    let first = refresh(&mut doc, "r-1").unwrap();
+    // An empty base: the Mast-global entries, none of the item's unapplied text.
+    let texts: Vec<_> = body(&doc, &first).entries.iter().map(|e| e.text.clone()).collect();
+    assert_eq!(texts, ["Prefer small commits."]);
+    assert_eq!(refresh(&mut doc, "r-2"), None);
+}
+
+#[test]
+fn instruction_revision_mast_global_reaches_a_chat_with_no_assignment() {
+    let (mut doc, _, b) = fixture("dev-a", "dev-a");
+    instruct(&mut doc, "i-b", Some(&b), "Item B rule");
+    let first = revision(&mut doc, "r-1", &b, None, true).unwrap();
+    select(&mut doc, "s-1", &first);
+    apply(
+        &mut doc,
+        WorkOutlineMutation::RemoveChatFromWorkItem(RemoveChatFromWorkItemParams {
+            chat_id: "c1".into(),
+            operation_id: "op-unassign".into(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(doc.directive_refresh("c1", NOW, true), DirectiveRefresh::NotNeeded);
+    global(&mut doc, "g-1", "Prefer small commits.").unwrap();
+    // The selected revision's item stands in for the missing assignment.
+    let second = refresh(&mut doc, "r-2").expect("the unassigned chat gets the Mast-global list");
+    assert_eq!(doc.instruction_revision(&second).unwrap().work_item_id, b);
+    let texts: Vec<_> = body(&doc, &second).entries.iter().map(|e| e.text.clone()).collect();
+    assert_eq!(texts, ["Prefer small commits.", "Item B rule"]);
+    assert_eq!(refresh(&mut doc, "r-3"), None);
+}
+
+#[test]
+fn instruction_revision_mast_global_clamped_by_the_body_cap_is_refreshed_once() {
+    // A Space envelope near the body cap and an in-budget Mast-global list
+    // that does not all fit: the refresh never fails, leaves trailing
+    // Mast-global entries out with a warning, and is not repeated on every
+    // send.
+    let (mut doc, _, b) = fixture("dev-a", "dev-a");
+    for n in 0..8 {
+        instruct(&mut doc, &format!("i-{n}"), None, &"s".repeat(1_100));
+    }
+    let first = revision(&mut doc, "r-1", &b, None, true).unwrap();
+    select(&mut doc, "s-1", &first);
+    for n in 0..4 {
+        global(&mut doc, &format!("g-{n}"), &"g".repeat(1_000)).unwrap();
+    }
+    let second = refresh(&mut doc, "r-2").expect("a clamped revision, not a failure");
+    let new = body(&doc, &second);
+    assert_eq!(verify_revision_body(&new), Ok(()));
+    let kept = new.entries.iter().filter(|e| e.source_kind == InstructionSourceKind::MastGlobal).count();
+    assert!(kept > 0 && kept < 4, "{kept}");
+    assert_eq!(new.entries.len() - kept, 8, "every Space entry stays");
+    assert!(new.mast_global_warning.as_deref().is_some_and(|w| w.contains("revision size limit")));
+    assert_eq!(doc.directive_refresh("c1", NOW, true), DirectiveRefresh::NotNeeded);
+    assert_eq!(refresh(&mut doc, "r-3"), None);
 }
 
 #[test]
@@ -402,7 +506,8 @@ fn instruction_revision_mast_global_merged_over_budget_is_clamped_never_failing(
     for i in 0..9 {
         global(&mut a_doc, &format!("g-a{i}"), &format!("A rule {i}.")).unwrap();
     }
-    assert_eq!(a_doc.user_instructions(false).len(), 9);
+    // A has its 9 and B's first; B has its 9: each within the budget.
+    assert_eq!(a_doc.user_instructions(false).len(), 10);
     assert_eq!(b_doc.user_instructions(false).len(), 9);
     server_round(&mut server, &mut seq, &mut [&mut a_doc, &mut b_doc]);
     assert_eq!(b_doc.user_instructions(false).len(), 18);
@@ -417,12 +522,11 @@ fn instruction_revision_mast_global_merged_over_budget_is_clamped_never_failing(
     assert!(warning.contains("The last 2 instructions"), "{warning}");
 
     // The running chat's refresh and a new launch both succeed.
-    let DirectiveRefresh::Needed { base_revision_id, mast_global_key, .. } =
-        b_doc.directive_refresh("c1", NOW, true)
+    let DirectiveRefresh::Needed { mast_global_key, .. } = b_doc.directive_refresh("c1", NOW, true)
     else {
         panic!("the merged list is new to the running chat");
     };
-    let refreshed = revision(&mut b_doc, "r-2", &item_b, Some(&base_revision_id), true).unwrap();
+    let refreshed = refresh(&mut b_doc, "r-2").expect("refreshed, not failed");
     let refreshed_body = body(&b_doc, &refreshed);
     assert_eq!(verify_revision_body(&refreshed_body), Ok(()));
     assert_eq!(refreshed_body.mast_global_warning.as_deref(), Some(warning.as_str()));
@@ -438,7 +542,6 @@ fn instruction_revision_mast_global_merged_over_budget_is_clamped_never_failing(
     let launch = revision(&mut b_doc, "r-3", &item_b, None, true).unwrap();
     assert_eq!(body(&b_doc, &launch).entries, refreshed_body.entries);
     // Once applied, the chat is not refreshed again on every send.
-    select(&mut b_doc, "s-2", &refreshed);
     assert_eq!(b_doc.directive_refresh("c1", NOW, true), DirectiveRefresh::NotNeeded);
 
     // Writes that grow the list stay refused; archiving one passes.

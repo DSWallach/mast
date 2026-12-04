@@ -12215,3 +12215,66 @@ async fn a_marker_word_in_the_last_user_message_nudges_a_manager_once() {
     assert_eq!(directive_update_turns(&rig, "directive check]"), 1);
     rig.core.shutdown().await;
 }
+
+/// D-85: a Mast-global row arriving from another device gives a running chat a
+/// new revision through the engine's push, before the chat sends anything, and
+/// the next Turn carries it.
+#[tokio::test(flavor = "multi_thread")]
+async fn instruction_revision_mast_global_edit_from_another_device_is_pushed_to_a_running_chat() {
+    let rig = rig().await;
+    let chat = launch(&rig, &params(&rig, "op-mg-push", "launch mast global"))
+        .await
+        .expect("launch")
+        .chat_id;
+    settle(&rig, &chat).await;
+    let before = rig.core.workspace.selected_instruction_revision(&chat).expect("launched with a revision");
+    // The row as it arrives once another device's write syncs.
+    let peer = mast_proto::WorkOutlineActor {
+        kind: mast_proto::WorkOutlineActorKind::User,
+        device_id: "peer-device".into(),
+        chat_id: None,
+        message_id: None,
+    };
+    rig.core
+        .workspace
+        .create_user_instruction(
+            &mast_proto::user_config::CreateUserInstructionParams {
+                operation_id: "op-mg-row".into(),
+                text: "Prefer small commits.".into(),
+                before_id: None,
+                source: None,
+            },
+            &peer,
+        )
+        .unwrap();
+    // The engine's loop runs this pass on every registry change; running it
+    // here too is idempotent.
+    rig.core.doc_host.push_mast_global_revisions_for_test();
+    wait_for(
+        || rig.core.workspace.selected_instruction_revision(&chat).is_some_and(|pin| pin.revision_id != before.revision_id),
+        "the pushed revision",
+    )
+    .await;
+    let after = rig.core.workspace.selected_instruction_revision(&chat).unwrap();
+    assert_ne!(after.revision_hash, before.revision_hash);
+    let body = rig.core.workspace.instruction_revision(&after.revision_id).unwrap().body;
+    assert_eq!(body.envelope_version, mast_proto::INSTRUCTION_ENVELOPE_VERSION_MAST_GLOBAL);
+    assert_eq!(body.entries[0].text, "Prefer small commits.");
+    // Nothing new: another pass makes nothing.
+    assert!(rig.core.doc_host.push_mast_global_revisions_for_test().is_empty());
+    // The next Turn replaces the chat's instructions with it.
+    rig.core.doc_host.queue_message(&chat, "after the mast global edit", Vec::new()).unwrap();
+    wait_for(
+        || rig.mock.turns().iter().any(|turn| turn.prompt.contains("after the mast global edit")),
+        "the next turn",
+    )
+    .await;
+    let rendered = follow_up_run(&rig, "after the mast global edit")
+        .instructions
+        .expect("instructions delivered")
+        .envelope
+        .rendered;
+    assert!(rendered.contains("[Mast global]") && rendered.contains("Prefer small commits."), "{rendered}");
+    assert_eq!(rig.core.workspace.selected_instruction_revision(&chat).unwrap().revision_id, after.revision_id);
+    rig.core.shutdown().await;
+}

@@ -1973,7 +1973,7 @@ impl RegistryDoc {
                 p.space_id == space
                     && match &p.scope {
                         // User config, never an admin grant's (D-97).
-                        InstructionScope::MastGlobal => false,
+                        InstructionScope::MastGlobal | InstructionScope::Unknown => false,
                         InstructionScope::SpaceRoot => true,
                         InstructionScope::WorkItem { work_item_id } => {
                             self.item_in_space(work_item_id, space)

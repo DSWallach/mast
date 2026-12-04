@@ -1884,7 +1884,10 @@ fn instruction_revision_over_budget_mast_global_is_clamped_with_a_warning() {
     assert!(effective.within_budget, "{:?}", effective.budget_error);
     let warning = effective.mast_global_warning.clone().expect("warned");
     assert!(warning.contains("The last 1 instruction (5 characters) is left out"), "{warning}");
-    let body = build_revision_body(effective.revision_entries()).unwrap();
+    // The resolver's warning rides on the body built from its entries.
+    let body =
+        build_revision_body_carrying(effective.revision_entries(), None, effective.mast_global_warning.clone())
+            .unwrap();
     let global: Vec<_> = body.entries.iter().filter(|e| e.is_mast_global()).map(|e| e.instruction_id.as_str()).collect();
     assert_eq!(global.len(), mast_global_limits::MAX_ENTRIES);
     assert_eq!((global[0], *global.last().unwrap()), ("g-00", "g-15"));
@@ -1899,6 +1902,7 @@ fn instruction_revision_over_budget_mast_global_is_clamped_with_a_warning() {
         .collect();
     let direct = build_revision_body(entries).unwrap();
     assert_eq!(direct.entries.len(), mast_global_limits::MAX_ENTRIES);
+    assert_eq!(direct.mast_global_warning.as_deref(), Some(warning.as_str()));
     // Characters: 4 rows of 1,000 fit exactly; a fifth is left out with all
     // that follow it, even a short one.
     let long = "x".repeat(1_000);
@@ -1941,4 +1945,63 @@ fn effective_instructions_mast_global_outranks_space_and_items_in_the_rule_and_e
     let v1 = build_revision_body(golden_entries()).unwrap();
     let v1_text = InstructionEnvelope::from_revision("r-2", &v1).unwrap().rendered;
     assert!(v1_text.contains(ENVELOPE_V1_PREAMBLE) && !v1_text.contains(ENVELOPE_V3_PREAMBLE));
+}
+
+#[test]
+fn instruction_revision_body_cap_leaves_out_trailing_mast_global_entries_never_the_space() {
+    // A Space envelope that fits the 14,000-unit body cap on its own, plus a
+    // full (in-budget) Mast-global list that pushes it over: the build keeps
+    // every Space entry, leaves out trailing Mast-global entries until it
+    // fits, and warns. Never a refusal.
+    let space: Vec<_> = (0..8)
+        .map(|n| {
+            entry(&format!("s-{n}"), InstructionSourceKind::SpaceRoot, "space", SPACE_ROOT_SCOPE_TITLE, &"s".repeat(1_100))
+        })
+        .collect();
+    let alone = build_revision_body(space.clone()).expect("the Space part fits on its own");
+    assert!(alone.mast_global_warning.is_none());
+    let global: Vec<_> = (0..4)
+        .map(|n| {
+            entry(&format!("g-{n}"), InstructionSourceKind::MastGlobal, MAST_GLOBAL_SCOPE_ID, MAST_GLOBAL_SCOPE_TITLE, &"g".repeat(1_000))
+        })
+        .collect();
+    assert!(check_mast_global_budget(global.iter().map(|e| e.text.as_str())).is_ok());
+    let entries: Vec<_> = global.iter().cloned().chain(space.iter().cloned()).collect();
+    let body = build_revision_body(entries.clone()).expect("never refused for Mast-global entries");
+    let units = serde_json::to_string(&body).unwrap().encode_utf16().count();
+    assert!(units <= limits::MAX_REVISION_BODY_UTF16_UNITS, "{units}");
+    let kept: Vec<_> = body.entries.iter().filter(|e| e.is_mast_global()).map(|e| e.instruction_id.as_str()).collect();
+    assert!(!kept.is_empty() && kept.len() < global.len(), "{kept:?}");
+    // The leading entries, in order: deterministic on every device.
+    assert_eq!(kept, ["g-0", "g-1", "g-2", "g-3"][..kept.len()]);
+    assert_eq!(body.entries.iter().filter(|e| !e.is_mast_global()).count(), space.len());
+    let warning = body.mast_global_warning.clone().expect("warned");
+    assert!(warning.contains("left out of this Chat's instructions to keep them within the revision size limit"), "{warning}");
+    assert_eq!(verify_revision_body(&body), Ok(()));
+    assert_eq!(build_revision_body(entries).unwrap(), body);
+    // A Space over the cap on its own is still refused, as before: a quote
+    // encodes as two units.
+    let over: Vec<_> = (0..8)
+        .map(|n| {
+            entry(&format!("o-{n}"), InstructionSourceKind::SpaceRoot, "space", SPACE_ROOT_SCOPE_TITLE, &"\"".repeat(1_000))
+        })
+        .collect();
+    assert!(build_revision_body(over.clone()).is_err());
+    let with_global: Vec<_> = global.iter().cloned().chain(over).collect();
+    let error = build_revision_body(with_global).unwrap_err();
+    assert_eq!(error.code, crate::work_outline::WorkOutlineErrorCode::LimitExceeded);
+    assert!(error.message.contains("revision size limit"), "{}", error.message);
+}
+
+#[test]
+fn instruction_revision_scope_decodes_leniently() {
+    // A scope type this build does not know reads as `unknown` instead of
+    // failing the request or row it sits in.
+    let scope: InstructionScope = serde_json::from_value(serde_json::json!({ "type": "someLaterScope" })).unwrap();
+    assert_eq!(scope, InstructionScope::Unknown);
+    let global: InstructionScope = serde_json::from_value(serde_json::json!({ "type": "mastGlobal" })).unwrap();
+    assert_eq!(global, InstructionScope::MastGlobal);
+    let item: InstructionScope =
+        serde_json::from_value(serde_json::json!({ "type": "workItem", "workItemId": "w-1" })).unwrap();
+    assert_eq!(item, InstructionScope::WorkItem { work_item_id: "w-1".into() });
 }

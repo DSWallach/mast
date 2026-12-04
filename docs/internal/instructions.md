@@ -120,9 +120,16 @@ left out), so every device keeps the same entries. The effective view
 (`mastGlobalWarning`) and the revision body (`mastGlobalWarning`, version 3
 only) carry a warning naming what was left out. The body's warning is derived
 from the rows, is not rendered and is not part of the hash. Showing it in the
-UI is S4/T13. The single revision body cap (14,000 UTF-16 units) still applies to the
-whole body, so a Space at its full budget plus a full Mast-global list can be
-refused by that cap.
+UI is S4/T13.
+
+The single revision body cap (14,000 UTF-16 units) applies to the whole
+serialized body. Mast-global entries never cause a body that fits without them
+to be refused: `build_revision_body_carrying` first applies the budget clamp,
+then, while the body is over the cap, leaves out the last remaining
+Mast-global entry, and adds "The last N Mast-global instruction(s) (C
+characters) ... left out of this Chat's instructions to keep them within the
+revision size limit" to the warning. Space-root and item entries are never cut;
+a body over the cap with no Mast-global entries left is refused as before.
 
 ### Envelope version 3
 
@@ -147,18 +154,38 @@ before.
 does not show "Instructions changed" on every chat. `mast_global_content_key`
 covers the Mast-global entries alone.
 
-Delivery extends the directive refresh. At a chat's next send,
 `directive_refresh(chat, now, mastGlobal)` compares the selected revision's
 Mast-global key with the current one (when the host reads Mast global). If it
-differs it returns `Needed { mastGlobalChanged: true, mastGlobalKey }` and
-`refresh_directive_revision` mints a revision from the selected one (so
-unapplied Space or item edits stay unapplied) with the current Mast-global
-entries, and applies it at that send's turn boundary through the harness's
-Replace strategy. The system-message fallback used for directive-only changes
-is not used for a Mast-global change. The revision and apply operation ids
-carry the Mast-global key, so each device mints the same ids for the same
-change. Because the rows sync, an edit on device A changes the envelope hash of
-a running chat on device B at that chat's next send.
+differs it returns `Needed { mastGlobalChanged: true, mastGlobalKey }`. It
+returns `NotNeeded` when the revision that would be built carries the same
+Mast-global entries as the selected one (for example when the body cap leaves
+the new entries out), so a clamped chat is not refreshed on every send.
+
+A refresh mints a revision from the selected one (so unapplied Space or item
+edits stay unapplied) with the current Mast-global entries, and applies it at
+the chat's next Turn through the harness's Replace strategy. The
+system-message fallback used for directive-only changes is not used for a
+Mast-global change. The revision and apply operation ids carry the Mast-global
+key, so each device mints the same ids for the same change.
+
+Delivery is pushed, not send-driven. Every engine runs `mast_global_push`: at
+startup and after each registry change (2 s debounce), when the Mast-global
+key differs from the last pass that succeeded,
+`DocHost::push_mast_global_revisions` refreshes every non-archived chat this
+device hosts (`refresh_instruction_revision`, turn boundary "next Turn").
+Because the rows sync, an edit on device A reaches a running chat on device B
+once the rows arrive on B, without waiting for a send there. Directive-only
+changes stay send-driven.
+
+Chats without a selected revision or without an assignment:
+
+- A chat assigned to a live work item but with no selected revision gets a
+  revision on an empty base: the Mast-global entries only, so none of the
+  item's unapplied instructions are applied by the push.
+- A chat with a selected revision but no assignment uses the selected
+  revision's work item.
+- A chat with neither has no work item to build a revision for and is left
+  alone; it takes the Mast-global list at its next launch.
 
 ### Proposals
 
@@ -174,3 +201,10 @@ budget checks, through the user-config write path
 `commit_user_config`). The row keeps `sourceProposalId` and `provenance` (the
 proposal's chat, message and an excerpt of its text), as an approved Space
 instruction does.
+
+Mixed versions: a Mast-global proposal row is only written when every paired
+device advertises `user-config-v1` (`mast_global_proposal_gate` in the
+engine). Otherwise the proposal is refused with a `capability` error naming the
+devices to update, and the proposer can propose for the Space root instead.
+`InstructionScope` decodes leniently: an unknown scope decodes as `unknown`,
+which every writer, approver and admin check refuses.

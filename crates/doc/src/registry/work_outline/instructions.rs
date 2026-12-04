@@ -37,7 +37,7 @@ use mast_proto::work_outline_instructions::{
     EffectiveInstructions, ExecutionSessionReport, InstructionApplicationReason,
     InstructionRevisionIntegrity, InstructionRevisionPin, InstructionRevisionView,
     InstructionScope, InstructionSource, InstructionTurnBoundary, SPACE_ROOT_SCOPE_TITLE,
-    WorkItemInstructionView, build_revision_body_with, resolve_effective_instructions,
+    WorkItemInstructionView, resolve_effective_instructions,
     resolve_effective_instructions_with_global,
 };
 use mast_proto::work_outline_instructions::DirectivesSection;
@@ -312,13 +312,67 @@ impl RegistryDoc {
     /// A chat with no selected revision needs nothing.
     ///
     /// With `mast_global` (the hosting device reads envelope version 3) a
-    /// selected revision whose Mast-global entries differ from the user's
-    /// current Mast-global instructions also needs a new revision
-    /// (`mast_global_changed`): a Mast-global edit on any device reaches
-    /// every running Mast chat this way.
+    /// selected revision whose Mast-global entries differ from what a new
+    /// revision would carry also needs one (`mast_global_changed`): a
+    /// Mast-global edit on any device reaches every running Mast chat this
+    /// way. For that change only, a chat with no work-item assignment uses
+    /// its selected revision's item, and a chat assigned to an item with no
+    /// selected revision gets one built on an empty base (`base_revision_id`
+    /// empty: the Mast-global entries, plus the directive section, and none
+    /// of the item's unapplied text).
     pub fn directive_refresh(&self, chat_id: &str, now_ms: i64, mast_global: bool) -> DirectiveRefresh {
+        let refresh = self.directive_refresh_unchecked(chat_id, now_ms, mast_global);
+        match refresh {
+            DirectiveRefresh::Needed { mast_global_changed: true, .. }
+                if !self.mast_global_refresh_changes(chat_id, &refresh, now_ms) =>
+            {
+                DirectiveRefresh::NotNeeded
+            }
+            refresh => refresh,
+        }
+    }
+
+    /// Whether the revision a Mast-global refresh would build changes the
+    /// chat's Mast-global entries, or its directive section. The rows can
+    /// differ from what a body carries when the body cap left trailing
+    /// entries out; without this check every send would mint the same
+    /// clamped revision again.
+    fn mast_global_refresh_changes(&self, chat_id: &str, refresh: &DirectiveRefresh, now_ms: i64) -> bool {
+        let DirectiveRefresh::Needed {
+            work_item_id,
+            base_revision_id,
+            role,
+            from_delivery_key,
+            to_delivery_key,
+            ..
+        } = refresh
+        else {
+            return false;
+        };
+        if from_delivery_key != to_delivery_key {
+            return true;
+        }
+        let selected = self
+            .selected_instruction_revision(chat_id)
+            .and_then(|pin| self.instruction_revision(&pin.revision_id))
+            .map(|view| mast_proto::mast_global_content_key(&view.body.entries))
+            .unwrap_or_else(|| mast_proto::mast_global_content_key(&[]));
+        let params = CreateInstructionRevisionParams {
+            work_item_id: work_item_id.clone(),
+            operation_id: String::new(),
+            role: *role,
+            base_revision_id: Some(base_revision_id.clone()),
+            directives: to_delivery_key.is_some(),
+            mast_global: true,
+        };
+        // A build that fails is left to the refresh, which reports it.
+        self.instruction_revision_body(&params, now_ms)
+            .map_or(true, |body| mast_proto::mast_global_content_key(&body.entries) != selected)
+    }
+
+    fn directive_refresh_unchecked(&self, chat_id: &str, now_ms: i64, mast_global: bool) -> DirectiveRefresh {
         let Some(pin) = self.selected_instruction_revision(chat_id) else {
-            return DirectiveRefresh::NotNeeded;
+            return self.unpinned_mast_global_refresh(chat_id, now_ms, mast_global);
         };
         let Some(space_id) = self
             .chat(chat_id)
@@ -346,9 +400,11 @@ impl RegistryDoc {
         if quiet_directives && !mast_global_changed {
             return DirectiveRefresh::NotNeeded;
         }
+        // A Mast-global change reaches a chat with no assignment through its
+        // selected revision's item.
         let Some(work_item_id) = self
-            .overlay_row(KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id)
-            .and_then(|row| row.fields.get("workItemId").and_then(Value::as_str).map(str::to_owned))
+            .chat_work_item(chat_id)
+            .or_else(|| mast_global_changed.then(|| revision.work_item_id.clone()))
             .filter(|id| !id.is_empty())
         else {
             return DirectiveRefresh::NotNeeded;
@@ -369,6 +425,50 @@ impl RegistryDoc {
                 .filter(|role| *role == mast_proto::StandingRoleKind::Manager),
             from_delivery_key: selected,
             to_delivery_key: current,
+        }
+    }
+
+    /// The chat's work-item assignment, if any.
+    fn chat_work_item(&self, chat_id: &str) -> Option<String> {
+        self.overlay_row(KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id)
+            .and_then(|row| row.fields.get("workItemId").and_then(Value::as_str).map(str::to_owned))
+            .filter(|id| !id.is_empty())
+    }
+
+    /// [`Self::directive_refresh`] for a chat with no selected revision: a
+    /// chat assigned to a live item, on a host that reads envelope version 3,
+    /// gets its first revision once the user has Mast-global instructions.
+    fn unpinned_mast_global_refresh(&self, chat_id: &str, now_ms: i64, mast_global: bool) -> DirectiveRefresh {
+        if !mast_global {
+            return DirectiveRefresh::NotNeeded;
+        }
+        let rows = self.user_instructions(false);
+        if rows.is_empty() {
+            return DirectiveRefresh::NotNeeded;
+        }
+        let Some(space_id) = self
+            .chat(chat_id)
+            .ok()
+            .flatten()
+            .and_then(|chat| chat.space_id)
+            .filter(|s| !s.is_empty())
+        else {
+            return DirectiveRefresh::NotNeeded;
+        };
+        let Some(work_item_id) = self
+            .chat_work_item(chat_id)
+            .filter(|id| self.live_item(id).is_ok_and(|item| item.space_id == space_id && !item.archived()))
+        else {
+            return DirectiveRefresh::NotNeeded;
+        };
+        DirectiveRefresh::Needed {
+            mast_global_changed: true,
+            mast_global_key: Some(mast_proto::mast_global_content_key(&mast_global_entries_of(&rows))),
+            to_delivery_key: self.directives_section(&space_id, &work_item_id, now_ms).map(|s| s.delivery_key),
+            from_delivery_key: None,
+            work_item_id,
+            base_revision_id: String::new(),
+            role: None,
         }
     }
 
@@ -688,6 +788,7 @@ impl RegistryDoc {
                 "Mast-global instructions are user config, not Space instructions; only the user \
                  writes them (agents propose them)",
             )),
+            InstructionScope::Unknown => Err(invalid("Unknown instruction scope")),
             InstructionScope::SpaceRoot => Ok(None),
             InstructionScope::WorkItem { work_item_id } => {
                 check_id("work item", work_item_id)?;
@@ -1049,7 +1150,10 @@ impl RegistryDoc {
             .directives
             .then(|| self.directives_section(&item.space_id, &p.work_item_id, now_ms))
             .flatten();
-        build_revision_body_with(entries, directives)
+        // The resolver already clamped the Mast-global list; its warning
+        // rides on the body.
+        let warning = if p.mast_global { effective.mast_global_warning.clone() } else { None };
+        mast_proto::build_revision_body_carrying(entries, directives, warning)
     }
 
     /// `createInstructionRevision`: snapshot the item's current effective

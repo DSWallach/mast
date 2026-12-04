@@ -606,11 +606,16 @@ so the model's limit applies.
   says by how much. If two devices each add some while apart and together go
   over the budget, chats still launch and update: they get the leading
   instructions that fit, in list order, and the revision carries a warning
-  until you shorten or archive some. A change reaches every running Mast chat on every device at
-  that chat's next send, through the same per-harness Apply behaviour described
-  below, without an **Instructions changed** prompt. A device running a Mast
-  version from before Mast-global instructions keeps giving its chats the
-  Space and item instructions only.
+  until you shorten or archive some. If a chat's Space and item instructions
+  leave too little room in the revision, the last Mast-global instructions are
+  left out of that chat with a warning; the Space and item instructions are
+  never cut for them. A change reaches every running Mast chat on every device
+  at that chat's next Turn, without waiting for you to send there, through the
+  same per-harness Apply behaviour described below and without an
+  **Instructions changed** prompt. A device running a Mast version from before
+  Mast-global instructions keeps giving its chats the Space and item
+  instructions only, and agents cannot propose a Mast-global instruction until
+  every paired device is updated.
 - A Chat launch records an immutable **revision** of its effective instructions.
   A revision allows at most 9,000 characters and 32 entries. For a project
   with a Manager record, the built-in Manager role counts toward both limits,

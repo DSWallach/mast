@@ -49,6 +49,7 @@ pub mod directives;
 pub mod provenance;
 pub mod diff_targets;
 pub mod doc_host;
+mod mast_global_push;
 pub mod driver_hooks;
 pub mod execution_scope;
 pub mod external_import;
@@ -1149,6 +1150,11 @@ impl EngineCore {
         if !soak || cfg!(feature = "ui-driver-hooks") {
             // Raises and closes each project's directive review card and notices.
             directives::card::spawn(workspace.clone(), work_queue_cancel.clone());
+        }
+        if !soak {
+            // Gives every chat this device hosts a new revision when the
+            // user's Mast-global instructions change (D-85).
+            mast_global_push::spawn(doc_host.clone(), workspace.clone(), work_queue_cancel.clone());
         }
         if !soak {
             scheduled_tasks.start();

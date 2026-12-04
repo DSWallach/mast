@@ -128,7 +128,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// a Space-root instruction is carried next to the scope (for example
 /// [`crate::CreateWorkItemInstructionParams::space_id`]). Mast-global
 /// instructions are the user's own (`userInstructions`, D-85); no Space owns
-/// them and only the user writes them.
+/// them and only the user writes them. Lenient on read: a type this build
+/// does not know decodes as `unknown`, which every writer refuses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum InstructionScope {
@@ -138,6 +139,9 @@ pub enum InstructionScope {
     WorkItem {
         work_item_id: String,
     },
+    #[doc(hidden)]
+    #[serde(other)]
+    Unknown,
 }
 
 /// Chat excerpt provenance of an instruction (immutable once set at
@@ -1599,18 +1603,37 @@ pub fn build_revision_body(
 /// [`mast_global_limits`] ([`clamp_mast_global`], never an error; the body
 /// carries the warning) and the rest are checked against the Space budget.
 pub fn build_revision_body_with(
+    entries: Vec<InstructionRevisionEntry>,
+    directives: Option<DirectivesSection>,
+) -> Result<InstructionRevisionBody, WorkOutlineError> {
+    build_revision_body_carrying(entries, directives, None)
+}
+
+/// [`build_revision_body_with`] for entries whose Mast-global part was
+/// already clamped by the resolver: `carried` is the resolver's warning
+/// ([`EffectiveInstructions::mast_global_warning`]), kept on a version 3
+/// body.
+///
+/// The single body cap ([`limits::MAX_REVISION_BODY_UTF16_UNITS`]) covers
+/// the whole body. Mast-global entries never make a body that fits without
+/// them fail: over the cap, the trailing Mast-global entries are left out
+/// one at a time (deterministically, from the end of their list) until it
+/// fits, and the warning says so. Only a body over the cap with no
+/// Mast-global entry left is refused, as before.
+pub fn build_revision_body_carrying(
     mut entries: Vec<InstructionRevisionEntry>,
     directives: Option<DirectivesSection>,
+    carried: Option<String>,
 ) -> Result<InstructionRevisionBody, WorkOutlineError> {
     // Never fail on a merged Mast-global list over its budget: keep the
     // prefix that fits and carry the warning.
-    let (kept, mast_global_warning) = clamp_mast_global(
+    let (kept, clamp_warning) = clamp_mast_global(
         entries
             .iter()
             .filter(|e| e.is_mast_global())
             .map(|e| e.text.as_str()),
     );
-    if mast_global_warning.is_some() {
+    if clamp_warning.is_some() {
         let mut seen = 0usize;
         entries.retain(|e| {
             if !e.is_mast_global() {
@@ -1620,6 +1643,7 @@ pub fn build_revision_body_with(
             seen <= kept
         });
     }
+    let budget_warning = clamp_warning.or(carried);
     for (index, entry) in entries.iter_mut().enumerate() {
         entry.order = index as u32;
         let chars = entry.text.chars().count();
@@ -1631,7 +1655,6 @@ pub fn build_revision_body_with(
             )));
         }
     }
-    let has_mast_global = entries.iter().any(InstructionRevisionEntry::is_mast_global);
     let (_, (total, count)) =
         split_totals(entries.iter().map(|e| (e.is_mast_global(), e.text.as_str())));
     if count > limits::MAX_REVISION_ENTRIES {
@@ -1648,7 +1671,65 @@ pub fn build_revision_body_with(
             limits::MAX_EFFECTIVE_INSTRUCTION_CHARS
         )));
     }
-    let body = match directives {
+    let (mut cut, mut cut_chars) = (0usize, 0usize);
+    loop {
+        let warning = match (budget_warning.as_deref(), cut) {
+            (warning, 0) => warning.map(str::to_owned),
+            (warning, cut) => {
+                let note = body_cap_warning(cut, cut_chars);
+                Some(match warning {
+                    Some(warning) => format!("{warning}. {note}"),
+                    None => note,
+                })
+            }
+        };
+        let body = assemble_revision_body(entries.clone(), directives.clone(), warning)?;
+        let units = serde_json::to_string(&body)
+            .unwrap_or_default()
+            .encode_utf16()
+            .count();
+        if units <= limits::MAX_REVISION_BODY_UTF16_UNITS {
+            return Ok(body);
+        }
+        let Some(last) = entries.iter().rposition(InstructionRevisionEntry::is_mast_global) else {
+            return Err(limit_exceeded(format!(
+                "Instructions exceed the revision size limit ({units} of {} units after encoding; \
+                 each instruction adds about 200 units of overhead beyond its text, so this limit \
+                 can be reached below {} characters). Shorten, combine, or archive instructions",
+                limits::MAX_REVISION_BODY_UTF16_UNITS,
+                limits::MAX_EFFECTIVE_INSTRUCTION_CHARS
+            )));
+        };
+        let removed = entries.remove(last);
+        cut += 1;
+        cut_chars += removed.text.chars().count();
+        for (index, entry) in entries.iter_mut().enumerate() {
+            entry.order = index as u32;
+        }
+    }
+}
+
+/// The warning for Mast-global entries left out to fit the body cap.
+fn body_cap_warning(count: usize, chars: usize) -> String {
+    format!(
+        "The last {count} Mast-global instruction{} ({chars} characters) {} left out of this \
+         Chat's instructions to keep them within the revision size limit; shorten or archive \
+         instructions",
+        if count == 1 { "" } else { "s" },
+        if count == 1 { "is" } else { "are" },
+    )
+}
+
+/// Hash and render checked entries into a body: version 3 when any entry is
+/// Mast-global (carrying `warning`), else version 2 with a directive
+/// section, else version 1.
+fn assemble_revision_body(
+    entries: Vec<InstructionRevisionEntry>,
+    directives: Option<DirectivesSection>,
+    warning: Option<String>,
+) -> Result<InstructionRevisionBody, WorkOutlineError> {
+    let has_mast_global = entries.iter().any(InstructionRevisionEntry::is_mast_global);
+    Ok(match directives {
         directives if has_mast_global => {
             let hash = canonical_revision_hash_v3(&entries, directives.as_ref());
             let rendered = render_v3_envelope(&entries, directives.as_ref(), &hash);
@@ -1658,7 +1739,7 @@ pub fn build_revision_body_with(
                 hash,
                 entries,
                 directives,
-                mast_global_warning,
+                mast_global_warning: warning,
             }
         }
         None => {
@@ -1687,21 +1768,7 @@ pub fn build_revision_body_with(
                 mast_global_warning: None,
             }
         }
-    };
-    let units = serde_json::to_string(&body)
-        .unwrap_or_default()
-        .encode_utf16()
-        .count();
-    if units > limits::MAX_REVISION_BODY_UTF16_UNITS {
-        return Err(limit_exceeded(format!(
-            "Instructions exceed the revision size limit ({units} of {} units after encoding; each \
-             instruction adds about 200 units of overhead beyond its text, so this limit can be \
-             reached below {} characters). Shorten, combine, or archive instructions",
-            limits::MAX_REVISION_BODY_UTF16_UNITS,
-            limits::MAX_EFFECTIVE_INSTRUCTION_CHARS
-        )));
-    }
-    Ok(body)
+    })
 }
 
 /// Recompute the hash and the envelope digest of a stored body. Any mismatch

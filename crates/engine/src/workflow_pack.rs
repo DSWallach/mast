@@ -324,7 +324,7 @@ pub fn guard_instruction_undo(
         .find(|item| item.id == expected_id)
         .ok_or("Imported instruction no longer exists")?;
     let same_scope = match &created.scope {
-        mast_proto::InstructionScope::MastGlobal => false,
+        mast_proto::InstructionScope::MastGlobal | mast_proto::InstructionScope::Unknown => false,
         mast_proto::InstructionScope::SpaceRoot => instruction.work_item_id.is_none(),
         mast_proto::InstructionScope::WorkItem { work_item_id } => {
             instruction.work_item_id.as_ref() == Some(work_item_id)
