@@ -93,14 +93,18 @@ pub fn ledger_layout(theme: &Theme) -> LedgerLayout {
 /// space it gets, scrolling sideways when that is narrower, so no column is
 /// cut off. The table inside keeps `min_width`.
 pub fn ledger_table_scroll(min_width: f32) -> Stateful<Div> {
-    div()
+    let mut scroll = div()
         .id("living-docs-table-scroll")
         .debug_selector(|| "living-docs-table-scroll".into())
         .flex_basis(px(min_width))
         .flex_grow_1()
         .flex_shrink_1()
         .min_w_0()
-        .overflow_x_scroll()
+        .overflow_x_scroll();
+    // GPUI otherwise maps a vertical wheel over an x-only scroller to X, so
+    // the page would stop scrolling while the pointer is over the table.
+    scroll.style().restrict_scroll_to_axis = Some(true);
+    scroll
 }
 
 /// The colour family of a ledger status.
