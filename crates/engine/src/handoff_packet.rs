@@ -484,6 +484,9 @@ pub(crate) fn predecessor_status(
         return None;
     }
     let brief = migrate_for_handoff(workspace, Some(space), scope_item, owner, text, Some(revision));
+    // Use the recorded message time as a freshness proxy. Work item updates lack
+    // last-editor attribution, and the status tracker's completion generations
+    // are in memory, so neither provides a durable last-change time for this chat.
     let last_activity = workspace.chat(source).ok().flatten()
         .and_then(|chat| chat.last_message_at).map(|at| at.timestamp_millis());
     Some(match last_activity.and_then(|last| stale_status_note(published_at, last)) {
@@ -912,7 +915,11 @@ mod tests {
         let note = stale_status_note(published, published + STALE_STATUS_MS + 60_000).unwrap();
         assert!(note.contains("published 1 h 1 min before"), "{note}");
         let note = stale_status_note(published, published + 3 * STALE_STATUS_MS).unwrap();
-        assert!(note.contains("published 3 h before") && note.contains("the packet is current"), "{note}");
+        assert_eq!(
+            note,
+            "Mast: this status was published 3 h before the predecessor's last message, so it may be out of date. \
+             Where it and the packet above disagree, the packet is current.",
+        );
         // Deterministic: the same record times give the same note.
         assert_eq!(stale_status_note(published, published + 3 * STALE_STATUS_MS), Some(note));
     }
