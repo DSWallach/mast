@@ -6,8 +6,8 @@
 //! [`crate::quota_costs`] choose the model closest in cost without costing
 //! more, or, when every model of the tier costs more, the cheapest of them.
 //! The reasoning level is kept or moved to the nearest one at or below it the
-//! new model lists (above only when none is lower), and the context window is kept when the new model offers the same
-//! size. A request with no model takes the tier of its harness's default:
+//! new model lists (above only when none is lower). The context window is kept
+//! or clamped to the largest supported size at or below the requested size. A request with no model takes the tier of its harness's default:
 //! the built-in one, else the first model in that harness's catalog (Codex
 //! lists its default first). A model off the ladders (or none) has no equivalent: the caller then
 //! stays on its own provider or is refused, never launched on the new
@@ -24,8 +24,7 @@ pub(crate) struct Equivalent {
     pub source: String,
     pub model: String,
     pub reasoning: Option<ReasoningLevel>,
-    /// The requested context window in the new model's spelling, when it
-    /// offers that size.
+    /// A supported context window in the new model's spelling.
     pub context_window: Option<String>,
     /// What was adjusted, for the launch note (empty when nothing was).
     pub notes: Vec<String>,
@@ -151,15 +150,23 @@ pub(crate) fn equivalent(
         let tokens = mast_proto::parse_context_window_tokens(window);
         let offered = offered_windows(catalog, Some(&chosen.id));
         let kept = tokens.and_then(|tokens| {
-            offered.iter().find(|(size, _)| *size == tokens).map(|(_, id)| id.clone())
+            offered.iter().rev().find(|(size, _)| *size <= tokens)
         });
-        if kept.is_none() {
-            notes.push(format!(
-                "context window {window} is not offered by {}, so its default applies",
-                chosen.id
-            ));
+        match kept {
+            Some((size, id)) => {
+                if Some(*size) != tokens {
+                    notes.push(format!("context window {window} was clamped to {id} on {}", chosen.id));
+                }
+                Some(id.clone())
+            }
+            None => {
+                notes.push(format!(
+                    "context window {window} is not offered by {}, so its default applies",
+                    chosen.id
+                ));
+                None
+            }
         }
-        kept
     });
     Ok(Equivalent { source: model.to_owned(), model: chosen.id.clone(), reasoning, context_window, notes })
 }
@@ -242,7 +249,7 @@ mod tests {
     fn codex() -> Vec<Model> {
         vec![
             model("gpt-6.2-sol", &[Low, Medium, High, XHigh], &["272000", "200000"]),
-            model("gpt-6.1-terra", &[Low, Medium, High], &["200000"]),
+            model("gpt-6.1-terra", &[Low, Medium, High], &["128000"]),
             model("gpt-6.1-luna", &[Minimal, Medium, High], &["200000"]),
             model("gpt-6-astra", &[High, XHigh], &[]),
         ]
@@ -269,10 +276,11 @@ mod tests {
 
     #[test]
     fn a_mid_request_keeps_the_mid_tier_and_its_reasoning() {
-        let got = equivalent(HarnessId::ClaudeCode, &[], Some("claude-sonnet-5-5"), Some(Medium), None, HarnessId::Codex, &codex()).unwrap();
+        let got = equivalent(HarnessId::ClaudeCode, &[], Some("claude-sonnet-5-5"), Some(Medium), Some("200k"), HarnessId::Codex, &codex()).unwrap();
         // On the failover ladder Terra alone is mid-tier on Codex.
         assert_eq!((got.model.as_str(), got.reasoning), ("gpt-6.1-terra", Some(Medium)));
-        assert!(got.notes.is_empty(), "{:?}", got.notes);
+        assert_eq!(got.context_window.as_deref(), Some("128000"));
+        assert!(got.notes.iter().any(|n| n.contains("clamped to 128000")));
         let back = equivalent(HarnessId::Codex, &[], Some("gpt-6.1-terra"), Some(High), None, HarnessId::ClaudeCode, &claude()).unwrap();
         assert_eq!((back.model.as_str(), back.reasoning), ("claude-sonnet-5-5", Some(High)));
     }
@@ -282,7 +290,7 @@ mod tests {
         let got = equivalent(HarnessId::ClaudeCode, &[], Some("claude-opus-5-5"), Some(High), Some("1m"), HarnessId::Codex, &codex()).unwrap();
         // Sol and Astra are top-tier; Sol is the one closest in cost without costing more.
         assert_eq!((got.model.as_str(), got.reasoning), ("gpt-6.2-sol", Some(High)));
-        assert_eq!(got.context_window, None);
+        assert_eq!(got.context_window.as_deref(), Some("272000"));
         assert!(got.notes.iter().any(|n| n.contains("context window 1m")), "{:?}", got.notes);
         // Astra maps back to the top-tier model that costs no more: Opus, not Fable.
         let back = equivalent(HarnessId::Codex, &[], Some("gpt-6-astra"), Some(XHigh), None, HarnessId::ClaudeCode, &claude()).unwrap();
@@ -291,6 +299,22 @@ mod tests {
         assert_eq!((fable.model.as_str(), fable.reasoning), ("gpt-6-astra", Some(High)));
         let sol = equivalent(HarnessId::Codex, &[], Some("gpt-6.2-sol"), Some(High), None, HarnessId::ClaudeCode, &claude()).unwrap();
         assert_eq!((sol.model.as_str(), sol.reasoning), ("claude-opus-5-5", Some(High)));
+    }
+
+    #[test]
+    fn antigravity_keeps_sonnet_and_opus_in_their_tiers() {
+        let catalog = [
+            model("gemini-4-neon", &[Medium], &[]),
+            model("gemini-4-carbon", &[Medium], &[]),
+        ];
+        for (source, target) in [
+            ("claude-sonnet-5-5", "gemini-4-neon"),
+            ("claude-opus-5-5", "gemini-4-carbon"),
+        ] {
+            let got = equivalent(HarnessId::ClaudeCode, &[], Some(source), Some(Medium), None,
+                HarnessId::Antigravity, &catalog).unwrap();
+            assert_eq!((got.model.as_str(), got.reasoning), (target, Some(Medium)));
+        }
     }
 
     #[test]
