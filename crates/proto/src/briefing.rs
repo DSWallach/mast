@@ -867,7 +867,7 @@ mod tests {
             "quiet": [{"deviceId": "d", "taskId": "q"}, null],
             "notRunning": [{"task": {"deviceId": "d", "taskId": "p"}}, {}],
             "asks": [{}, 4],
-            "spaceStatus": [],
+            "spaceStatus": "bad",
         }))
         .unwrap();
         assert!(edition.headline.is_none() && edition.space_status.is_none());
