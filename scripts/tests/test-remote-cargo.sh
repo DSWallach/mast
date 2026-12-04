@@ -97,7 +97,13 @@ untracked) echo new > made-by-the-job; echo "test result: ok. 1 passed" ;;
 movehead) git update-ref -m "by hand" --no-deref HEAD "$2"; git update-ref -m "by hand" --no-deref HEAD "$3"; echo "test result: ok. 1 passed" ;;
 esac
 EOF
-chmod +x "$tmp"/bin/* "$tmp/home/.cargo/bin/cargo"
+# A fake sccache: --start-server records the TMPDIR the server would keep.
+cat > "$tmp/home/.cargo/bin/sccache" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = --start-server ] && echo "SERVER_TMPDIR=${TMPDIR:-unset}" >> "$HOME/sccache-start.log"
+exit 0
+EOF
+chmod +x "$tmp"/bin/* "$tmp/home/.cargo/bin/cargo" "$tmp/home/.cargo/bin/sccache"
 [ -n "${RC_SH:-}" ] && ln -s "$(command -v "$RC_SH")" "$tmp/bin/sh"
 export PATH="$tmp/bin:$PATH" HOME="$tmp/home" FAKE_CARGO_DIR="$tmp" REMOTE_CARGO_DIR_LOCK_PREFIX="$tmp/dir-" \
     REMOTE_CARGO_QUIET_LOCK="$tmp/initial-quiet.lock"
@@ -907,18 +913,28 @@ check "a nextest receipt counts only the final summary: passed" 0 "done.passed=3
 check "a nextest receipt counts only the final summary: failed" 0 "done.failed=2" -- rc receipt h $tag-nx
 check "a nextest receipt counts only the final summary: skipped" 0 "done.skipped=4" -- rc receipt h $tag-nx
 check "a nextest receipt counts timed-out tests apart" 0 "done.timed_out=1" -- rc receipt h $tag-nx
-# Each job gets a TMPDIR under the slot target, removed when the job ends; a missing target is
-# never created for it.
+# Each job's TMPDIR is the slot's <target>/rc-tmp, kept between jobs (an sccache server started by a
+# job keeps it); entries older than a day go at the next start; a missing target is never created.
 check "start a job in a slot with no target" 0 "started" -- rc start h "$tmp/wt" $tag $tag-tmp0 -- cargo tmpdir
 rc wait h $tag-tmp0 20s > /dev/null 2>&1
 [ ! -e "$W/mast-target-$tag" ] && pass "a missing slot target is not created for a TMPDIR" || fail "the job created $W/mast-target-$tag"
-grep -q "/rc-tmp/" "/tmp/$tag-tmp0.log" && fail "a job with no target got a TMPDIR under it" || pass "a job with no target keeps its TMPDIR"
-mkdir -p "$W/mast-target-$tag"
+grep -q "/rc-tmp" "/tmp/$tag-tmp0.log" && fail "a job with no target got a TMPDIR under it" || pass "a job with no target keeps its TMPDIR"
+mkdir -p "$W/mast-target-$tag/rc-tmp/old-fixture" "$W/mast-target-$tag/rc-tmp/new-fixture"
+touch -d "3 days ago" "$W/mast-target-$tag/rc-tmp/old-fixture"
 check "start a job that writes a fixture" 0 "started" -- rc start h "$tmp/wt" $tag $tag-tmp -- cargo tmpdir
-check "the job's TMPDIR is under the slot target" 0 "/rc-tmp/$tag-tmp" -- rc wait h $tag-tmp 20s
-jtmp=$(sed -n 's/^TMP=//p' "/tmp/$tag-tmp.log")
-case $jtmp in (*/rc-tmp/$tag-tmp) [ ! -e "$jtmp" ] && pass "the job's TMPDIR is removed when it ends" || fail "the job's TMPDIR $jtmp was left behind" ;;
-(*) fail "the job's TMPDIR was '$jtmp'" ;; esac; rm -rf "$W/mast-target-$tag"
+check "the job's TMPDIR is the slot's rc-tmp" 0 "TMP=$W/mast-target-$tag/rc-tmp" -- rc wait h $tag-tmp 20s
+[ -d "$W/mast-target-$tag/rc-tmp" ] && pass "the slot's TMPDIR outlives the job (a running sccache server keeps it)" || fail "the slot's TMPDIR was removed"
+[ ! -e "$W/mast-target-$tag/rc-tmp/old-fixture" ] && [ -d "$W/mast-target-$tag/rc-tmp/new-fixture" ] && pass "only leftovers older than a day are cleared" || fail "the age cleanup removed the wrong entries: $(ls -A "$W/mast-target-$tag/rc-tmp")"
+# With sccache as the wrapper, the job starts the server with a fixed TMPDIR first: a server
+# outlives its job and serves other slots, so it must never keep a job's TMPDIR.
+printf 'CARGO_TARGET_DIR=$HOME/Work/mast-target-%s; RUSTC_WRAPPER=sccache; export CARGO_TARGET_DIR RUSTC_WRAPPER\n' "$tag" > "$W/mast-slot-$tag.env"
+rm -f "$tmp/home/sccache-start.log"
+check "start an sccache job" 0 "started" -- rc start h "$tmp/wt" $tag $tag-tmp2 -- cargo tmpdir
+check "the sccache job's own TMPDIR is still the slot's rc-tmp" 0 "TMP=$W/mast-target-$tag/rc-tmp" -- rc wait h $tag-tmp2 20s
+grep -qx "SERVER_TMPDIR=$tmp/home/.cache/sccache-tmp" "$tmp/home/sccache-start.log" 2>/dev/null && pass "the sccache server is started with the fixed TMPDIR" || fail "the sccache server start saw: $(cat "$tmp/home/sccache-start.log" 2>&1)"
+[ -d "$tmp/home/.cache/sccache-tmp" ] && pass "the fixed sccache TMPDIR exists" || fail "no fixed sccache TMPDIR"
+rm -f "$W/mast-slot-$tag.env"
+rm -rf "$W/mast-target-$tag"
 rm -f /tmp/$tag-w.done.tmp
 printf 'name=x\n' > /tmp/$tag-w.done.tmp
 check "a half-written receipt is not a receipt" 2 "unknown job" -- rc receipt h $tag-w

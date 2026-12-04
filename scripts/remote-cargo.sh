@@ -631,16 +631,30 @@ run_logged() {
         # the cap at every job end and every timer run. A slot env that sets its own size keeps it.
         : "${SCCACHE_CACHE_SIZE:=20G}"
         export SCCACHE_CACHE_SIZE
+        # An sccache server outlives the job that starts it and is shared by every job on its port,
+        # so it must never inherit a job TMPDIR (below). Start it here, if it is not running yet,
+        # with a fixed one; when it already runs, --start-server fails and changes nothing.
+        case ${RUSTC_WRAPPER:-} in
+        (*sccache*)
+            setup=sccache
+            sc_tmp=$HOME/.cache/sccache-tmp
+            mkdir -p "$sc_tmp" || exit 1
+            TMPDIR=$sc_tmp "$RUSTC_WRAPPER" --start-server < /dev/null > /dev/null 2>&1 3>&- 4>&- 6>&- 7>&- 8>&- 9>&- || :
+            ;;
+        esac
         # Test fixtures go under the slot target, not /tmp: a full engine run creates enough fixture
-        # directories to exhaust the /tmp inodes. Each job gets its own TMPDIR, removed when it ends.
+        # directories to exhaust the /tmp inodes. The TMPDIR of a slot is <target>/rc-tmp, one per slot
+        # and never removed: an sccache server a job starts outlives it and keeps the TMPDIR it was
+        # started with, so a per-job directory removed at job end broke every later compile through
+        # that server ("sccache: Failed to create temp dir"). Fixtures a test leaks (a killed or
+        # panicked run) are cleared after a day.
         # Only in a target that already exists (links followed): never create the target, which
         # through a dangling link would write onto whatever disk is under the missing mount.
         if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -d "$CARGO_TARGET_DIR" ]; then
             setup=tmpdir
-            TMPDIR=$CARGO_TARGET_DIR/rc-tmp/$name
-            mkdir -p "$CARGO_TARGET_DIR/rc-tmp" && mkdir "$TMPDIR" || exit 1
-            # A stopped or killed job leaves its TMPDIR behind; clear those after a day.
-            find "$CARGO_TARGET_DIR/rc-tmp" -mindepth 1 -maxdepth 1 -mtime +1 -exec rm -rf {} + 2>/dev/null || :
+            TMPDIR=$CARGO_TARGET_DIR/rc-tmp
+            mkdir -p "$TMPDIR" || exit 1
+            find "$TMPDIR" -mindepth 1 -maxdepth 1 -mtime +1 -exec rm -rf {} + 2>/dev/null || :
             printf "%s\n" "$TMPDIR" > "$f.tmpdir"
             export TMPDIR
         fi
@@ -670,10 +684,11 @@ run_logged() {
     ) 8>&- 6>&- >&5 2>&1 5>&-
     rc=$?
     relink
-    # Drop the job'"'"'s TMPDIR (see run_logged); only a path this job named itself.
+    # A cargo clean empties the target, rc-tmp with it: make it again for the sccache server that
+    # may hold it as its TMPDIR (see run_logged), only where the target itself still exists.
     if [ -s "$f.tmpdir" ]; then
         jt=$(cat "$f.tmpdir")
-        case $jt in (*/rc-tmp/"$name") rm -rf "$jt" ;; esac
+        case $jt in (*/rc-tmp) [ -d "${jt%/rc-tmp}" ] && mkdir -p "$jt" ;; esac
         rm -f "$f.tmpdir"
     fi
     # Keep numeric process markers readable by earlier wrappers.
