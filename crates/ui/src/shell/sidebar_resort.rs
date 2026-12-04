@@ -301,13 +301,10 @@ impl Shell {
             // window above this column.)
             .child(filter_row)
             .children(self.render_overview_filter_notice(theme, cx))
-            .children(crate::components::help_card(
-                "sidebar",
-                "Overview",
-                "Chats show current activity and items needing your attention.",
-                theme,
-                cx,
-            ))
+            .children(
+                crate::components::explainer(&crate::guided_help::OVERVIEW_RAIL, theme, cx)
+                    .map(|explainer| div().mx(px(8.0)).child(explainer)),
+            )
             .children(sidebar_lists)
             .when(self.sidebar_shows_overview(), |el| {
                 el.child(

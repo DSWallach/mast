@@ -1158,6 +1158,10 @@ fn render_move_under(
                     .child(MOVE_UNDER_HINT),
             )
         })
+        .children(
+            crate::components::explainer(&crate::guided_help::MOVE_UNDER, theme, cx)
+                .map(|explainer| div().mx(px(6.0)).mt(px(4.0)).child(explainer)),
+        )
         .relative()
         .child(
             gpui::canvas(

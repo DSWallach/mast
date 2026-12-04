@@ -4507,13 +4507,10 @@ impl Render for OutlineView {
                         .child(SharedString::from(notice)),
                 )
             })
-            .children(crate::components::help_card(
-                "outline",
-                "Work outline",
-                "Group work items and chats here to share context and instructions.",
-                &theme,
-                cx,
-            ))
+            .children(
+                crate::components::explainer(&crate::guided_help::OUTLINE, &theme, cx)
+                    .map(|explainer| div().mx(px(14.0)).child(explainer)),
+            )
             .children(space_manager_entry)
             .when_some(space_root_entry, |el, entry| el.child(entry))
             .when_some(picker, |el, picker| el.child(picker))
