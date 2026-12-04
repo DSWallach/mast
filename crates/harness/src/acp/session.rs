@@ -806,12 +806,9 @@ impl AcpSessionState {
                 stderr_tail.wait_closed().await;
                 let _ = self
                     .event_tx
-                    .send(Ok(AgentEvent::Done {
-                        status: DoneStatus::Errored,
-                        result: None,
-                        error: Some(crate::crash_message(agent_name, status, stderr_tail)),
-                        session_id: Some(self.session_id.clone()),
-                    }))
+                    .send(Ok(crate::unfinished_turn_exit(
+                        agent_name, status, stderr_tail, self.session_id.clone(),
+                    )))
                     .await;
             }
         }

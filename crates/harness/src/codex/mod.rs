@@ -1883,18 +1883,14 @@ async fn run_session(session: Session) {
             // A child KILLED mid-turn (OS memory pressure, `killall codex`)
             // must not read as a silent success — codex.ts's signal-death
             // handling, reduced to the turn-in-flight case.
-            let status = child.try_wait().ok().flatten();
+            let status = tokio::time::timeout(Duration::from_millis(200), child.wait())
+                .await
+                .ok()
+                .and_then(Result::ok);
             let _ = event_tx
-                .send(Ok(AgentEvent::Done {
-                    status: DoneStatus::Errored,
-                    result: None,
-                    error: Some(crate::crash_message(
-                        "codex app-server",
-                        status,
-                        &stderr_tail,
-                    )),
-                    session_id: Some(thread_id.clone()),
-                }))
+                .send(Ok(crate::unfinished_turn_exit(
+                    "codex app-server", status, &stderr_tail, thread_id.clone(),
+                )))
                 .await;
         }
     }

@@ -734,6 +734,39 @@ fn crash_diagnostics_redact_credentials_but_keep_context() {
     assert!(!message.contains("secret-one"));
 }
 
+/// A successful process exit without a terminal turn event leaves its saved
+/// session available for the next turn.
+pub(crate) fn unfinished_turn_exit(
+    name: &str,
+    status: Option<std::process::ExitStatus>,
+    stderr: &StderrTail,
+    session_id: String,
+) -> AgentEvent {
+    let clean = status.is_some_and(|status| status.success());
+    AgentEvent::Done {
+        status: if clean { DoneStatus::Interrupted } else { DoneStatus::Errored },
+        result: None,
+        error: (!clean).then(|| crash_message(name, status, stderr)),
+        session_id: Some(session_id),
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn unfinished_turn_exit_preserves_the_session_and_classifies_the_exit_status() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let tail = StderrTail::default();
+    let exit = |status| unfinished_turn_exit("agent", status, &tail, "saved".to_owned());
+    assert!(matches!(exit(Some(std::process::ExitStatus::from_raw(0))),
+        AgentEvent::Done { status: DoneStatus::Interrupted, error: None, session_id: Some(id), .. }
+        if id == "saved"));
+    for status in [None, Some(std::process::ExitStatus::from_raw(1 << 8))] {
+        assert!(matches!(exit(status),
+            AgentEvent::Done { status: DoneStatus::Errored, error: Some(_), .. }));
+    }
+}
+
 /// The full crash message: status plus the stderr tail when there is one.
 pub(crate) fn crash_message(
     name: &str,
