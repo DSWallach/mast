@@ -1286,8 +1286,29 @@ async fn worker_waiting_on_a_running_command_is_not_nudged_but_a_stopped_one_is(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worker_that_reported_and_waits_for_a_go_is_not_nudged() {
     let rig = Rig::new().await;
-    auto_continue_worker(&rig, "go-worker", "active");
-    rig.wakes.set_settings(ORCH, WakeSettings { auto_continue: true, ..Default::default() }).await;
+    // The report needs a parent in the worker's Space, unlike the rig's ORCH.
+    let ws = &rig.core.workspace;
+    ws.create_space("space-go", &rig.core.device_id, "/tmp", None, false).unwrap();
+    ws.create_chat_with_parent("go-orch", Some("space-go"), None, None, None, None).unwrap();
+    for chat in ["go-worker", "go-silent"] {
+        ws.create_chat_with_parent(chat, Some("space-go"), None, None, None, Some("go-orch".into())).unwrap();
+    }
+    let actor = mast_proto::WorkOutlineActor {
+        kind: mast_proto::WorkOutlineActorKind::User,
+        device_id: rig.core.device_id.clone(),
+        ..Default::default()
+    };
+    let mutate = |value: serde_json::Value| {
+        let mutation: mast_proto::WorkOutlineMutation = serde_json::from_value(value).unwrap();
+        ws.work_outline_mutate(&mutation, &actor, &[]).unwrap();
+    };
+    for chat in ["go-worker", "go-silent"] {
+        let operation = format!("item-{chat}");
+        mutate(serde_json::json!({"op": "createWorkItem", "spaceId": "space-go", "title": "Phased item", "status": "active", "operationId": operation}));
+        let item = mast_proto::derive_id(&operation, mast_proto::roles::ITEM);
+        mutate(serde_json::json!({"op": "assignChatToWorkItem", "chatId": chat, "workItemId": item, "operationId": format!("assign-{chat}")}));
+    }
+    rig.wakes.set_settings("go-orch", WakeSettings { auto_continue: true, ..Default::default() }).await;
     // The report lands after the assignment and after the last instruction
     // (there is none), so the parent owns the next step.
     rig.clock.store(chrono::Utc::now().timestamp_millis() + 1_000, Ordering::SeqCst);
@@ -1295,6 +1316,8 @@ async fn worker_that_reported_and_waits_for_a_go_is_not_nudged() {
     auto_continue_finish(&rig, "go-worker").await;
     rig.settle().await;
     assert!(!rig.nudge_issued("go-worker").await, "a worker waiting for a GO after its report gets no nudge");
+    auto_continue_finish(&rig, "go-silent").await;
+    assert!(rig.nudge_issued("go-silent").await, "a sibling that has not reported is still nudged");
     rig.core.shutdown().await;
 }
 
