@@ -182,10 +182,9 @@ Chats without a selected revision or without an assignment:
 - A chat assigned to a live work item but with no selected revision gets a
   revision on an empty base: the Mast-global entries only, so none of the
   item's unapplied instructions are applied by the push.
-- A chat with a selected revision but no assignment uses the selected
-  revision's work item.
-- A chat with neither has no work item to build a revision for and is left
-  alone; it takes the Mast-global list at its next launch.
+- A chat with no assignment cannot apply a revision ("Assign the Chat to a
+  work item before applying instructions"), so it is left alone; it takes the
+  Mast-global list once it is assigned again or at its next launch.
 
 ### Proposals
 

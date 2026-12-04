@@ -400,13 +400,9 @@ impl RegistryDoc {
         if quiet_directives && !mast_global_changed {
             return DirectiveRefresh::NotNeeded;
         }
-        // A Mast-global change reaches a chat with no assignment through its
-        // selected revision's item.
-        let Some(work_item_id) = self
-            .chat_work_item(chat_id)
-            .or_else(|| mast_global_changed.then(|| revision.work_item_id.clone()))
-            .filter(|id| !id.is_empty())
-        else {
+        // A chat with no assignment cannot apply a revision; it takes the
+        // current list when it is assigned or launched again.
+        let Some(work_item_id) = self.chat_work_item(chat_id) else {
             return DirectiveRefresh::NotNeeded;
         };
         let current = self.directives_section(&space_id, &work_item_id, now_ms).map(|s| s.delivery_key);

@@ -315,7 +315,7 @@ fn instruction_revision_mast_global_reaches_a_chat_with_no_selected_revision() {
 }
 
 #[test]
-fn instruction_revision_mast_global_reaches_a_chat_with_no_assignment() {
+fn instruction_revision_mast_global_waits_for_a_chat_with_no_assignment() {
     let (mut doc, _, b) = fixture("dev-a", "dev-a");
     instruct(&mut doc, "i-b", Some(&b), "Item B rule");
     let first = revision(&mut doc, "r-1", &b, None, true).unwrap();
@@ -330,9 +330,19 @@ fn instruction_revision_mast_global_reaches_a_chat_with_no_assignment() {
     .unwrap();
     assert_eq!(doc.directive_refresh("c1", NOW, true), DirectiveRefresh::NotNeeded);
     global(&mut doc, "g-1", "Prefer small commits.").unwrap();
-    // The selected revision's item stands in for the missing assignment.
-    let second = refresh(&mut doc, "r-2").expect("the unassigned chat gets the Mast-global list");
-    assert_eq!(doc.instruction_revision(&second).unwrap().work_item_id, b);
+    // An unassigned chat cannot apply a revision, so it is not asked to; it
+    // takes the list once it is assigned again.
+    assert_eq!(doc.directive_refresh("c1", NOW, true), DirectiveRefresh::NotNeeded);
+    apply(
+        &mut doc,
+        WorkOutlineMutation::AssignChatToWorkItem(AssignChatToWorkItemParams {
+            chat_id: "c1".into(),
+            work_item_id: b.clone(),
+            operation_id: "op-reassign".into(),
+        }),
+    )
+    .unwrap();
+    let second = refresh(&mut doc, "r-2").expect("the reassigned chat gets the Mast-global list");
     let texts: Vec<_> = body(&doc, &second).entries.iter().map(|e| e.text.clone()).collect();
     assert_eq!(texts, ["Prefer small commits.", "Item B rule"]);
     assert_eq!(refresh(&mut doc, "r-3"), None);
