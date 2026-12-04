@@ -288,6 +288,12 @@ impl SmallWorld {
                 let chat_b = [user(crash.0, crash.1, at_b + 2_000), reply("assistant-1", at_b + 3_000)];
                 world.chats[Self::HANDOFF_DIRECTIVES_CHAT_A].entries.extend(chat_a);
                 world.chats[Self::HANDOFF_DIRECTIVES_CHAT_B].entries.extend(chat_b);
+                // Chat B is handed off, and a hand-off refuses a chat whose execution root is gone,
+                // so keep the worktree the base world deletes.
+                let worktree = world.chats[Self::HANDOFF_DIRECTIVES_CHAT_B].worktree.clone();
+                for fixture in world.worktrees.iter_mut().filter(|fixture| fixture.path == worktree) {
+                    fixture.state = WorktreeState::Clean;
+                }
             }
             _ => {}
         }
