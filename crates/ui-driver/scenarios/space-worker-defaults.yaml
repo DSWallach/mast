@@ -10,8 +10,8 @@ steps:
   - settle
   - click: "#outline-space-root-entry"
     caption: Open the Space root page.
-  - click: "#details-collapse-all"
-    caption: Collapse every section.
+  - click: "#detail-section-required-actions-toggle"
+    caption: Collapse Required actions so Models fits on screen.
   - click: "#detail-section-models-toggle"
     caption: Open Models.
   - expect:
