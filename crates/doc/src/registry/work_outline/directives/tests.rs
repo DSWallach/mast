@@ -690,6 +690,7 @@ mod enforcement {
                 role: None,
                 base_revision_id: base.map(str::to_owned),
                 directives,
+                mast_global: false,
             }),
         )
         .unwrap()

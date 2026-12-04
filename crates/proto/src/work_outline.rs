@@ -1559,6 +1559,7 @@ impl WorkOutlineSnapshot {
             && self.space_settings == other.space_settings
             && self.templates == other.templates
             && self.standing_roles == other.standing_roles
+            && self.mast_global_entry_count == other.mast_global_entry_count
     }
 
     /// The Linear issue reference of an item (provider `linear`, type
@@ -3530,6 +3531,7 @@ mod tests {
             space_settings: Default::default(),
             templates: Vec::new(),
             standing_roles: Vec::new(),
+            mast_global_entry_count: 0,
         };
         let actor_json =
             json!({"kind":"agent","deviceId":"dev-1","chatId":"chat-1","messageId":"msg-1"});
@@ -3715,6 +3717,10 @@ mod tests {
             edit(&mut b.standing_roles[0]);
             assert!(!a.same_content_as(&b));
         }
+        // A Mast-global row change alone is a new frame.
+        let mut global = a.clone();
+        global.mast_global_entry_count = 1;
+        assert!(!a.same_content_as(&global));
         let mut same = a.clone();
         same.revision = 9;
         assert!(a.same_content_as(&same));
