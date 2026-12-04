@@ -664,6 +664,51 @@ mod tests {
         assert_eq!(*lookup.sizes.lock().unwrap().last().unwrap(), keyed.len());
     }
 
+    /// Measurement rig: the workload measured live before the fix (23 watched
+    /// branches without a PR on one repository, watchers started at staggered times) run
+    /// for ten simulated minutes. Before, every due refresh spent one
+    /// `gh pr list` per head selector (two per branch); now every provider
+    /// call is one GraphQL request for all due branches of the repository.
+    #[tokio::test(start_paused = true)]
+    async fn measured_workload_cuts_provider_calls_at_least_tenfold() {
+        const WATCHERS: usize = 23;
+        const SELECTORS_PER_BRANCH: usize = 2;
+        const MINUTES: u64 = 10;
+        let (service, lookup) = batch_service(Ok(None));
+        let mut watchers: Vec<(ChangeRequestCacheKey, CheckoutSourceContext, DemandLease, Instant)> = (0..WATCHERS)
+            .map(|n| {
+                let source = source(&format!("feature/{n}"));
+                let key = cache_key(&format!("checkout-{n}"), &source);
+                let lease = service.acquire(key.clone());
+                // Spread the first polls over one TTL, as chats open at different times.
+                let start = Instant::now() + WITHOUT_CHANGE_REQUEST_TTL.mul_f64(n as f64 / WATCHERS as f64);
+                (key, source, lease, start)
+            })
+            .collect();
+        let end = Instant::now() + Duration::from_secs(MINUTES * 60);
+        while Instant::now() < end {
+            for (key, source, _, next) in &mut watchers {
+                if Instant::now() >= *next {
+                    *next = service.refresh(key, source).await.1;
+                }
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        let sizes = lookup.sizes.lock().unwrap().clone();
+        let resolved: usize = sizes.iter().sum();
+        let before_per_min = (resolved * SELECTORS_PER_BRANCH) as f64 / MINUTES as f64;
+        let after_per_min = lookup.calls.load(Ordering::Acquire) as f64 / MINUTES as f64;
+        eprintln!(
+            "change-request gh calls/min: before {before_per_min:.1} (one `gh pr list` per selector), \
+             after {after_per_min:.1} (one GraphQL call per due batch); {resolved} branch refreshes in {MINUTES} min"
+        );
+        assert!(after_per_min * 10.0 <= before_per_min, "{after_per_min} vs {before_per_min}");
+        // Every branch still refreshed about once per TTL.
+        let per_branch = resolved as f64 / WATCHERS as f64;
+        let expected = (MINUTES * 60) as f64 / WITHOUT_CHANGE_REQUEST_TTL.as_secs_f64();
+        assert!(per_branch >= expected * 0.8, "{per_branch} refreshes per branch, expected ~{expected}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_visible_pull_request_still_refreshes_within_its_ttl() {
         let (service, lookup) = batch_service(Ok(Some(pull_request(90))));
