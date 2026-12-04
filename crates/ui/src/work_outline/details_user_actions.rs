@@ -651,7 +651,22 @@ impl WorkItemDetails {
             forced_open,
             theme,
             cx,
-            |this, _| this.required_actions.clone().into_any_element(),
+            |this, cx| {
+                // The Item tab beside a chat explains an ask; the full page
+                // explains the section.
+                let explainer = if this.embedded {
+                    &crate::guided_help::ITEM_PANE_ASK
+                } else {
+                    &crate::guided_help::ITEM_REQUIRED_ACTIONS
+                };
+                let theme = Theme::of(cx).clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(crate::components::explainer(explainer, &theme, cx))
+                    .child(this.required_actions.clone())
+                    .into_any_element()
+            },
         );
         Some(
             div()
