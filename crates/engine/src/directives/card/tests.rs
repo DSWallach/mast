@@ -56,6 +56,7 @@ fn row(
         approved,
         weight: Default::default(),
         undoable: false,
+        migration_choice: false,
         overrides: None,
         offered_supersedes: Vec::new(),
         ledger_version: 0,

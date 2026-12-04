@@ -25,7 +25,11 @@
 //! model: a verified user source is provisional for
 //! [`limits::AUTO_CONFIRM_MS`], and any other unreviewed proposal is never in
 //! force and reads as rejected (unreviewed) after
-//! [`limits::UNREVIEWED_EXPIRY_MS`]. The ledger migration rewrites them.
+//! [`limits::UNREVIEWED_EXPIRY_MS`]. The ledger migration (T5) rewrites the
+//! ones in force or pending as v2 rows; a legacy `rule` or `preference` in
+//! force then waits for the user's choice ([`DirectiveView::migration_choice`]):
+//! make it an instruction, keep it as an override, or retire it. Until then
+//! it stays in force at approved weight and never lapses.
 //!
 //! Model and rules: `docs/internal/directives.md`. All enums are lenient.
 
@@ -87,6 +91,16 @@ pub mod roles {
     pub const SET_REVISION: &str = "directiveSetRevision";
 }
 
+/// The `reason` of the set revision the ledger migration records (D-98).
+pub const MIGRATION_REVISION_REASON: &str = "migration";
+/// The operation-id seed of the ledger migration: the pass of one project's
+/// set is `derive_id("<space>/<project or space>/ledger-v2", ..)`.
+pub const LEDGER_MIGRATION_SEED: &str = "ledger-v2";
+/// The expiry reason of a legacy row made an instruction.
+pub const MADE_INSTRUCTION_REASON: &str = "made an instruction";
+/// The expiry reason of a legacy row re-recorded as an override.
+pub const KEPT_AS_OVERRIDE_REASON: &str = "kept as an override";
+
 /// The reason an unreviewed agent proposal reads as rejected.
 pub const UNREVIEWED_REASON: &str = "unreviewed";
 
@@ -106,6 +120,8 @@ pub const CARD_FACT_NEW: &str = "New";
 pub const CARD_FACT_DROPPED: &str = "Dropped";
 pub const CARD_FACT_CHANGED: &str = "Changed";
 pub const CARD_FACT_AGENT_PROPOSALS: &str = "Agent proposals";
+/// Legacy rules waiting for the migration choice (T5).
+pub const CARD_FACT_LEGACY_RULES: &str = "Legacy rules";
 
 /// Lenient: an unknown kind reads as `unknown` (mutators reject it).
 /// `rule` and `preference` are legacy: readable, no longer proposable (D-98).
@@ -711,6 +727,12 @@ pub struct DirectiveView {
     /// (`reject`) still takes it back and restores what it replaced.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undoable: bool,
+    /// Ledger migration (T5, D-98): a legacy `rule` or `preference` in force
+    /// that waits for the user's choice (make instruction, keep as override,
+    /// or retire). It stays in force at approved weight and never lapses
+    /// until then; Accept all does not answer it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub migration_choice: bool,
     /// What an `override` overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overrides: Option<DirectiveOverrides>,
@@ -762,11 +784,14 @@ impl DirectiveView {
     }
 
     /// Waiting for the user's review: a legacy proposal or provisional row,
-    /// or a ledger-v2 row in force unapproved or still undoable.
+    /// a ledger-v2 row in force unapproved or still undoable, or a migrated
+    /// legacy rule waiting for its migration choice.
     pub fn awaits_review(&self) -> bool {
         match self.status {
             DirectiveStatus::Proposed => true,
-            DirectiveStatus::Active => self.provisional || self.unapproved() || self.undoable,
+            DirectiveStatus::Active => {
+                self.provisional || self.unapproved() || self.undoable || self.migration_choice
+            }
             _ => false,
         }
     }
@@ -1201,6 +1226,7 @@ pub fn resolve_directives(
                 approved,
                 weight,
                 undoable,
+                migration_choice: record.is_v2() && record.kind.is_legacy() && in_force && approved,
                 overrides: record.overrides.clone(),
                 offered_supersedes: Vec::new(),
                 ledger_version: record.ledger_version,
@@ -1414,6 +1440,10 @@ pub struct DirectiveSetRevision {
     pub created_by: Option<WorkOutlineActor>,
     #[serde(default)]
     pub created_at: i64,
+    /// Why the revision was recorded when not by a hand-off or a review:
+    /// [`MIGRATION_REVISION_REASON`] for the ledger migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Whether a directive belongs to the set of `project_item_id`: Space-root
@@ -1610,6 +1640,17 @@ pub enum DirectiveDecisionAction {
     /// Ledger v2: the user looked at a user-cited row; it is no longer
     /// undoable.
     Seen,
+    /// Migration choice (T5): approve an instruction at the matching level
+    /// (a Space-root row becomes a Space instruction, an item-scoped one an
+    /// instruction on that item) and retire the legacy row, in one batch.
+    /// `text` rewords it.
+    MakeInstruction,
+    /// Migration choice (T5): as [`Self::MakeInstruction`], but a Mast-global
+    /// instruction (only when the user picks it).
+    MakeGlobalInstruction,
+    /// Migration choice (T5): re-record the legacy row as an approved
+    /// override (default lapse 24 hours, or `expiresAt`), retiring the row.
+    KeepAsOverride,
     #[doc(hidden)]
     #[serde(other)]
     Unknown,

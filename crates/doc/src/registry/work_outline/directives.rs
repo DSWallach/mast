@@ -202,6 +202,7 @@ fn decode_set_revision(row: &RegistryRow) -> Option<DirectiveSetRevision> {
         holder_chat_id: str_field(row, "holderChatId"),
         created_by: actor_field(row, "createdBy"),
         created_at: i64_field(row, "createdAt").unwrap_or(0),
+        reason: str_field(row, "reason"),
     })
 }
 
@@ -824,6 +825,9 @@ impl RegistryDoc {
         let mut plan = Vec::new();
         let mut named = BTreeSet::new();
         let mut new_links: Vec<(String, String)> = Vec::new();
+        let mut next_seq = records.iter().map(|r| r.seq).max().unwrap_or(0);
+        let mut global: Option<migrate::GlobalInstruction> = None;
+        let mut made = false;
         for decision in &p.decisions {
             let record = record_of(&decision.directive_id)
                 .ok_or_else(|| not_found(format!("Directive {} is not in this Space", decision.directive_id)))?;
@@ -835,6 +839,26 @@ impl RegistryDoc {
                 check_text("The reason", reason, dlimits::MAX_REASON_CHARS, false)?;
             }
             match decision.action {
+                DirectiveDecisionAction::Approve | DirectiveDecisionAction::Edit if view.migration_choice => {
+                    return Err(invalid(format!(
+                        "{} is a legacy rule: make it an instruction, keep it as an override, or retire it",
+                        view.label
+                    )));
+                }
+                DirectiveDecisionAction::MakeInstruction
+                | DirectiveDecisionAction::MakeGlobalInstruction
+                | DirectiveDecisionAction::KeepAsOverride => {
+                    let making = decision.action != DirectiveDecisionAction::KeepAsOverride;
+                    if making && std::mem::replace(&mut made, true) {
+                        return Err(invalid("Make one legacy rule an instruction per review"));
+                    }
+                    let (writes, instruction) =
+                        self.plan_migration_choice(p, decision, record, view, actor, &mut next_seq, now_ms)?;
+                    plan.extend(writes);
+                    if instruction.is_some() {
+                        global = instruction;
+                    }
+                }
                 DirectiveDecisionAction::Approve | DirectiveDecisionAction::Edit => {
                     let text = match decision.action {
                         DirectiveDecisionAction::Edit => {
@@ -1003,7 +1027,8 @@ impl RegistryDoc {
                         DirectiveAcceptScope::All => view.awaits_review(),
                         _ => view.provisional || view.undoable,
                     };
-                    if !in_set || !pending || named.contains(&view.id) {
+                    // A legacy rule waits for its own choice (T5).
+                    if !in_set || !pending || view.migration_choice || named.contains(&view.id) {
                         continue;
                     }
                     let mut fields =
@@ -1017,7 +1042,31 @@ impl RegistryDoc {
                 }
             }
         }
-        self.commit(plan, &[])
+        match global {
+            None => self.commit(plan, &[]),
+            // A Mast-global instruction is user config: the review joins its
+            // batch (one commit).
+            Some(instruction) => {
+                let joined = plan
+                    .into_iter()
+                    .map(|w| {
+                        if !w.keep_clocks.is_empty() || w.stamp_hlc.is_some() {
+                            return Err(invalid("The review cannot join a user-config write"));
+                        }
+                        Ok((w.kind, w.id, w.op, w.set))
+                    })
+                    .collect::<Outcome<Vec<_>>>()?;
+                self.approve_user_instruction_proposal(
+                    &instruction.row_id,
+                    &instruction.text,
+                    &instruction.source_proposal_id,
+                    instruction.provenance,
+                    actor,
+                    now_ms,
+                    joined,
+                )
+            }
+        }
     }
 
     /// `recordDirectiveCopy`.
@@ -1421,6 +1470,9 @@ pub fn is_directive_mutation(mutation: &WorkOutlineMutation) -> bool {
             | WorkOutlineMutation::SetDirectiveAutoAccept(_)
     )
 }
+
+mod migrate;
+pub use migrate::LedgerMigration;
 
 #[cfg(test)]
 mod retire_tests;

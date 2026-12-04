@@ -1374,3 +1374,318 @@ fn directive_cache_drops_a_resolve_that_raced_a_write() {
     assert_eq!(doc.directive_views(SPACE, NOW).len(), 2);
 }
 
+
+// ── the ledger-v2 migration (T5) ────────────────────────────────────────────
+
+/// Rewrite a stored row's kind (legacy kinds can no longer be proposed).
+fn set_kind(doc: &mut RegistryDoc, id: &str, kind: DirectiveKind) {
+    let set = BTreeMap::from([("kind".to_owned(), json!(kind.as_str()))]);
+    doc.commit(vec![Planned::update(KIND_DIRECTIVES, id, set)], &[]).unwrap();
+}
+
+fn record(doc: &RegistryDoc, id: &str) -> DirectiveRecord {
+    doc.directive_records(SPACE).into_iter().find(|r| r.id == id).unwrap()
+}
+
+fn in_force(doc: &RegistryDoc, at: i64) -> BTreeSet<String> {
+    doc.directive_views(SPACE, at).into_iter().filter(|v| v.in_force()).map(|v| v.id).collect()
+}
+
+struct Legacy {
+    doc: RegistryDoc,
+    work_item: String,
+    proposed: String,
+    old_proposal: String,
+    provisional: String,
+    confirmed: String,
+    approved: String,
+    item_scoped: String,
+    done_item: String,
+    rule: String,
+    cited_rule: String,
+    rejected: String,
+    retired: String,
+}
+
+/// A Space whose ledger holds every first-model state, written while a peer
+/// without `directive-ledger-v2` held the gate, which then opens.
+fn legacy_fixture() -> Legacy {
+    let mut doc = doc_with_spaces("dev-a");
+    doc.upsert_device(&peer("dev-a", "laptop", Some(0), true)).unwrap();
+    doc.upsert_device(&peer("dev-b", "desktop", Some(DAY), false)).unwrap();
+    let work_item = item(&mut doc, "op-w", None);
+    let finished = item(&mut doc, "op-done", None);
+    assign(&mut doc, "as-1", "c1", &work_item);
+    let agent_at = |doc: &mut RegistryDoc, mutation: WorkOutlineMutation, at: i64| {
+        directive_id(doc.apply_work_outline_mutation(&mutation, &agent("c1"), at))
+    };
+    let proposed = agent_at(&mut doc, propose("p-1", "Proposed by an agent", &[], None), NOW - DAY);
+    let old_proposal = agent_at(&mut doc, propose("p-2", "Never reviewed", &[], None), NOW - 8 * DAY);
+    let provisional = agent_at(&mut doc, propose("p-3", "Cited an hour ago", &[], Some(cited("c1"))), NOW - HOUR);
+    let confirmed = agent_at(&mut doc, propose("p-4", "Cited two days ago", &[], Some(cited("c1"))), NOW - 2 * DAY);
+    let approved = agent_at(&mut doc, propose("p-5", "Approved decision", &[], None), NOW - 3 * DAY);
+    let item_scoped = agent_at(
+        &mut doc,
+        propose_kind("p-6", DirectiveKind::Decision, DirectiveScope::work_item(work_item.clone()), None),
+        NOW - 3 * DAY,
+    );
+    let done_item = directive_id(user_at(
+        &mut doc,
+        propose_kind("p-7", DirectiveKind::Decision, DirectiveScope::work_item(finished.clone()), None),
+        NOW - 3 * DAY,
+    ));
+    let rule = agent_at(&mut doc, propose("p-8", "Slots a to c", &[], None), NOW - 10 * DAY);
+    let cited_rule = agent_at(&mut doc, propose("p-9", "Desktop only", &[], Some(cited("c1"))), NOW - 10 * DAY);
+    let rejected = agent_at(&mut doc, propose("p-10", "Rejected", &[], None), NOW - DAY);
+    let retired = agent_at(&mut doc, propose("p-11", "Retired", &[], None), NOW - DAY);
+    let decisions = [&approved, &item_scoped, &rule, &retired]
+        .iter()
+        .map(|id| decide(id, DirectiveDecisionAction::Approve))
+        .chain([decide(&rejected, DirectiveDecisionAction::Reject)])
+        .collect();
+    user_at(&mut doc, review("rv-1", decisions, None), NOW - 2 * DAY).unwrap();
+    user_at(&mut doc, review("rv-2", vec![decide(&retired, DirectiveDecisionAction::Retire)], None), NOW - DAY).unwrap();
+    set_kind(&mut doc, &rule, DirectiveKind::Rule);
+    set_kind(&mut doc, &cited_rule, DirectiveKind::Preference);
+    // The finished item completes with its v1 row still in force.
+    apply(
+        &mut doc,
+        WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+            work_item_id: finished,
+            changes: WorkItemChanges { status: Some(WorkItemStatus::Completed), ..Default::default() },
+            operation_id: "done".into(),
+        }),
+    )
+    .unwrap();
+    assert!(doc.directive_records(SPACE).iter().all(|r| !r.is_v2()), "the fixture is first-model only");
+    Legacy {
+        doc,
+        work_item,
+        proposed,
+        old_proposal,
+        provisional,
+        confirmed,
+        approved,
+        item_scoped,
+        done_item,
+        rule,
+        cited_rule,
+        rejected,
+        retired,
+    }
+}
+
+#[test]
+fn ledger_migration_waits_for_the_v2_gate() {
+    let mut f = legacy_fixture();
+    let generation = f.doc.generation();
+    let report = f.doc.migrate_directive_ledger(SPACE, NOW).unwrap();
+    assert_eq!(report.blocked_by, vec!["desktop".to_owned()]);
+    assert!(!report.wrote());
+    assert_eq!(f.doc.generation(), generation, "nothing is written while the gate is closed");
+}
+
+#[test]
+fn ledger_migration_rewrites_every_legacy_state_once() {
+    let mut f = legacy_fixture();
+    f.doc.upsert_device(&peer("dev-b", "desktop", Some(DAY), true)).unwrap();
+    let before_force = in_force(&f.doc, NOW);
+    let before: HashMap<String, DirectiveStatus> =
+        f.doc.directive_views(SPACE, NOW).into_iter().map(|v| (v.id, v.status)).collect();
+
+    let report = f.doc.migrate_directive_ledger(SPACE, NOW).unwrap();
+    assert!(report.blocked_by.is_empty());
+    let mut migrated = report.migrated.clone();
+    migrated.sort();
+    let mut expected = vec![
+        f.proposed.clone(),
+        f.provisional.clone(),
+        f.confirmed.clone(),
+        f.approved.clone(),
+        f.item_scoped.clone(),
+        f.rule.clone(),
+        f.cited_rule.clone(),
+    ];
+    expected.sort();
+    assert_eq!(migrated, expected);
+    assert_eq!(report.kept_v1, vec![f.done_item.clone()]);
+    let mut choices = report.choices.clone();
+    choices.sort();
+    let mut rules = vec![f.rule.clone(), f.cited_rule.clone()];
+    rules.sort();
+    assert_eq!(choices, rules);
+    // One revision for the Space-level set (no project in this Space).
+    assert_eq!(report.revisions.len(), 1);
+    let revision = f.doc.directive_set_revisions(SPACE).into_iter().find(|r| r.id == report.revisions[0]).unwrap();
+    assert_eq!(revision.reason.as_deref(), Some(MIGRATION_REVISION_REASON));
+    assert_eq!(revision.created_by.as_ref().map(|a| a.kind), Some(WorkOutlineActorKind::System));
+
+    // No directive in force before is out of force after.
+    let after_force = in_force(&f.doc, NOW);
+    assert!(before_force.is_subset(&after_force), "{before_force:?} ⊄ {after_force:?}");
+
+    // Agent proposals: in force unapproved, lapsing 7 days after creation.
+    let proposed = view(&f.doc, &f.proposed);
+    assert!(proposed.unapproved());
+    assert_eq!(proposed.expires_when, Some(DirectiveExpiry::At { at: NOW - DAY + 7 * DAY }));
+    assert!(matches!(view_at(&f.doc, &f.proposed, NOW + 6 * DAY + 1).status, DirectiveStatus::Expired { .. }));
+    // A cited row past its 24 hours is approved and seen; a provisional one
+    // is approved and still undoable.
+    let confirmed = view(&f.doc, &f.confirmed);
+    assert!(confirmed.approved && !confirmed.undoable && !confirmed.awaits_review());
+    let provisional = view(&f.doc, &f.provisional);
+    assert!(provisional.approved && provisional.undoable);
+    // Approved decisions keep their kind; the 7 days start now, or the item.
+    let approved = view(&f.doc, &f.approved);
+    assert_eq!((approved.kind, approved.status.clone()), (DirectiveKind::Decision, DirectiveStatus::Active));
+    assert_eq!(approved.expires_when, Some(DirectiveExpiry::At { at: NOW + 7 * DAY }));
+    assert_eq!(
+        view(&f.doc, &f.item_scoped).expires_when,
+        Some(DirectiveExpiry::ItemCompleted { work_item_id: f.work_item.clone() })
+    );
+    // Legacy rules: in force at approved weight, no lapse, waiting.
+    for id in [&f.rule, &f.cited_rule] {
+        let rule = view(&f.doc, id);
+        assert!(rule.migration_choice && rule.approved && rule.awaits_review(), "{rule:?}");
+        assert_eq!(rule.expires_when, None);
+        assert_eq!(view_at(&f.doc, id, NOW + 365 * DAY).status, DirectiveStatus::Active, "never lapses");
+    }
+    // Rejected, retired and lapsed rows keep their first-model reading.
+    for id in [&f.rejected, &f.retired, &f.old_proposal, &f.done_item] {
+        assert!(!record(&f.doc, id).is_v2(), "{id}");
+        assert_eq!(view(&f.doc, id).status, before[id.as_str()]);
+    }
+
+    // A second run writes nothing.
+    let generation = f.doc.generation();
+    let again = f.doc.migrate_directive_ledger(SPACE, NOW).unwrap();
+    assert!(!again.wrote(), "{again:?}");
+    assert_eq!(f.doc.generation(), generation);
+}
+
+#[test]
+fn ledger_migration_records_one_revision_per_project_set() {
+    let mut doc = doc_with_spaces("dev-a");
+    doc.upsert_device(&peer("dev-b", "desktop", Some(DAY), false)).unwrap();
+    let alpha = project(&mut doc, "op-alpha");
+    let task = item(&mut doc, "op-task", Some(&alpha));
+    let root = directive_id(apply(&mut doc, propose("p-1", "Space rule", &[], None)));
+    let scoped = directive_id(apply(
+        &mut doc,
+        propose_kind("p-2", DirectiveKind::Decision, DirectiveScope::work_item(task), None),
+    ));
+    doc.upsert_device(&peer("dev-b", "desktop", Some(DAY), true)).unwrap();
+    assert!(!record(&doc, &root).is_v2() && !record(&doc, &scoped).is_v2());
+    let report = doc.migrate_directive_ledger(SPACE, NOW).unwrap();
+    let revisions = doc.directive_set_revisions(SPACE);
+    let sets: BTreeSet<Option<String>> = revisions
+        .iter()
+        .filter(|r| report.revisions.contains(&r.id))
+        .map(|r| r.project_item_id.clone())
+        .collect();
+    assert_eq!(sets, BTreeSet::from([None, Some(alpha.clone())]));
+    let project_set = revisions.iter().find(|r| r.project_item_id.as_deref() == Some(alpha.as_str())).unwrap();
+    assert_eq!(project_set.entries.len(), 2, "the project's set holds both rows");
+}
+
+fn legacy_rule_doc() -> (RegistryDoc, String) {
+    let mut f = legacy_fixture();
+    f.doc.upsert_device(&peer("dev-b", "desktop", Some(DAY), true)).unwrap();
+    f.doc.migrate_directive_ledger(SPACE, NOW).unwrap();
+    (f.doc, f.rule)
+}
+
+fn choose(id: &str, action: DirectiveDecisionAction) -> DirectiveDecision {
+    decide(id, action)
+}
+
+#[test]
+fn make_instruction_writes_one_space_instruction_and_retires_the_directive() {
+    let (mut doc, rule) = legacy_rule_doc();
+    let generation = doc.generation();
+    let before = doc.work_outline_snapshot(SPACE, true).instructions.len();
+    apply(&mut doc, review("mk-1", vec![choose(&rule, DirectiveDecisionAction::MakeInstruction)], None)).unwrap();
+    assert_eq!(doc.generation(), generation + 1, "one batch");
+    let instructions = doc.work_outline_snapshot(SPACE, true).instructions;
+    assert_eq!(instructions.len(), before + 1);
+    let made = instructions.iter().find(|i| i.text == "Slots a to c").expect("the new instruction");
+    assert_eq!(made.work_item_id, None, "a Space-root rule is a Space instruction");
+    let retired = view(&doc, &rule);
+    assert!(retired.status.is_retired(), "{:?}", retired.status);
+    assert_eq!(retired.expiry.and_then(|m| m.reason).as_deref(), Some(MADE_INSTRUCTION_REASON));
+    // A replay of the same review writes nothing more.
+    apply(&mut doc, review("mk-1", vec![choose(&rule, DirectiveDecisionAction::MakeInstruction)], None)).unwrap_err();
+    assert_eq!(doc.work_outline_snapshot(SPACE, true).instructions.len(), before + 1);
+}
+
+#[test]
+fn make_global_instruction_writes_user_config_with_the_review() {
+    let (mut doc, rule) = legacy_rule_doc();
+    let generation = doc.generation();
+    let mut decision = choose(&rule, DirectiveDecisionAction::MakeGlobalInstruction);
+    decision.text = Some("Desktop slots a to c by default".into());
+    apply(&mut doc, review("mk-g", vec![decision], None)).unwrap();
+    assert_eq!(doc.generation(), generation + 1, "one batch");
+    let global = doc.user_instructions(false);
+    assert_eq!(global.len(), 1);
+    assert_eq!(global[0].text, "Desktop slots a to c by default");
+    assert_eq!(
+        doc.overlay_row(mast_proto::user_config::KIND_USER_INSTRUCTIONS, &global[0].id).and_then(|row| super::super::materialize::str_field(&row, "sourceProposalId")),
+        Some(rule.clone())
+    );
+    assert!(view(&doc, &rule).status.is_retired());
+}
+
+#[test]
+fn keep_as_override_writes_an_approved_override_that_lapses_in_24_hours() {
+    let (mut doc, rule) = legacy_rule_doc();
+    apply(&mut doc, review("ko-1", vec![choose(&rule, DirectiveDecisionAction::KeepAsOverride)], None)).unwrap();
+    let legacy = view(&doc, &rule);
+    assert_eq!(legacy.expiry.and_then(|m| m.reason).as_deref(), Some(KEPT_AS_OVERRIDE_REASON));
+    let id = derive_id(&format!("ko-1/{rule}"), droles::DIRECTIVE);
+    let kept = view(&doc, &id);
+    assert_eq!(kept.kind, DirectiveKind::Override);
+    assert!(kept.approved && kept.in_force() && !kept.awaits_review(), "{kept:?}");
+    assert_eq!(kept.text, "Slots a to c");
+    assert_eq!(kept.expires_when, Some(DirectiveExpiry::At { at: NOW + 24 * HOUR }));
+    assert!(matches!(view_at(&doc, &id, NOW + 25 * HOUR).status, DirectiveStatus::Expired { .. }));
+
+    // The user may set the lapse; a past one is refused.
+    let (mut doc, rule) = legacy_rule_doc();
+    let mut decision = choose(&rule, DirectiveDecisionAction::KeepAsOverride);
+    decision.expires_at = Some(NOW - 1);
+    assert_eq!(apply(&mut doc, review("ko-2", vec![decision.clone()], None)).unwrap_err().code, WorkOutlineErrorCode::Invalid);
+    decision.expires_at = Some(NOW + 3 * DAY);
+    apply(&mut doc, review("ko-3", vec![decision], None)).unwrap();
+    let id = derive_id(&format!("ko-3/{rule}"), droles::DIRECTIVE);
+    assert_eq!(view(&doc, &id).expires_when, Some(DirectiveExpiry::At { at: NOW + 3 * DAY }));
+}
+
+#[test]
+fn a_legacy_rule_is_answered_only_by_a_migration_choice() {
+    let (mut doc, rule) = legacy_rule_doc();
+    // Approve and Edit are refused; Accept all leaves it waiting.
+    for action in [DirectiveDecisionAction::Approve, DirectiveDecisionAction::Edit] {
+        let mut decision = choose(&rule, action);
+        decision.text = Some("Reworded".into());
+        assert_eq!(apply(&mut doc, review("no-1", vec![decision], None)).unwrap_err().code, WorkOutlineErrorCode::Invalid);
+    }
+    apply(&mut doc, review("all-1", Vec::new(), Some(DirectiveAcceptScope::All))).unwrap();
+    assert!(view(&doc, &rule).migration_choice, "Accept all does not answer a legacy rule");
+    // A choice on a row that is not waiting is refused.
+    let decision_id = doc
+        .directive_views(SPACE, NOW)
+        .into_iter()
+        .find(|v| v.kind == DirectiveKind::Decision && v.in_force())
+        .unwrap()
+        .id;
+    assert_eq!(
+        apply(&mut doc, review("no-2", vec![choose(&decision_id, DirectiveDecisionAction::MakeInstruction)], None))
+            .unwrap_err()
+            .code,
+        WorkOutlineErrorCode::Invalid
+    );
+    // Retire is the third choice.
+    apply(&mut doc, review("rt-1", vec![choose(&rule, DirectiveDecisionAction::Retire)], None)).unwrap();
+    assert!(view(&doc, &rule).status.is_retired());
+}

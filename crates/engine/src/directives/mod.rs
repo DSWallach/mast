@@ -11,6 +11,7 @@ pub mod diff;
 pub mod import;
 pub mod ledger;
 pub mod memory;
+pub mod migrate;
 pub(crate) mod nudge;
 pub mod render;
 pub mod retire;

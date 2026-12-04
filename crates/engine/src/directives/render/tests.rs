@@ -131,6 +131,7 @@ fn revision(id: &str) -> DirectiveSetRevision {
         holder_chat_id: None,
         created_by: None,
         created_at: 0,
+        reason: None,
     }
 }
 
