@@ -2950,7 +2950,7 @@ mod tests {
                 let number: u64 = digits.parse().unwrap();
                 repo.insert(format!("n{i}"), serde_json::json!({
                     "number": number, "state": "OPEN",
-                    "url": format!("https://github.com/acme/zeron/pull/{number}"),
+                    "url": format!("https://github.com/acme/widgets/pull/{number}"),
                 }));
             }
         }
@@ -2964,7 +2964,7 @@ mod tests {
         let gh = FakeGh::new(answer_numbers);
         let cache = PrTicketCache::with_batcher(PrBatcher::new(gh.clone()));
         let keys: Vec<PrKey> =
-            (1..=12).map(|n| PrKey::Url(format!("https://github.com/Acme/Zeron/pull/{n}"))).collect();
+            (1..=12).map(|n| PrKey::Url(format!("https://github.com/Acme/Widgets/pull/{n}"))).collect();
         let results = cache.lookup_prs(keys).await;
         assert_eq!(gh.calls(), 1, "12 PR URLs in one repository: one batched call");
         assert_eq!(results.len(), 12);
@@ -2984,7 +2984,7 @@ mod tests {
         let gh = FakeGh::new(|_| rate_limited(900));
         let cache = PrTicketCache::with_batcher(PrBatcher::new(gh.clone()));
         let keys: Vec<PrKey> =
-            (1..=5).map(|n| PrKey::Url(format!("https://github.com/acme/zeron/pull/{n}"))).collect();
+            (1..=5).map(|n| PrKey::Url(format!("https://github.com/acme/widgets/pull/{n}"))).collect();
         assert!(cache.lookup_prs(keys).await.is_empty(), "no result is stored for a limited host");
         assert_eq!(cache.pending_pr_count_for_test(), 5, "every key waits for the reset");
         assert!(blocked_for(DEFAULT_HOST).is_some());

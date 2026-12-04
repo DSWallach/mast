@@ -737,14 +737,14 @@ pub(crate) mod tests {
     }
 
     fn repo(host: &str) -> RepoId {
-        RepoId::new(host, "Acme", "Zeron")
+        RepoId::new(host, "Acme", "Widgets")
     }
 
     #[test]
     fn query_batches_heads_and_numbers_with_parent_lookup() {
         let repo = repo("github.com");
         let query = build_query(&[(&repo, vec![Target::Head("feat/a\"b".into()), Target::Number(7)])], Fields::Summary);
-        assert!(query.contains("r0: repository(owner: \"acme\", name: \"zeron\")"));
+        assert!(query.contains("r0: repository(owner: \"acme\", name: \"widgets\")"));
         assert!(query.contains("h0: pullRequests(headRefName: \"feat/a\\\"b\""));
         assert!(query.contains("n1: pullRequest(number: 7)"));
         assert!(query.contains("parent { h0: pullRequests("));
@@ -888,8 +888,8 @@ pub(crate) mod tests {
         std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(
             git.join("config"),
-            "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:Acme/Zeron.git\n\
-             [remote \"fork\"]\n\turl = https://github.com/me/zeron\n[branch \"feat/x\"]\n\tremote = fork\n\
+            "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:Acme/Widgets.git\n\
+             [remote \"fork\"]\n\turl = https://github.com/me/widgets\n[branch \"feat/x\"]\n\tremote = fork\n\
              [branch \"local\"]\n\tremote = .\n",
         )
         .unwrap();
@@ -901,10 +901,10 @@ pub(crate) mod tests {
         std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
         std::fs::write(linked.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
 
-        assert_eq!(repo_for_checkout(&main, "main"), Some(RepoId::new("github.com", "acme", "zeron")));
-        assert_eq!(repo_for_checkout(&main, "feat/x"), Some(RepoId::new("github.com", "me", "zeron")));
-        assert_eq!(repo_for_checkout(&main, "local"), Some(RepoId::new("github.com", "acme", "zeron")));
-        assert_eq!(repo_for_checkout(&linked, "feat/x"), Some(RepoId::new("github.com", "me", "zeron")));
+        assert_eq!(repo_for_checkout(&main, "main"), Some(RepoId::new("github.com", "acme", "widgets")));
+        assert_eq!(repo_for_checkout(&main, "feat/x"), Some(RepoId::new("github.com", "me", "widgets")));
+        assert_eq!(repo_for_checkout(&main, "local"), Some(RepoId::new("github.com", "acme", "widgets")));
+        assert_eq!(repo_for_checkout(&linked, "feat/x"), Some(RepoId::new("github.com", "me", "widgets")));
 
         // Includes and URL rewrites only git resolves; other hosts keep the gh path.
         std::fs::write(git.join("config"), "[includeIf \"gitdir:~/w/\"]\n\tpath = x\n[remote \"origin\"]\n\turl = https://github.com/a/b\n").unwrap();
