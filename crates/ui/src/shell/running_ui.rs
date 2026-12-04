@@ -338,7 +338,7 @@ impl Shell {
                     if key == "up" { -1 } else { 1 },
                 );
             }
-            "enter" => self.activate_running(modifiers.platform, window, cx),
+            "enter" => self.activate_running(modifiers.secondary(), window, cx),
             "right" => self.fold_running_selected(true, cx),
             "left" => self.fold_running_selected(false, cx),
             "i" if !modifiers.platform && !modifiers.control && !modifiers.alt => {
@@ -1266,7 +1266,7 @@ impl Shell {
             .pl(px(8.0 + 16.0 * f32::from(row.depth)))
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                    if event.modifiers().platform {
+                    if event.modifiers().secondary() {
                         this.open_running_chat_in_pane(pane_id.clone(), cx);
                     } else {
                         this.open_running_chat(chat_id.clone(), window, cx);
@@ -1868,6 +1868,34 @@ mod tests {
         press(&shell, cx, "enter");
         shell.read_with(cx, |shell, cx| {
             assert!(!shell.running.open, "opening closes the popover");
+            assert_eq!(shell.state.read(cx).selected_chat.as_deref(), Some("c1"));
+        });
+    }
+
+    #[gpui::test]
+    fn mod_enter_opens_the_highlighted_chat_in_the_overview_pane(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, cx) = test_shell(cx, dir.path());
+        seed(&shell, cx, 3);
+        shell.update_in(cx, |shell, window, cx| {
+            shell.toggle_running_chats(window, cx)
+        });
+        redraw(cx);
+        press(&shell, cx, "down");
+        assert_eq!(selected(&shell, cx).as_deref(), Some("c1"));
+        // ⌘↩ on macOS, Ctrl+Enter elsewhere (`Modifiers::secondary`).
+        press(&shell, cx, &crate::settings::platform_combo("mod-enter"));
+        shell.read_with(cx, |shell, cx| {
+            assert!(!shell.running.open, "opening closes the popover");
+            assert!(matches!(shell.route, Route::Overview));
+            let page = shell
+                .overview_page
+                .as_ref()
+                .expect("the overview page exists");
+            assert!(
+                page.read(cx).is_chat_panel_open(),
+                "the chat opens in the right pane"
+            );
             assert_eq!(shell.state.read(cx).selected_chat.as_deref(), Some("c1"));
         });
     }
