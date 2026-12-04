@@ -1661,6 +1661,7 @@ fn build_watchers(identity: &CheckoutIdentity, kick_tx: &Kicker) -> (Vec<WatchSu
     let targets = watch_targets(identity);
     let mut paths = Vec::new();
     let mut root_watched = false;
+    let mut all_watched = true;
     {
         let mut state = lock(&shared);
         let id = state.next_id;
@@ -1674,30 +1675,32 @@ fn build_watchers(identity: &CheckoutIdentity, kick_tx: &Kicker) -> (Vec<WatchSu
             },
         );
         // Watching refs separately avoids recursively watching all worktrees and objects.
-        let mut requested = targets;
+        let mut requested: Vec<_> = targets.into_iter().map(|path| (path, notify::RecursiveMode::Recursive)).collect();
         let refs = common.join("refs");
-        if refs.is_dir() {
-            requested.push(refs);
+        if refs.is_dir() { requested.push((refs, notify::RecursiveMode::Recursive)); }
+        if !requested.iter().any(|(path, _)| path == &common) {
+            requested.push((common.clone(), notify::RecursiveMode::NonRecursive));
         }
-        for target in requested {
+        for (target, mode) in requested {
             if state.paths.contains_key(&target) {
                 *state.paths.get_mut(&target).unwrap() += 1;
                 root_watched |= target == identity.root;
                 paths.push(target);
             } else if state
                 .watcher
-                .watch(&target, notify::RecursiveMode::Recursive)
+                .watch(&target, mode)
                 .is_ok()
             {
                 state.paths.insert(target.clone(), 1);
                 root_watched |= target == identity.root;
                 paths.push(target);
             } else {
+                all_watched = false;
                 warn_watch_fallback();
             }
         }
         drop(state);
-        (vec![WatchSubscription { shared, id, paths }], root_watched)
+        (vec![WatchSubscription { shared, id, paths }], root_watched && all_watched)
     }
 }
 
@@ -4445,6 +4448,37 @@ mod shared_watcher_tests {
         dispatch_watch_event(&routes, Path::new("/repo"), &event);
         assert!(one_rx.try_recv().is_ok());
         assert!(two_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn subscriptions_scale_and_release_paths() {
+        for count in [1, 10, 200] {
+            let temp = tempfile::tempdir().unwrap();
+            let common = temp.path().join("common");
+            std::fs::create_dir_all(common.join("refs")).unwrap();
+            let mut subscriptions = Vec::new();
+            for index in 0..count {
+                let root = temp.path().join(format!("root-{index}"));
+                let git_dir = common.join("worktrees").join(index.to_string());
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::create_dir_all(&git_dir).unwrap();
+                std::fs::write(git_dir.join("commondir"), "../..").unwrap();
+                let identity = CheckoutIdentity { id: index.to_string(), root, git_dir };
+                let (tx, _rx) = mpsc::unbounded_channel();
+                let kicker = Kicker { tx, sent: Arc::new(AtomicU64::new(0)) };
+                let (mut added, covered) = build_watchers(&identity, &kicker);
+                assert!(covered);
+                subscriptions.push(added.pop().unwrap());
+            }
+            let shared = subscriptions[0].shared.clone();
+            assert!(subscriptions.iter().all(|s| Arc::ptr_eq(&shared, &s.shared)));
+            assert_eq!(lock(&shared).paths.len(), count * 2 + 2);
+            assert_eq!(lock(&shared).routes.lock().unwrap().len(), count);
+            subscriptions.pop();
+            assert_eq!(lock(&shared).paths.len(), (count - 1) * 2 + if count == 1 { 0 } else { 2 });
+            drop(subscriptions);
+            assert!(lock(&shared).paths.is_empty());
+        }
     }
 
     #[test]
