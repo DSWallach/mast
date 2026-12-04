@@ -326,6 +326,10 @@ struct DocHostInner {
     /// stamp of the snapshot it was read from (bug daf1a2fd): wake checks
     /// read this instead of decoding the whole snapshot every time.
     queue_hints: Mutex<HashMap<String, (mast_sync::SnapshotStamp, bool)>>,
+    /// Predecessors whose queue forward waits for a successor's pending first
+    /// command, by successor: the successor's next command drain kicks them,
+    /// so the rows move when it runs, not on the next backoff tick.
+    forward_waiters: Mutex<HashMap<String, HashSet<String>>>,
     /// Absorbed side-chat rows still in a main chat's queue, by side chat.
     side_absorbs: Mutex<HashMap<String, crate::side_chat::PendingAbsorb>>,
     /// Serialize cold opens without blocking access to already-live handles.
@@ -1377,6 +1381,7 @@ impl DocHost {
                 handles: Mutex::new(HashMap::new()),
                 evicting: Mutex::new(HashMap::new()),
                 queue_hints: Mutex::new(HashMap::new()),
+                forward_waiters: Mutex::new(HashMap::new()),
                 side_absorbs: Mutex::new(HashMap::new()),
                 opening: Mutex::new(()),
                 seeding: Mutex::new(HashSet::new()),
@@ -3598,6 +3603,7 @@ impl DocHost {
         if target_handle.doc.read_commands()
             .map_or(true, |commands| commands.iter().any(|command| command.status == SessionCommandStatus::Pending))
         {
+            lock(&self.inner.forward_waiters).entry(target.clone()).or_default().insert(source.to_owned());
             return QueueForward::Retry;
         }
         // The queue may have changed (a synced edit, a new gate) while this
@@ -7282,6 +7288,27 @@ impl DocHost {
     /// Drain pending commands (host-only): evaluate → mark processed BEFORE execute →
     /// execute → write the outcome as the sole outcome writer.
     pub async fn drain_commands(&self, handle: &Arc<ChatDocHandle>) {
+        self.drain_commands_inner(handle).await;
+        self.kick_forward_waiters(handle);
+    }
+
+    /// Once `handle`'s chat has no pending command, drain the predecessors whose
+    /// queue forward waited for it (see `forward_waiters`).
+    fn kick_forward_waiters(&self, handle: &ChatDocHandle) {
+        if !lock(&self.inner.forward_waiters).contains_key(&handle.chat_id)
+            || handle.doc.read_commands().map_or(true, |commands| {
+                commands.iter().any(|command| command.status == SessionCommandStatus::Pending)
+            })
+        {
+            return;
+        }
+        let waiting = lock(&self.inner.forward_waiters).remove(&handle.chat_id).unwrap_or_default();
+        for chat in waiting {
+            self.forward_handed_off_queue_soon(&chat);
+        }
+    }
+
+    async fn drain_commands_inner(&self, handle: &Arc<ChatDocHandle>) {
         let Some(sessions) = self.sessions() else {
             return; // executor not wired yet (or retired); the set_sessions kick re-drains
         };
