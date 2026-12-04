@@ -3108,6 +3108,35 @@ async fn manager_status_publish_accepts_the_old_layout_until_the_first_brief() {
     assert!(late.contains("`kind: focus`"), "{late}");
 }
 
+/// Once any genuine revision is a brief, the old layout stays refused even
+/// when the newest revision cannot be read here (the window was judged on the
+/// newest revision alone, so an unreadable one reopened it).
+#[tokio::test(flavor = "multi_thread")]
+async fn manager_status_publish_refuses_the_old_layout_after_any_brief() {
+    let rig = rig().await;
+    rig.core
+        .workspace
+        .adopt_standing_role(mast_proto::StandingRoleKind::Manager, &rig.item, CHAT, &[])
+        .unwrap();
+    let sections: String = mast_proto::LEGACY_MANAGER_STATUS_SECTIONS
+        .iter()
+        .map(|s| format!("## {s}\nNone\n\n"))
+        .collect();
+    let legacy = format!("Updated: 10:30\n\n{sections}");
+    publish(&rig, &rig.token, status_args(&status_document("09:00"), "b1")).await;
+    let second = publish(&rig, &rig.token, status_args(&status_document("10:00"), "b2")).await;
+    assert_eq!(second["revision"], 2);
+    // The newest revision unreadable: no snapshot, and a live file that no
+    // longer hashes to it.
+    let id = second["artifactId"].as_str().unwrap();
+    let row = artifact(&rig, id);
+    let snapshot = find_snapshot(&rig.root.join("data"), id, &row.revisions[0].hash).expect("a snapshot");
+    std::fs::remove_file(snapshot).unwrap();
+    std::fs::remove_file(second["storedPath"].as_str().unwrap()).unwrap();
+    let refused = tool(&rig, &rig.token, "artifact_publish", status_args(&legacy, "l1")).await.unwrap_err();
+    assert!(refused.contains("`kind: focus`"), "{refused}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hand_edit_of_the_status_file_does_not_replace_the_last_published_revision() {
     let rig = rig().await;

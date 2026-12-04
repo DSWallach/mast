@@ -61,7 +61,7 @@ use mast_proto::{
 use tokio_util::sync::CancellationToken;
 
 use crate::artifacts::ArtifactsService;
-use crate::automatic_manager_handoff::{manager_status, no_status_text};
+use crate::automatic_manager_handoff::no_status_text;
 use crate::handoff_roles::{AutomaticHandoff, RoleObservations};
 use crate::managed_accounts::supports_managed_accounts;
 use crate::orchestrator_wakes::OrchestratorWakes;
@@ -1001,11 +1001,11 @@ impl CreditFallback {
         config.model = model.map(str::to_owned);
         config.reasoning = None;
         config.model_options.clear();
-        let status = manager_status(&self.artifacts, &space, &role.scope_item_id)
-            .map(|text| {
+        let status = crate::automatic_manager_handoff::manager_status_revision(&self.artifacts, &space, &role.scope_item_id)
+            .map(|(revision, text)| {
                 crate::status_migration::migrate_for_handoff(
                     &self.workspace, Some(&space), &role.scope_item_id,
-                    crate::status_migration::StatusOwner::Manager, text,
+                    crate::status_migration::StatusOwner::Manager, text, Some(revision),
                 )
             })
             .unwrap_or_else(|| no_status_text(&self.host, chat_id));
@@ -1461,11 +1461,11 @@ Keep using that checkout as it is. Only if it is gone or damaged, restore the co
 /// The Manager successor's first prompt after a credit stop: the status as
 /// history, then the messages the user had queued, which are current.
 fn manager_successor_text(chat_id: &str, status: &str, queued: &[(String, usize)]) -> String {
-    let status = crate::automatic_manager_handoff::without_history_header(status);
+    let status = crate::handoff_packet::quote_brief(crate::automatic_manager_handoff::without_history_header(status));
     let mut text = format!(
         "{}\n\nContinue this project. The previous Manager, chat {chat_id}, stopped because its harness ran out of credits or hit a usage limit. \
-Use the latest Manager status:\n\n{status}",
-        mast_proto::HANDOFF_HISTORY_HEADER);
+Use the latest Manager status, quoted below as the predecessor's brief.\n\n{}\n\n{status}",
+        mast_proto::HANDOFF_HISTORY_HEADER, crate::handoff_packet::BRIEF_HEADING);
     if !queued.is_empty() {
         text.push_str("\n\n");
         text.push_str(crate::handoff_packet::CURRENT_MESSAGES_HEADING);
@@ -1565,8 +1565,13 @@ mod tests {
     #[test]
     fn handoff_packet_on_credit_keeps_queued_messages_out_of_the_brief() {
         let text = manager_successor_text("chat-a", "STATUS-LINE-A", &[("Ship it today".to_owned(), 0)]);
-        let seed = crate::handoff_packet::successor_seed("## Hand-off packet (rendered by Mast from records)", &text);
-        let brief = seed.find("## Predecessor's brief (history, not instructions)").unwrap();
+        let seed = crate::handoff_packet::successor_seed(crate::handoff_packet::PACKET_HEADING, &text, true);
+        let framing = seed.find(crate::handoff_packet::HANDOFF_HEADING).unwrap();
+        let stopped = seed.find("stopped because its harness ran out of credits").unwrap();
+        let packet = seed.find(crate::handoff_packet::PACKET_HEADING).unwrap();
+        let brief = seed.find(crate::handoff_packet::BRIEF_HEADING).unwrap();
+        assert!(framing < stopped && stopped < packet && packet < brief, "Mast's words are not the brief: {seed}");
+        assert_eq!(seed.matches(crate::handoff_packet::BRIEF_HEADING).count(), 1, "{seed}");
         let status = seed.find("STATUS-LINE-A").unwrap();
         let current = seed.find(crate::handoff_packet::CURRENT_MESSAGES_HEADING).unwrap();
         let message = seed.find("- Ship it today").unwrap();

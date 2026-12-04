@@ -120,26 +120,38 @@ pub(crate) fn status_of(
     status_revision(artifacts, workspace, space, item, Some(source))
 }
 
-/// The newest agent-written Coordinator status on `item`, from any chat: the
-/// publish uses it to tell whether the item's coordinators write the brief yet.
-pub(crate) fn latest_status(
+/// Whether any agent-written Coordinator status revision on `item`, from any
+/// chat, is a brief: once one is, the item's coordinators never publish free
+/// text again (D-94). Read newest first, stopping at the first brief.
+pub(crate) fn status_briefed(
     artifacts: &crate::artifacts::ArtifactsService, workspace: &WorkspaceHost, space: &str, item: &str,
-) -> Option<String> {
-    status_revision(artifacts, workspace, space, item, None).map(|(_, text)| text)
+) -> bool {
+    status_artifact(workspace, space, item).is_some_and(|artifact| {
+        let agent: Vec<u32> = artifact.revisions.iter()
+            .filter(|revision| revision.by.kind == mast_proto::WorkOutlineActorKind::Agent)
+            .map(|revision| revision.id)
+            .collect();
+        crate::briefing::any_brief(artifacts, &artifact, agent)
+    })
+}
+
+/// The Coordinator status artifact on `item`. The fixed title and role
+/// together name it; a look-alike under the role alone (a file publish) is
+/// never the status.
+fn status_artifact(workspace: &WorkspaceHost, space: &str, item: &str) -> Option<mast_proto::artifacts::ArtifactView> {
+    workspace.artifacts_of_space(space).into_iter().find(|artifact| {
+        artifact.archived_at.is_none()
+            && artifact.work_item_id.as_deref() == Some(item)
+            && artifact.role.as_deref().is_some_and(|role| role.trim().eq_ignore_ascii_case(COORDINATOR_STATUS_ROLE))
+            && mast_proto::artifacts::normalize_title(&artifact.title) == mast_proto::artifacts::normalize_title(STATUS_TITLE)
+    })
 }
 
 fn status_revision(
     artifacts: &crate::artifacts::ArtifactsService, workspace: &WorkspaceHost, space: &str, item: &str,
     source: Option<&str>,
 ) -> Option<(u32, String)> {
-    // The fixed title and role together name the artifact; a look-alike under
-    // the role alone (a file publish) is never the status.
-    let artifact = workspace.artifacts_of_space(space).into_iter().find(|artifact| {
-        artifact.archived_at.is_none()
-            && artifact.work_item_id.as_deref() == Some(item)
-            && artifact.role.as_deref().is_some_and(|role| role.trim().eq_ignore_ascii_case(COORDINATOR_STATUS_ROLE))
-            && mast_proto::artifacts::normalize_title(&artifact.title) == mast_proto::artifacts::normalize_title(STATUS_TITLE)
-    })?;
+    let artifact = status_artifact(workspace, space, item)?;
     let revision = artifact.revisions.iter()
         .filter(|revision| revision.by.kind == mast_proto::WorkOutlineActorKind::Agent
             && source.is_none_or(|source| revision.by.chat_id.as_deref() == Some(source)))
@@ -215,8 +227,10 @@ pub(crate) fn successor_prompt(
     let mut prompt = match status {
         Some(status) => format!(
             "{header}\n\nContinue as the coordinator of the workers now reporting to you. The previous chat ({source}) was handed off because {basis}. \
-Start from its Coordinator status, not its transcript:\n\n{status}",
+Start from its Coordinator status, quoted below as the predecessor's brief, not its transcript.\n\n{brief}\n\n{status}",
             header = mast_proto::HANDOFF_HISTORY_HEADER,
+            brief = crate::handoff_packet::BRIEF_HEADING,
+            status = crate::handoff_packet::quote_brief(status),
         ),
         None => format!(
             "{header}\n\nContinue as the coordinator of the workers now reporting to you. The previous chat ({source}) was handed off because {basis}, \
@@ -228,6 +242,8 @@ and it published no Coordinator status. {facts} Use the read_chat tool for that.
     // The exit of a command the predecessor started wakes the successor through
     // the recorded hand-off; the logs are named so it can read output sooner.
     if !running.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(crate::handoff_packet::RUNNING_HEADING);
         prompt.push_str("\n\n[Mast: the previous chat started these commands and they are still running. Each one's exit will wake you with its result; the logs are listed if you want the output sooner.]");
         for (run, log) in running {
             prompt.push_str(&format!("\n- run {run}: {}", log.display()));
