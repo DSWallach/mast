@@ -133,6 +133,9 @@ steps:
   # Project B's chat sits below project A in the sidebar, past the bottom of the window.
   - scroll: { at: "button[name='Review the workspace']", dy: -1800 }
     caption: Scroll the sidebar down to project B.
+  # The end of the list leaves the chat just above the top edge; come back up a little.
+  - scroll: { at: "button[name='Fresh chat']", dy: 150 }
+    caption: Bring project B's chat into view.
   - click: "button[name='Verify the changes']"
     caption: Open the Verify the changes chat, which belongs to project B.
   - right_click: "button[name='Verify the changes']"
