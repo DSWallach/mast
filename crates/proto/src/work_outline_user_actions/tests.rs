@@ -375,6 +375,16 @@ fn new_error_codes_are_pinned_and_carry_the_count() {
 }
 
 #[test]
+fn the_agent_refusal_names_the_requests_and_the_resolve_tool() {
+    let ids = vec!["req-1".to_owned(), "req-2".to_owned()];
+    let error = WorkOutlineError::open_user_action_requests_for_agent(&ids);
+    assert_eq!(error.open_request_count(), Some(2));
+    assert!(error.message.contains("work_outline_resolve_user_action_request <id>"), "{}", error.message);
+    assert!(error.message.ends_with("Open: req-1, req-2"), "{}", error.message);
+    assert!(!error.message.contains("confirm"), "{}", error.message);
+}
+
+#[test]
 fn snapshot_lists_are_additive_and_default_empty() {
     let snapshot: WorkOutlineSnapshot =
         serde_json::from_value(json!({"spaceId":"s","available":true})).unwrap();
@@ -525,4 +535,22 @@ fn waiting_due_notice_needs_system_notice_and_prefix() {
     assert!(!is_waiting_due_notice(UserActionKind::Notice, false, &text), "an agent cannot imitate it");
     assert!(!is_waiting_due_notice(UserActionKind::Ask, true, &text));
     assert!(!is_waiting_due_notice(UserActionKind::Notice, true, "Observation"));
+}
+
+#[test]
+fn every_link_shape_in_the_refusal_hint_parses() {
+    let hint = REQUEST_LINK_SHAPES;
+    // Each target example in the hint is a valid target, and the full example
+    // is a valid link.
+    let targets = hint.split("targets: ").nth(1).unwrap().split("; example: ").next().unwrap();
+    let parsed: Vec<RequestLinkTarget> = serde_json::from_str(&format!("[{targets}]")).unwrap();
+    assert_eq!(parsed.len(), 6);
+    let example = hint.split("; example: ").nth(1).unwrap();
+    let link: RequestLink = serde_json::from_str(example).unwrap();
+    assert!(matches!(link.target, RequestLinkTarget::Artifact { .. }));
+    // The shapes callers guessed are not accepted, so the hint must not show them.
+    for wrong in [r#"{"kind":"artifact","artifactId":"a"}"#, r#"{"type":"artifact","artifactId":"a"}"#] {
+        assert!(serde_json::from_str::<RequestLinkTarget>(wrong).is_err(), "{wrong}");
+        assert!(!hint.contains("artifactId"));
+    }
 }

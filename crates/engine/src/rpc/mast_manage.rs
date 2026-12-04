@@ -40,7 +40,12 @@ impl EngineRpc {
                 "unauthorized: mast_manage requires the user-designated Mast Manager".into(),
             ));
         }
-        let args: ManagementCall = parse_params(call.arguments.clone())?;
+        let args: ManagementCall = parse_params(call.arguments.clone()).map_err(|error| match error {
+            RpcError::BadParams(message) => {
+                RpcError::BadParams(format!("mast_manage: {message}. {}", mast_management::REQUEST_SHAPE))
+            }
+            other => other,
+        })?;
         let catalog = mast_management::operations();
         let Some(method) = args.method else {
             return Ok(catalog);
@@ -90,22 +95,21 @@ impl EngineRpc {
         // Reuse the desktop handlers: revision checks, validation, persistence,
         // watch publication and device routing stay in one place. The catalog
         // never includes AgentToolCall, authentication or privilege grants.
+        let hint = guide_hint(&catalog, &method, &args.params);
         let reply = Box::pin(self.handle(&method, args.params))
             .await
-            .map_err(|error| {
-                match error {
-                    RpcError::BadParams(message) if message.starts_with("unknown variant ") => {
-                        // Serde supplies the wire names for the enum that failed to parse.
-                        let detail = match message.split_once(", expected ") {
-                            Some((received, valid)) => {
-                                format!("{received}. Valid variants: {valid}")
-                            }
-                            None => message,
-                        };
-                        RpcError::BadParams(format!("mast_manage {method}: {detail}"))
-                    }
-                    other => other,
+            .map_err(|error| match error {
+                RpcError::BadParams(message) => {
+                    // Serde supplies the wire names for the enum that failed to parse.
+                    let detail = match message.split_once(", expected ") {
+                        Some((received, valid)) if message.starts_with("unknown variant ") => {
+                            format!("{received}. Valid variants: {valid}")
+                        }
+                        _ => message,
+                    };
+                    RpcError::BadParams(format!("mast_manage {method}: {detail}. {hint}"))
                 }
+                other => other,
             })?;
         let view = args.view.unwrap_or_default();
         let value = match reply {
@@ -351,6 +355,34 @@ fn refuse_assistant_directive_write(method: &str, params: &serde_json::Value) ->
     Ok(())
 }
 
+/// What a `bad params` refusal points at: the call shape and the guide entry
+/// for `method`, narrowed to the example for the `op` or `action` the caller
+/// sent when the guide has one.
+fn guide_hint(catalog: &serde_json::Value, method: &str, params: &serde_json::Value) -> String {
+    let entry = &catalog[method];
+    let tag = ["op", "action", "query"]
+        .into_iter()
+        .find_map(|key| params.get(key).and_then(serde_json::Value::as_str).map(|value| (key, value)));
+    let example = entry["examples"].as_array().and_then(|examples| {
+        let (key, value) = tag?;
+        examples.iter().find(|example| example[key] == value)
+    });
+    let shown = match example {
+        Some(example) => format!("example: {example}"),
+        None => match (entry.get("params"), entry.get("examples")) {
+            (Some(params), _) => format!("params: {params}"),
+            (None, Some(examples)) => format!("examples: {examples}"),
+            (None, None) => "call mast_manage with {} for the guide".to_owned(),
+        },
+    };
+    let notes = entry["notes"].as_str().map(|notes| format!(" Notes: {notes}")).unwrap_or_default();
+    format!(
+        "{} Guide entry {method} ({}): {shown}.{notes}",
+        mast_management::REQUEST_SHAPE,
+        entry["section"].as_str().unwrap_or("mast_manage"),
+    )
+}
+
 fn template_node_sets_coordination(node: &mast_proto::TemplateNode) -> bool {
     node.coordination.is_some() || node.children.iter().any(template_node_sets_coordination)
 }
@@ -400,6 +432,19 @@ mod tests {
             "changes": {"title": "Renamed"},
         });
         assert!(refuse_assistant_task_spec_write(methods::WORK_OUTLINE_MUTATE, &params).is_ok());
+    }
+
+    #[test]
+    fn a_bad_params_hint_names_the_shape_and_the_matching_example() {
+        let catalog = mast_management::operations();
+        let params = serde_json::json!({"op": "approveWorkItemInstructionProposal", "proposalId": "p"});
+        let hint = guide_hint(&catalog, methods::WORK_OUTLINE_MUTATE, &params);
+        assert!(hint.contains(mast_management::REQUEST_SHAPE), "{hint}");
+        assert!(hint.contains("Guide entry WorkOutlineMutate (work outline): example: "), "{hint}");
+        assert!(hint.contains("\"approvedText\""), "{hint}");
+        // No matching example: the entry's params.
+        let hint = guide_hint(&catalog, "WatchWorkOutline", &serde_json::json!({}));
+        assert!(hint.contains("params: {\"spaceId\":\"SPACE\"}"), "{hint}");
     }
 
     #[test]

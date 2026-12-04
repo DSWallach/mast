@@ -1,5 +1,61 @@
 # Changelog
 
+## [0.3.29]
+
+- Engine: the registry snapshot is no longer rewritten every few seconds. On a long-lived profile the snapshot is tens of MB, and session freshness touches alone changed it about once a second. The engine therefore re-encoded and rewrote it every ~3 s: 7 MB/s of disk writes, up to two cores, and engine calls of 4–20 s.
+  - A save whose registry hasn't changed since the last one is skipped before encoding, so room rejoins, writes that changed nothing and repeated persist-now calls cost nothing.
+  - Background saves are coalesced. A save happens 5 s after changes go quiet, at least 15 s after the previous save, and never more than 30 s after the first unsaved change. A steady stream saves twice a minute (was ~20).
+  - The registry lock is held only while encoding. The disk write runs outside it, and the encoder no longer clones every row first.
+  - Durability: graceful shutdown still flushes. Hand-offs, standing-role starts, scheduled follow-ups and the other `persist_registry_now` paths still write before they return. A crash or power loss can now lose up to 30 s of other registry changes (was about 1–3 s). Those are mostly session freshness stamps and status rows.
+- Engine: final-handback ledger marks stay pending until the snapshot that holds them is written. Before, a same-operation replay that arrived while that save was in flight found the mark in neither place and failed with "final handback has no local authentication receipt".
+
+## [0.3.28]
+
+- Releases: the release and budget tests are now a required check before main moves, not only at Mac install time. The new `scripts/land-main.sh <candidate>` fast-forwards `main` only when three checks pass:
+  - the candidate is a fast-forward of `origin/main`;
+  - its version is greater than main's;
+  - a passing `scripts/run_release_tests.sh` stamp covers the candidate. The stamp's run must have diffed against a commit already in main, and only docs, `CHANGELOG.md`, crate or script tests, or the version bump may have changed since.
+
+  `--skip-perf-gate "<reason>"` lands an extra commit that records the override in `docs/internal/perf-gate-overrides.md`.
+- Desktop build slots can produce stamps:
+  - `scripts/remote-cargo.sh start` also runs `scripts/run_release_tests.sh` (still nothing else that isn't `cargo`);
+  - stamps record their base commit and host;
+  - `scripts/perf-gate.py fetch <host>` copies stamps from the slot worktrees.
+
+  A version-only bump after the run no longer makes a stamp stale. `run_release_tests.sh` now defaults to `origin/main` (was `origin/work-outline-implementation`).
+- `scripts/install-linux-app.sh` now refuses a binary without a passing release+budget stamp. Use `--commit <sha>` for a binary built from another commit, or `--skip-perf-gate "<reason>"` to install anyway. The soak stays macOS-only.
+
+## [0.3.27]
+
+- Friction: build queue setup (clusters C12 C105). When the build queue is off, `build_*` now says which file to create (`~/.mast/build-queue.json`), what it needs (`"enabled": true`, `checkout`, one `host`), points at "Turning the queue on" in `docs/mcp.md`, and names the fallback (`scripts/remote-cargo.sh start --admit --checkout`). An unknown `host` lists the configured build host ids and says that `list_devices` names are not build hosts.
+- Friction: test counts (cluster C86). A `remote-cargo.sh` receipt counts only the last nextest `Summary` line (or, for `cargo test`, the `test result:` lines), so repeated FAIL lines and earlier summaries no longer inflate `passed`/`failed`; the receipt also gains `timed_out`.
+- Friction: leaked test processes (cluster C94). The command-wrapper leak test kills its wrapper's whole process group, so its `sleep` child no longer outlives the test.
+- Friction: macOS tooling (clusters C80 C98). `run_command` on macOS puts `~/.cargo/bin`, Homebrew's rustup and `/opt/homebrew/bin` / `/usr/local/bin` in front of `PATH` when they exist, so `cargo` resolves in agent commands. `remote-cargo.sh` started from bash 3.2 (the macOS `/bin/sh`) re-runs itself under a bash 4+ or stops with a message saying what to install, instead of a syntax error; `scripts/dev-demo.sh` says it needs bash 4 rather than failing on `declare -A`.
+- Friction: plans in git (cluster C99). `docs/plans/` and `docs/design/` are in `.gitignore`: plans live in Mast artifacts, and the guide says so. New files there are ignored; already-tracked files stay tracked.
+- Friction: agent attribution (cluster C63). `.githooks/commit-msg` refuses commit messages with a `Co-Authored-By`/`Signed-off-by` naming a coding agent or bot, or a "Generated with" footer. Turn it on per clone with `git config core.hooksPath .githooks`; it never installs itself.
+- Friction: disk and inode exhaustion (cluster C70). `remote-cargo.sh` jobs run with `TMPDIR` set to their slot target's `rc-tmp`, so test fixtures stay off the host's `/tmp`. It is kept between jobs, leftovers older than a day go at the next start, and a missing slot target is never created for it. A job whose wrapper is sccache first starts the sccache server (when it is not already running) with the fixed `TMPDIR` `~/.cache/sccache-tmp`, so the long-lived server shared by other slots never keeps a job's temp dir. An earlier build of this branch removed a per-job `TMPDIR` that the shared server had inherited, and every compile through that server then failed with "sccache: Failed to create temp dir".
+- Friction: worktree binding (cluster C92). `bind_chat_worktree` gives up after 10 s when git does not answer, with an error saying to retry with the same arguments, instead of hanging the call.
+- Friction: flaky tests (clusters C22 C45 C46 C47 C51). Archiving a side chat no longer lets its queued follow-up start as a new turn when the interrupted turn ends before the side-chat reaper drops the queue (C46, a real race). The `work_outline_launch` wait budget is 120 s (times `MAST_TEST_WAIT_SCALE`). nextest runs the load-sensitive tests apart: the side-chat archive, `orchestrator_wakes::queued_wake_is_discarded…`, `agent_tools::a_chat_may_have_only_a_few_commands_running…`, the symbols 25 ms budget and four `quota_probes` entry-point tests each run alone; the rest of the `quota_probes` entry-point tests run one at a time; the `work_outline_launch` hand-off and successor tests run at most two at a time.
+
+## [0.3.26]
+
+- Friction: messages (clusters C16 C17 C18 C31 C37 C48 C59 C79 C95 C109). Refusals now say how to get it right.
+- `briefing_read` finds a task from a label with a display time (`Morning briefing 07:30`, `Mon 07:30`), in any case, or by a prefix of its name, when nothing matches exactly. An unknown task still lists the tasks that have results.
+- The Manager status record accepts its six headings in any case and extra sections after them. A refusal carries the whole template with a hint under each heading, and directive substitution replaces lowercase headings too.
+- `mast_manage`: a malformed call is refused with the `{method, params}` shape; a bad `params` names the guide entry and the example for the `op`, `action` or `query` sent. Guide examples use real UUIDs for `operationId`, and the Work Outline entries list their op and query shapes, limits and `approvedText`.
+- `updateWorkItem` and its `changes` refuse unknown fields and name the accepted ones. Approving an instruction proposal without `approvedText` says the field is required, with an example. Tool schemas state the limits on `waitingReason`, `linkedReqIds`, directive text and topic.
+- A request link that does not parse is refused with every accepted target shape and an example (`{"label":"Plan","target":{"type":"artifact","id":"<artifact id>"}}`).
+- `whoami` as a `chat` argument names your own chat in `read_chat` and `get_chat`; a tool that cannot target you says so instead of "no chat matches".
+- An agent completing an item with open requests is told their ids and to resolve them with `work_outline_resolve_user_action_request`; it no longer offers a "confirm" the agent does not have.
+- Workers and Verifiers get MCP instructions and a `whoami` that name only tools in their role's catalog. Verifiers previously saw the shared instructions, which offered `send_message`, `create_chat` and request tools they cannot call.
+- `create_chat` says to pass `newChat: true` for a reviewer or a second, parallel worker on the same item, and that a reused key with different inputs is refused.
+
+## [0.3.25]
+
+- Chats: a chat Mast starts now runs one Mast MCP server, its own `mast-agent`. Before, a `mast mcp` server registered in your Claude Code config (`~/.claude.json`, a project's `.mcp.json`) or your Codex config (`~/.codex/config.toml`) also started in every Claude Code and Codex chat Mast launched. That was about three `mast mcp` processes per chat (25–47 MB each), and those servers had no per-chat grant: `create_chat` with `workItemId` failed there with "workItemId is only available inside a Mast chat". Mast now leaves out any server whose command is the `mast` (or `zeron`) executable with `mcp` as its first argument, whatever it is named. For Claude Code it does this with `deniedMcpServers` in the run's own `--settings`; for Codex, with `mcp_servers.<name>.enabled = false` on the thread. Your config files are never changed, every other MCP server still loads, and your own sessions outside Mast are unaffected. To keep those servers in chats, turn on **Keep my own Mast MCP servers in chats** in the Space's worker automation settings (off by default; applies to new runs).
+- Chats: a chat that runs other chats on its item (creating, listing, interrupting and archiving them, reading its item subtree and friction, and moving branches to a paired device) does that through its own Mast server as the item's **Coordinator**. Before, such a chat could be started as a plain worker and borrow those tools from the user's `mast mcp` servers, which now no longer start in chats. A plain worker keeps the short worker tool list, even when its item has sub-items, and cannot give itself the role. To grant it, a Manager (or a Lead or Coordinator above the item) starts the item's Coordinator with `create_chat` `{workItemId: <item>, standingRole: "coordinator", prompt}`; in Mast, **Use an existing chat** on the item can also make an ordinary chat its Coordinator. The Coordinator's reach stays inside its own item subtree: `create_chat` with `workItemId` takes only that item or a descendant, `interrupt_chat` reaches only the chats it started, and `archive_chat` reaches those and the workers on its items.
+- Chats: what a plain worker loses. Worker chats no longer have the tools they used to borrow from the user's `mast mcp` servers: `list_devices`, `list_chats`, `wait_for_turn`, `peer_fetch_branch`, `hand_off_orchestrator` and `create_chat`. Lead, Manager and Coordinator chats keep them through their own Mast server. A worker that needs to run other chats should be started as the item's Coordinator.
+
 ## [0.3.24]
 
 - Friction: review anchors (cluster C10). `review_publish` no longer refuses a whole review because one highlight or suggested-comment anchor falls outside the diff. An anchor that overlaps a hunk of its file and side is clamped to it, one within 3 lines of a hunk is moved onto it, and any other anchor is left out. The reply's new `warnings` list names each moved or dropped anchor with the valid hunks of its file, so the reviewer can republish a fix. A step whose highlights were all dropped is kept without them, and a step with no hunks (a binary or mode-only file) is still accepted. An anchor on the side a deleted or added file lacks is dropped. Structural problems still refuse the review: missing or mistyped fields, a step hunk outside the diff, and duplicate suggestion ids.
