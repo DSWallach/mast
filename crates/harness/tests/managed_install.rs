@@ -34,6 +34,7 @@ async fn managed_install_reaches_session_started() {
         interrupt: interrupt.clone(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     let request = RunRequest {
         origin: Default::default(),

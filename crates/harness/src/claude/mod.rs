@@ -841,7 +841,8 @@ fn apply_tool_mode(
 /// Mast's own settings JSON (`--settings`) for a non-title run (D-90, D-103).
 /// No settings file is loaded (`--setting-sources ""`), so this is the whole
 /// of the CLI's settings: commit attribution off and auto-memory off whatever
-/// the context profile says. Hooks are added on top (PreCompact today).
+/// the context profile says. Hooks are added on top: the user-config hooks
+/// (T8) and PreCompact on autonomous runs.
 /// A title run gets none of this: its argv is unchanged.
 fn worker_settings(title_only: bool) -> serde_json::Map<String, Value> {
     let mut settings = serde_json::Map::new();
@@ -853,6 +854,35 @@ fn worker_settings(title_only: bool) -> serde_json::Map<String, Value> {
 }
 
 impl ClaudeHarness {
+    /// Deliver the user-config skills and hooks (T8, D-102): hooks go into
+    /// the Mast settings JSON; skills are written as the Mast plugin for this
+    /// account home and passed with `--plugin-dir`, the skill location that
+    /// still loads under `--setting-sources ""` (2.1.336). A skills directory
+    /// that cannot be written costs the skills, not the run.
+    fn user_config_args(
+        &self,
+        user_config: &crate::agent_tools::UserConfigLaunch,
+        settings: &mut serde_json::Map<String, Value>,
+    ) -> Vec<std::ffi::OsString> {
+        hooks::apply_user_hooks(settings, &user_config.hooks);
+        if user_config.skills.is_empty() {
+            return Vec::new();
+        }
+        let root = self.agent_tools_dir().join("user-skills");
+        match crate::account_home::materialize_user_skills(
+            &root,
+            self.account_home.as_deref(),
+            &user_config.skills,
+        ) {
+            Ok(Some(dir)) => vec!["--plugin-dir".into(), dir.into_os_string()],
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, "user skills could not be written; the run starts without them");
+                Vec::new()
+            }
+        }
+    }
+
     async fn run_with_mode(
         &self,
         request: RunRequest,
@@ -882,11 +912,15 @@ impl ClaudeHarness {
         } else {
             None
         };
+        let mut settings = worker_settings(title_only);
+        if !title_only {
+            extra_args.extend(self.user_config_args(&controls.user_config, &mut settings));
+        }
         let mut cmd = self.build_command(
             &exe,
             &request,
             extra_args,
-            worker_settings(title_only),
+            settings,
             precompact.as_ref(),
         );
         apply_tool_mode(&mut cmd, title_only, system_prompt, agent_tools, profile);

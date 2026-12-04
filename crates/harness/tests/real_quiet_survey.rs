@@ -38,6 +38,7 @@ fn controls() -> (RunControls, mpsc::Sender<SteerMessage>, CancellationToken) {
         interrupt: token.clone(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     (controls, steer_tx, token)
 }

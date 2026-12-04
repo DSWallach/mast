@@ -415,6 +415,7 @@ mod adapter_matrix_tests {
             interrupt: crate::CancellationToken::new(),
             context_profile: None,
             approval: None,
+            user_config: Default::default(),
         }
     }
 

@@ -336,6 +336,7 @@ fn harness_model_step_with(
                 interrupt: interrupt.clone(),
                 context_profile: None,
                 approval: None,
+                user_config: Default::default(),
             };
             let run = async {
                 let mut stream = harness

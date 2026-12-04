@@ -79,6 +79,7 @@ fn controls(
         interrupt: token.clone(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     (controls, steer_tx, token)
 }
@@ -612,6 +613,7 @@ async fn ask_user_question_round_trips_through_the_control_channel() {
         interrupt: token.clone(),
         context_profile: None,
         approval: None,
+        user_config: Default::default(),
     };
     let events = run_to_end(&harness(), request("scenario:askuser"), controls).await;
 

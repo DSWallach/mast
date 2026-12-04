@@ -2441,6 +2441,7 @@ mod session_lifecycle_tests {
             interrupt: crate::CancellationToken::new(),
             context_profile: None,
             approval: None,
+            user_config: Default::default(),
         };
         let request = RunRequest {
             origin: Default::default(),

@@ -187,6 +187,7 @@ impl TurnWire {
                 interrupt: interrupt.clone(),
                 context_profile: None,
                 approval: None,
+                user_config: Default::default(),
             },
             request: serde_json::from_value(request).unwrap(),
             interrupt_grace: Duration::from_secs(2),
