@@ -77,9 +77,10 @@ pub const UNAPPROVED_HEADING: &str = "Unapproved (lower weight; never overrides 
 pub fn is_retired_in_force(view: &DirectiveView) -> bool {
     let ended = view.status.is_retired() || matches!(view.status, DirectiveStatus::Rejected { .. });
     if view.ledger_version >= LEDGER_VERSION_2 {
+        // An agents-file import was never shown before its approval.
         let was_shown = view.review.is_some()
             || view.source.is_user_message()
-            || view.kind != DirectiveKind::Override;
+            || (view.kind != DirectiveKind::Override && !view.source.is_agents_file_import());
         return ended && was_shown;
     }
     view.status.is_retired() && (view.review.is_some() || view.source.is_user_message())
@@ -373,8 +374,12 @@ pub fn render_directive_block(
     // (no effect yet) is not shown.
     let active: Vec<&DirectiveView> = in_set.iter().copied().filter(|v| takes_full_effect(v)).collect();
     let unapproved: Vec<&DirectiveView> = in_set.iter().copied().filter(|v| shown_unapproved(v)).collect();
-    let proposed: Vec<&DirectiveView> =
-        in_set.iter().copied().filter(|v| v.status == DirectiveStatus::Proposed).collect();
+    // An agents-file import is not shown at all until approved (D-93).
+    let proposed: Vec<&DirectiveView> = in_set
+        .iter()
+        .copied()
+        .filter(|v| v.status == DirectiveStatus::Proposed && !v.source.is_agents_file_import())
+        .collect();
     let mut retired: Vec<&DirectiveView> = in_set
         .iter()
         .copied()

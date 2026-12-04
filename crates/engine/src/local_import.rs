@@ -222,21 +222,8 @@ impl LocalImporter {
         });
         let bytes = serde_json::to_vec_pretty(&marker)
             .map_err(|err| EngineError::Other(format!("marker serialize: {err}")))?;
-        let path = self.marker_path();
-        let tmp = path.with_extension("json.tmp");
-        let publish = || -> std::io::Result<()> {
-            {
-                use std::io::Write;
-                let mut file = std::fs::File::create(&tmp)?;
-                file.write_all(&bytes)?;
-                file.sync_all()?;
-            }
-            std::fs::rename(&tmp, &path)
-        };
-        publish().map_err(|err| {
-            let _ = std::fs::remove_file(&tmp);
-            EngineError::Other(format!("marker write: {err}"))
-        })
+        write_atomically(&self.marker_path(), &bytes)
+            .map_err(|err| EngineError::Other(format!("marker write: {err}")))
     }
 
     /// Open the local profile's stores read-only-ish. `None` when the device
@@ -435,6 +422,28 @@ impl LocalImporter {
         self.inner.workspace.import_chat_row(&row)?;
         Ok(copied)
     }
+}
+
+/// Publish `bytes` at `path` atomically: write and fsync a sibling temp file
+/// (`<path>.tmp`), then rename it over `path`, so a crash or short write never
+/// leaves a truncated file. Shared by the import marker and the agents-file
+/// import ledger (`directives::import::agents_files`).
+pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let publish = || -> std::io::Result<()> {
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)
+    };
+    publish().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Ledger claims worth carrying into the synced profile. Work Outline

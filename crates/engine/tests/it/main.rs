@@ -32,6 +32,8 @@ mod acp_lifecycle;
 mod archived_wake;
 #[path = "../actual_model.rs"]
 mod actual_model;
+#[path = "../agents_import_rpc.rs"]
+mod agents_import_rpc;
 #[path = "../agent_tools.rs"]
 mod agent_tools;
 #[path = "../artifacts.rs"]

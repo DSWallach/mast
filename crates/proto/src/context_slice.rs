@@ -77,6 +77,9 @@ pub const VERIFIER_TOOL_NAMES: [&str; 18] = [
     tools::APPROVED_BUILD_VERDICT,
 ];
 
+/// The Import Agents Files worker (T9) proposes clauses and does nothing else.
+pub const AGENTS_IMPORT_TOOL_NAMES: [&str; 1] = [tools::IMPORT_PROPOSE];
+
 /// Engine calls `mast-mcp` makes on its own while serving a listed tool. They are in no
 /// catalog, so the engine's role gate lets them through; each one authorizes its caller itself.
 /// `get_chat` and `read_chat` resolve reach with the first two; `report_to_parent` with

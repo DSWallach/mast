@@ -273,6 +273,9 @@ fn copy_retirement_methods_are_forwardable_and_not_streams() {
         methods::DISMISS_DIRECTIVE_COPY,
         methods::DISMISS_OWED_UPDATE,
         methods::IMPORT_DIRECTIVES,
+        methods::IMPORT_AGENTS_FILES,
+        methods::LIST_AGENTS_IMPORT,
+        methods::REVIEW_AGENTS_IMPORT,
     ] {
         assert!(forwardable(method), "{method} is device-addressable");
         assert!(!is_stream_method(method), "{method} does not stream");

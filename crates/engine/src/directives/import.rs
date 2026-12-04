@@ -369,5 +369,8 @@ pub fn conflict_pairs(views: &[DirectiveView], instructions: &[WorkItemInstructi
     pairs
 }
 
+/// Import Agents Files (T9): agents files to proposals the user approves.
+pub mod agents_files;
+
 #[cfg(test)]
 mod tests;

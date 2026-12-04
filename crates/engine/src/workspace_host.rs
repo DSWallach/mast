@@ -1134,6 +1134,36 @@ impl WorkspaceHost {
         self.read(|doc| doc.user_instructions(false))
     }
 
+    /// Create or replace a skill (`putUserSkill`; user or system).
+    pub fn put_user_skill(
+        &self,
+        params: &mast_proto::user_config::PutUserSkillParams,
+        actor: &mast_proto::WorkOutlineActor,
+    ) -> Result<String, mast_proto::WorkOutlineError> {
+        let now = Utc::now().timestamp_millis();
+        self.mutate(|doc| doc.put_user_skill(params, actor, now))
+    }
+
+    /// Create a hook (`createUserHook`; user or system).
+    pub fn create_user_hook(
+        &self,
+        params: &mast_proto::user_config::CreateUserHookParams,
+        actor: &mast_proto::WorkOutlineActor,
+    ) -> Result<String, mast_proto::WorkOutlineError> {
+        let now = Utc::now().timestamp_millis();
+        self.mutate(|doc| doc.create_user_hook(params, actor, now))
+    }
+
+    /// Enable, rescope, archive or restore a hook (`updateUserHook`).
+    pub fn update_user_hook(
+        &self,
+        params: &mast_proto::user_config::UpdateUserHookParams,
+        actor: &mast_proto::WorkOutlineActor,
+    ) -> Result<(), mast_proto::WorkOutlineError> {
+        let now = Utc::now().timestamp_millis();
+        self.mutate(|doc| doc.update_user_hook(params, actor, now))
+    }
+
     /// Add a Mast-global instruction (`createUserInstruction`, user only).
     pub fn create_user_instruction(
         &self,

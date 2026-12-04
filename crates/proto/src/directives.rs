@@ -336,9 +336,19 @@ pub enum DirectiveSource {
     Unknown,
 }
 
+/// Locator prefix of a row the Import Agents Files worker proposed.
+pub const AGENTS_FILE_LOCATOR_PREFIX: &str = "agentsFile:";
+
 impl DirectiveSource {
     pub fn is_user_message(&self) -> bool {
         matches!(self, Self::UserMessage { .. })
+    }
+
+    /// Proposed by the Import Agents Files worker. Such a row is a proposal
+    /// David approves (D-93): neither in force nor rendered until approved,
+    /// unlike a directive created in chat (D-88).
+    pub fn is_agents_file_import(&self) -> bool {
+        matches!(self, Self::Import { locator } if locator.starts_with(AGENTS_FILE_LOCATOR_PREFIX))
     }
 
     pub fn kind_str(&self) -> &'static str {
@@ -777,9 +787,19 @@ impl DirectiveView {
         self.ledger_version >= LEDGER_VERSION_2 && self.status == DirectiveStatus::Active && !self.approved
     }
 
+    /// An agents-file import not approved yet: outside every set, the
+    /// rendered block and the mint key until approved (D-93).
+    pub fn is_pending_agents_file_import(&self) -> bool {
+        self.status == DirectiveStatus::Proposed && self.source.is_agents_file_import()
+    }
+
     /// The `(state, text hash)` this directive contributes to a set
     /// revision, or `None` when it is neither in force nor pending.
+    /// A pending agents-file import (none counts toward a set: D-93).
     pub fn entry_state(&self) -> Option<DirectiveEntryState> {
+        if self.is_pending_agents_file_import() {
+            return None;
+        }
         match self.status {
             DirectiveStatus::Active if self.provisional => Some(DirectiveEntryState::Provisional),
             DirectiveStatus::Active if self.unapproved() => Some(DirectiveEntryState::Unapproved),
@@ -954,7 +974,9 @@ fn base_of(record: &DirectiveRecord, now_ms: i64) -> (Base, Option<i64>) {
         return (Base::Rejected, None);
     }
     if record.is_v2() {
-        return if record.source.is_user_message() {
+        return if record.source.is_agents_file_import() {
+            (Base::Proposed, None)
+        } else if record.source.is_user_message() {
             (Base::Approved, None)
         } else {
             (Base::Unapproved, None)

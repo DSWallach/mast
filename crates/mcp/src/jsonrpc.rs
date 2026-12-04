@@ -477,6 +477,30 @@ mod catalog_tests {
     }
 
     #[tokio::test]
+    async fn the_agents_import_worker_lists_only_import_propose_and_reaches_the_engine() {
+        let engine = Arc::new(CatalogEngine::default());
+        let tools = agent_tools(engine.clone());
+        *engine.role.lock().unwrap() = Some(AgentRoleProfile::AgentsImport);
+        for profile in [ToolCatalogProfile::Full, ToolCatalogProfile::Compact] {
+            let reply = handle_request_with_catalog(&tools, profile, json!(1), "tools/list", json!({})).await;
+            let names: Vec<&str> =
+                reply["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+            assert_eq!(names, vec!["import_propose"]);
+        }
+        let params = json!({"name": "import_propose", "arguments": {"idempotencyKey": "k", "path": "/p",
+            "startLine": 1, "endLine": 1, "contentHash": "h", "target": "directive", "text": "t"}});
+        let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/call", params).await;
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        assert!(reply.to_string().contains("forwarded"), "the call reaches the engine: {reply}");
+        // No other role lists it.
+        for role in [None, Some(AgentRoleProfile::Worker), Some(AgentRoleProfile::Manager)] {
+            *engine.role.lock().unwrap() = role;
+            let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/list", json!({})).await;
+            assert!(reply["result"]["tools"].as_array().unwrap().iter().all(|t| t["name"] != "import_propose"), "{role:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn only_a_verifier_loses_the_peer_argument() {
         let engine = Arc::new(CatalogEngine::default());
         let tools = agent_tools(engine.clone());

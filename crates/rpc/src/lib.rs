@@ -272,6 +272,16 @@ pub mod methods {
     pub const DISMISS_DIRECTIVE_COPY: &str = "DismissDirectiveCopy";
     pub const DISMISS_OWED_UPDATE: &str = "DismissOwedUpdate";
     pub const IMPORT_DIRECTIVES: &str = "ImportDirectives";
+    /// Import Agents Files (T9, `docs/internal/user-config.md` § Import),
+    /// user only and device-addressable (the files are this device's):
+    /// `ImportAgentsFilesParams` → `ImportAgentsFilesReply` (scans, and starts
+    /// the import worker chat in `spaceId` when a clause is new; writes no
+    /// proposal itself); `{}` → `ListAgentsImportReply`;
+    /// `ReviewAgentsImportParams` → `AgentsImportProposalView` (approve or
+    /// reject a skill or hook proposal).
+    pub const IMPORT_AGENTS_FILES: &str = "ImportAgentsFiles";
+    pub const LIST_AGENTS_IMPORT: &str = "ListAgentsImport";
+    pub const REVIEW_AGENTS_IMPORT: &str = "ReviewAgentsImport";
     /// Validate a Work Outline execution configuration on the Space's owning
     /// device: `mast_proto::ValidateExecutionConfigurationParams` (`{scope}`
     /// | `{chatId}` | `{resolved}`, `hostCapabilities`) →
