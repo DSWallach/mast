@@ -12,7 +12,6 @@ use super::*;
 use mast_proto::agents_import::{
     ImportAgentsFilesParams, ImportAgentsFilesReply, ListAgentsImportReply, ReviewAgentsImportParams,
 };
-use mast_proto::directives::text_hash;
 
 use crate::directives::import::agents_files::{self, MAX_PROMPT_CLAUSES};
 
@@ -32,7 +31,8 @@ impl EngineRpc {
                 methods::LIST_AGENTS_IMPORT => {
                     let proposals = tokio::task::spawn_blocking(move || import.list(&service, &workspace, now))
                         .await
-                        .map_err(blocking)?;
+                        .map_err(blocking)?
+                        .map_err(RpcError::Failed)?;
                     RpcReply::value(&ListAgentsImportReply { proposals })
                 }
                 methods::REVIEW_AGENTS_IMPORT => {
@@ -69,50 +69,31 @@ impl EngineRpc {
         let (import, service, workspace) = (self.agents_import.clone(), self.work_outline.clone(), self.workspace.clone());
         let prepared = tokio::task::spawn_blocking(move || import.prepare(&service, &workspace, now))
             .await
-            .map_err(|e| RpcError::Failed(e.to_string()))?;
+            .map_err(|e| RpcError::Failed(e.to_string()))?
+            .map_err(RpcError::Failed)?;
         let mut reply = ImportAgentsFilesReply {
             files: prepared.files,
             new_clauses: prepared.fresh.len().min(MAX_PROMPT_CLAUSES) as u32,
             already_proposed: prepared.already_proposed,
             source_changed: prepared.source_changed,
+            skipped: prepared.skipped.clone(),
             ..Default::default()
         };
         if prepared.fresh.is_empty() {
             return RpcReply::value(&reply);
         }
-        // One run, one item and one chat: the nonce is this run's clauses and
-        // time, so a retry of the same click lands on the same rows.
-        let nonce = &text_hash(&format!(
-            "{device}\n{}\n{now}",
-            prepared.fresh.iter().map(|c| c.content_hash.as_str()).collect::<Vec<_>>().join(",")
-        ))[..32];
-        let item = mast_proto::WorkOutlineMutation::CreateWorkItem(mast_proto::CreateWorkItemParams {
-            space_id: p.space_id.clone(),
-            parent_work_item_id: None,
-            placement: Default::default(),
-            title: agents_files::WORK_ITEM_TITLE.to_owned(),
-            description: Some(format!(
-                "Propose this device's agents files as instructions, directives, skills and hooks ({} clauses). \
-                 Nothing is applied until you approve it.",
-                prepared.fresh.len()
-            )),
-            status: None,
-            operation_id: format!("agents-import-item:{nonce}"),
-        });
-        let service = self.work_outline.clone();
-        let work_item_id = tokio::task::spawn_blocking(move || service.mutate(&item))
-            .await
-            .map_err(|e| RpcError::Failed(e.to_string()))?
-            .map_err(|e| RpcError::Failed(e.to_wire_message()))?
-            .work_item_id
-            .ok_or_else(|| RpcError::Failed("The import work item was not created".to_owned()))?;
-        let operation_id = format!("agents-import-chat:{nonce}");
-        // Registered before the launch, so the worker's first tool list is
-        // already its one-tool catalog.
-        let chat_id = mast_proto::derive_id(&operation_id, mast_proto::roles::CHAT);
-        self.agents_import.register_worker(&chat_id, &p.space_id, now).map_err(RpcError::Failed)?;
+        // One run, one item and one chat: a retry of the same click finds the
+        // live run (its nonce is the clauses, not the time).
+        let (import, service) = (self.agents_import.clone(), self.work_outline.clone());
+        let (space_id, fresh, skipped) = (p.space_id.clone(), prepared.fresh.clone(), prepared.skipped.clone());
+        let run = tokio::task::spawn_blocking(move || {
+            import.start_run(&service, &device, &space_id, &fresh, &skipped, now)
+        })
+        .await
+        .map_err(|e| RpcError::Failed(e.to_string()))?
+        .map_err(RpcError::Failed)?;
         let launch = mast_proto::CreateChatForWorkItemParams {
-            work_item_id: work_item_id.clone(),
+            work_item_id: run.work_item_id.clone(),
             initial_prompt: mast_proto::WorkItemPrompt {
                 text: agents_files::worker_prompt(&prepared.fresh),
                 attachments: Vec::new(),
@@ -120,7 +101,7 @@ impl EngineRpc {
             config: None,
             execution_override: None,
             worktree_choice: None,
-            operation_id,
+            operation_id: run.chat_operation_id.clone(),
             parent_chat_id: None,
             target_device_id: None,
             account_id: None,
@@ -129,7 +110,7 @@ impl EngineRpc {
         };
         let launched = self.create_chat_for_work_item(launch).await?;
         reply.chat_id = Some(launched.chat_id);
-        reply.work_item_id = Some(work_item_id);
+        reply.work_item_id = Some(run.work_item_id);
         RpcReply::value(&reply)
     }
 }

@@ -156,6 +156,18 @@ pub struct ImportAgentsFilesReply {
     /// Approved proposals whose source was edited since.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_changed: Vec<AgentsImportProposalView>,
+    /// Sources found but not proposed (a project-level skill or hook while
+    /// that is pending a decision), each with its note.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedSource>,
+}
+
+/// An agents source the import found and did not propose.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedSource {
+    pub path: String,
+    pub note: String,
 }
 
 /// `ListAgentsImport` (RPC, user): every proposal the import made on this

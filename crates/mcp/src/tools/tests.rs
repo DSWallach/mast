@@ -520,6 +520,12 @@ fn the_command_waiting_tools_all_reach_the_engine() {
     }
 }
 
+#[test]
+fn import_propose_reaches_the_engine() {
+    // Listed for the import worker but answered "unknown tool" before T9 round 2.
+    assert!(is_engine_agent_tool(agent_tool_names::IMPORT_PROPOSE));
+}
+
 #[tokio::test]
 async fn bind_chat_worktree_is_an_in_chat_engine_tool() {
     let def = diff_target_catalog().remove(0);

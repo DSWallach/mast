@@ -269,8 +269,16 @@ files into proposals. Code: `crates/engine/src/directives/import/agents_files.rs
 | Space folder `CLAUDE.md`, `AGENTS.md` (nested, depth 8, hidden and git-ignored dirs skipped), `.claude/CLAUDE.md` | `repoInstructions` | `spaceInstruction` (Space-root proposal) |
 | `.claude/rules/*.md` | `rule` | `directive` (`focus`/`task`/`decision`) |
 | Claude memory notes under the Space's memory roots, not `MEMORY.md`, not retired | `memoryNote` | `directive`, plus a `claudeMemory` copy link |
-| `~/.claude/skills/*/`, `<space>/.claude/skills/*/` (folders with `SKILL.md`) | `skill` | `userSkill` |
-| `hooks` of `~/.claude/settings.json`, `<space>/.claude/settings.json` (command hooks) | `hook` | `userHook` |
+| `~/.claude/skills/*/` (folders with `SKILL.md`) | `skill` | `userSkill` |
+| `hooks` of `~/.claude/settings.json` (command hooks) | `hook` | `userHook` |
+
+Project-level skills (`<space>/.claude/skills/*/`) and hooks
+(`<space>/.claude/settings.json`) are not proposed while
+`IMPORT_PROJECT_SKILLS_AND_HOOKS` is `false` (pending David's decision):
+`userSkills` and `userHooks` have no Space scope, so a repository's hook
+would run in every Space. Each one skipped is listed in the reply's
+`skipped` (`{path, note}`, note `skipped: project-level hook/skill, pending
+a decision`) and in the run's work item description.
 
 A file is claimed once (user level first, then Spaces by id). Only Spaces
 hosted on this device are read; files over 512 KiB are skipped; one scan
@@ -284,16 +292,25 @@ memory note is one clause (its body). A skill is one clause cited at its
 whole `SKILL.md`, hashed over the folder's file manifest (path, content hash,
 executable bit), so any file edit is a new hash. A hook is one clause per
 command, cited at the line of its command, hashed over its canonical JSON
-(event as lower camel case, matcher, command, timeout).
+(event as lower camel case, matcher, command, timeout). Its locator is
+`agentsFile:<path>#<event>:<matcher or *>:<index>`, the index counting
+commands within one event and matcher, so sibling hooks are separate rows.
 
 **The worker.** `ImportAgentsFiles {spaceId}` scans and, when a clause is new,
 creates an "Import agents files" work item in that Space and starts a worker
-chat there (`launchRole: worker`) with up to 200 clauses in its prompt. The
-chat id is derived from the launch operation id and registered as a worker
+chat there (`launchRole: worker`) with up to 200 clauses in its prompt.
+`AgentsImport::start_run` creates the item and registers the worker under
+one lock. The run's nonce is the device, Space and the sorted `(path, hash)`
+of its clauses, plus the number of earlier runs of the same clauses; no
+time. A retry (double click, resent request) finds the live run and returns
+its item and chat (`create_chat` with the same operation id is one chat).
+Once that run's item is completed or archived, the next run gets a new
+nonce. The chat id is derived from the launch operation id and registered
 before the launch, so its first tool list is already its catalog: the
 `AgentsImport` role sees only `import_propose`, and no other role sees it.
 `import_propose {path, startLine, endLine, contentHash, target,
-directiveKind?, text}` rescans, requires that clause to exist now at those
+directiveKind?, text}` (routed to the engine by `is_engine_agent_tool`)
+rescans, requires that clause to exist now at those
 lines with that target, clips `text` to its row's cap and flags (never
 refuses) a level that would go over budget (`overBudget`). It writes as this
 device's system actor, so nothing is in force:
@@ -308,6 +325,11 @@ device's system actor, so nothing is in force:
   approve}`. Approving re-reads the source and refuses if it changed, then
   writes the row as the user (`source: import {locator, contentHash}`).
 
+Each answer carries `remaining`, the run's clauses not yet in the ledger
+(including `alreadyProposed` answers). At 0 the engine completes the run's
+work item as the system actor and records `completedAtMs` on the worker
+record; the worker's prompt tells it to reply once and stop.
+
 T6 hook point: `classification_hint` returns the classifier's suggested kind
 for the prompt; it returns none until T6 lands.
 
@@ -315,7 +337,11 @@ for the prompt; it returns none until T6 lands.
 atomically): the registered workers and one record per proposed span (path,
 lines, content hash, target, the proposed text, what was written). Write
 operation ids derive from `(path, hash, target)`, so a retry lands on the
-same row.
+same row. A missing ledger is empty. A ledger that does not parse is copied
+to `agents-import.json.<ms>.bak` (once per distinct content) and every
+operation that reads it fails, so nothing overwrites the span history and a
+rejected span stays rejected. Unknown `written` and decision kinds (a later
+version's) are kept as they are.
 
 **Idempotency.** A span already in the ledger (same path and hash) is
 `alreadyProposed` and never handed to a worker again, whatever its review

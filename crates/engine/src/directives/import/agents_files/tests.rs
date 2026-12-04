@@ -56,6 +56,9 @@ struct Rig {
     host: WorkspaceHost,
     service: WorkOutlineService,
     import: AgentsImport,
+    /// The run started on the fixture's clauses: its chat is the worker.
+    run: StartedRun,
+    worker: String,
 }
 
 fn now() -> i64 {
@@ -88,11 +91,20 @@ impl Rig {
         write(&memory.join("feedback_slots.md"), NOTE);
         write(&memory.join("MEMORY.md"), "- [Slots](feedback_slots.md)\n");
         host.create_space(SPACE, DEVICE, &project.to_string_lossy(), None, false).unwrap();
-        host.create_chat("worker", Some(SPACE), Some(DEVICE), None, None).unwrap();
         let service = WorkOutlineService::new(host.clone());
         let import = AgentsImport::new(dir.path().join("data"), home);
-        import.register_worker("worker", SPACE, now()).unwrap();
-        Rig { dir, host, service, import }
+        let fresh = import.prepare(&service, &host, now()).unwrap().fresh;
+        let run = import.start_run(&service, DEVICE, SPACE, &fresh, &[], now()).unwrap();
+        let worker = run.chat_id.clone();
+        Rig { dir, host, service, import, run, worker }
+    }
+
+    fn ledger_path(&self) -> PathBuf {
+        self.dir.path().join("data").join(LEDGER_FILE)
+    }
+
+    fn items_titled_import(&self) -> Vec<mast_proto::WorkItemView> {
+        self.service.snapshot(SPACE).items.into_iter().filter(|i| i.title == WORK_ITEM_TITLE).collect()
     }
 
     fn home(&self) -> PathBuf {
@@ -100,7 +112,7 @@ impl Rig {
     }
 
     fn prepare(&self) -> Prepared {
-        self.import.prepare(&self.service, &self.host, now())
+        self.import.prepare(&self.service, &self.host, now()).unwrap()
     }
 
     /// What the worker does: one `import_propose` per clause it was given.
@@ -109,11 +121,11 @@ impl Rig {
     }
 
     fn propose(&self, clause: &Clause) -> Result<ProposeOutcome, String> {
-        self.import.propose(&self.service, &self.host, "worker", &args(clause), now())
+        self.import.propose(&self.service, &self.host, &self.worker, &args(clause), now())
     }
 
     fn list(&self) -> Vec<AgentsImportProposalView> {
-        self.import.list(&self.service, &self.host, now())
+        self.import.list(&self.service, &self.host, now()).unwrap()
     }
 
     fn view(&self, outcome: &ProposeOutcome) -> AgentsImportProposalView {
@@ -322,7 +334,7 @@ async fn agents_file_import_shows_source_changed_and_proposes_only_the_edited_sp
     // A citation of the old text no longer matches the file.
     let mut old = args(&fresh[rule]);
     old.content_hash = text_hash("Prefer something else.");
-    assert!(rig.import.propose(&rig.service, &rig.host, "worker", &old, now()).is_err());
+    assert!(rig.import.propose(&rig.service, &rig.host, &rig.worker, &old, now()).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -391,7 +403,7 @@ async fn agents_file_import_refuses_a_non_worker_and_a_wrong_target() {
     let fresh = rig.prepare().fresh;
     let clause = &fresh[0];
     assert!(rig.import.propose(&rig.service, &rig.host, "someone-else", &args(clause), now()).is_err());
-    assert!(!rig.import.is_worker("someone-else") && rig.import.is_worker("worker"));
+    assert!(!rig.import.is_worker("someone-else") && rig.import.is_worker(&rig.worker));
     let mut wrong = args(clause);
     wrong.target = "directive".into();
     assert!(rig.propose_with(&wrong).is_err());
@@ -422,6 +434,157 @@ async fn agents_file_import_flags_an_over_budget_proposal_without_refusing_it() 
 
 impl Rig {
     fn propose_with(&self, args: &ProposeArgs) -> Result<ProposeOutcome, String> {
-        self.import.propose(&self.service, &self.host, "worker", args, now())
+        self.import.propose(&self.service, &self.host, &self.worker, args, now())
     }
+}
+
+const SIBLING_HOOKS: &str = r#"{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [
+        { "type": "command", "command": "echo one" },
+        { "type": "command", "command": "echo two" }
+      ] }
+    ]
+  }
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_sibling_hooks_in_one_group_are_separate_rows() {
+    let rig = Rig::new();
+    write(&rig.home().join(".claude/settings.json"), SIBLING_HOOKS);
+    let fresh = rig.prepare().fresh;
+    let hooks = by_target(&fresh, ImportTargetKind::UserHook);
+    assert_eq!(hooks.len(), 2);
+    assert_ne!(hooks[0].locator(), hooks[1].locator(), "each command has its own locator");
+    let first = rig.propose(hooks[0]).unwrap();
+    let second = rig.propose(hooks[1]).unwrap();
+
+    rig.import.review(&rig.service, &rig.host, &first.proposal_id, true, now()).unwrap();
+    let live = |rig: &Rig| -> Vec<String> {
+        let mut commands: Vec<String> = rig
+            .host
+            .user_config_rows()
+            .1
+            .into_iter()
+            .filter(|h| h.meta.archived_at.is_none())
+            .map(|h| h.command)
+            .collect();
+        commands.sort();
+        commands
+    };
+    assert_eq!(live(&rig), vec!["echo one"]);
+    rig.import.review(&rig.service, &rig.host, &second.proposal_id, true, now()).unwrap();
+    assert_eq!(live(&rig), vec!["echo one", "echo two"], "approving the sibling archives nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_keeps_and_backs_up_a_ledger_that_does_not_parse() {
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    let hook = by_target(&fresh, ImportTargetKind::UserHook)[0];
+    let outcome = rig.propose(hook).unwrap();
+    rig.import.review(&rig.service, &rig.host, &outcome.proposal_id, false, now()).unwrap();
+
+    let good = std::fs::read(rig.ledger_path()).unwrap();
+    let mut broken = good.clone();
+    broken.extend_from_slice(b"\n{ truncated");
+    std::fs::write(rig.ledger_path(), &broken).unwrap();
+
+    let error = rig.import.prepare(&rig.service, &rig.host, now()).unwrap_err();
+    assert!(error.contains("does not parse") && error.contains(".bak"), "{error}");
+    assert!(rig.import.list(&rig.service, &rig.host, now()).is_err());
+    assert!(rig.propose(&fresh[0]).is_err(), "nothing is written over it");
+    assert!(rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now()).is_err());
+    assert_eq!(std::fs::read(rig.ledger_path()).unwrap(), broken, "the ledger is left as it was");
+    let backups: Vec<PathBuf> = std::fs::read_dir(rig.dir.path().join("data"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(".bak"))
+        .collect();
+    assert_eq!(backups.len(), 1, "one backup per distinct content: {backups:?}");
+    assert_eq!(std::fs::read(&backups[0]).unwrap(), broken);
+
+    // Repaired, the rejected span is still rejected and never proposed again.
+    std::fs::write(rig.ledger_path(), &good).unwrap();
+    assert_eq!(rig.view(&outcome).state, ImportProposalState::Rejected);
+    assert!(rig.prepare().fresh.iter().all(|c| c.content_hash != hook.content_hash));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_reads_a_ledger_written_by_a_later_version() {
+    let rig = Rig::new();
+    let mut ledger: serde_json::Value = serde_json::from_slice(&std::fs::read(rig.ledger_path()).unwrap()).unwrap();
+    ledger["spans"] = serde_json::json!([{
+        "id": "agents-import:future", "path": "/x", "startLine": 1, "endLine": 1, "contentHash": "h",
+        "fileKind": "rule", "target": "directive", "text": "t", "createdAtMs": 1,
+        "written": { "kind": "somethingNew" }
+    }]);
+    std::fs::write(rig.ledger_path(), serde_json::to_vec(&ledger).unwrap()).unwrap();
+    let list = rig.list();
+    assert_eq!(list.len(), 1, "an unknown row is kept, not dropped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_a_retried_start_reuses_the_run() {
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    assert!(!rig.run.existing);
+    let again = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now()).unwrap();
+    assert!(again.existing);
+    assert_eq!(
+        (&again.work_item_id, &again.chat_id, &again.chat_operation_id),
+        (&rig.run.work_item_id, &rig.run.chat_id, &rig.run.chat_operation_id)
+    );
+    assert_eq!(rig.items_titled_import().len(), 1, "one item for a double click");
+    assert_eq!(rig.import.load().unwrap().workers.len(), 1, "one worker for a double click");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_completes_the_runs_item_when_every_clause_is_proposed() {
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    let outcomes = rig.propose_all(&fresh);
+    let remaining: Vec<u32> = outcomes.iter().map(|o| o.remaining).collect();
+    let expected: Vec<u32> = (0..fresh.len() as u32).rev().collect();
+    assert_eq!(remaining, expected, "the worker sees what is left");
+    let item = rig.items_titled_import().into_iter().find(|i| i.id == rig.run.work_item_id).unwrap();
+    assert_eq!(item.status, mast_proto::WorkItemStatus::Completed);
+    let worker = rig.import.load().unwrap().workers.into_iter().find(|w| w.chat_id == rig.worker).unwrap();
+    assert!(worker.completed_at_ms.is_some());
+
+    // A later run of the same clauses is a new run, not the finished one.
+    let next = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now()).unwrap();
+    assert!(!next.existing);
+    assert_ne!(next.chat_id, rig.run.chat_id);
+    assert_ne!(next.work_item_id, rig.run.work_item_id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_skips_project_level_skills_and_hooks_with_a_note() {
+    let rig = Rig::new();
+    let project = rig.dir.path().join("proj");
+    write(&project.join(".claude/skills/deploy/SKILL.md"), "---\nname: deploy\ndescription: Ship it\n---\n\nDeploy.\n");
+    write(&project.join(".claude/settings.json"), SETTINGS);
+    let prepared = rig.prepare();
+    assert!(
+        prepared.fresh.iter().all(|c| !c.path.starts_with(&*project.join(".claude/skills").to_string_lossy())
+            && !c.path.ends_with("proj/.claude/settings.json")),
+        "{:#?}",
+        prepared.fresh
+    );
+    assert_eq!(by_target(&prepared.fresh, ImportTargetKind::UserSkill).len(), 1, "the user-level skill stays");
+    assert_eq!(by_target(&prepared.fresh, ImportTargetKind::UserHook).len(), 1, "the user-level hook stays");
+    let skipped: Vec<&str> = prepared.skipped.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert!(skipped.iter().any(|p| p.ends_with("skills/deploy/SKILL.md")));
+    assert!(skipped.iter().any(|p| p.ends_with("proj/.claude/settings.json")));
+    assert!(prepared.skipped.iter().all(|s| s.note == PROJECT_LEVEL_SKIPPED_NOTE));
+
+    // The run's item says what was skipped.
+    let run = rig.import.start_run(&rig.service, DEVICE, SPACE, &prepared.fresh, &prepared.skipped, now()).unwrap();
+    let item = rig.items_titled_import().into_iter().find(|i| i.id == run.work_item_id).unwrap();
+    assert!(item.description.as_deref().is_some_and(|d| d.contains(PROJECT_LEVEL_SKIPPED_NOTE)));
 }

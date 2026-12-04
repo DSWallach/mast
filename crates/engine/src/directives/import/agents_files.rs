@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use mast_proto::agents_import::{
-    AgentsFileKind, AgentsImportProposalView, ImportProposalState, ImportTargetKind,
+    AgentsFileKind, AgentsImportProposalView, ImportProposalState, ImportTargetKind, SkippedSource,
 };
 use mast_proto::directives::{
     DirectiveCopyKind, DirectiveKind, DirectiveScope, DirectiveSource, DirectiveStatus, DirectiveView,
@@ -46,7 +46,7 @@ use mast_proto::work_outline_user_actions::{
     InstructionProposalOrigin, InstructionProposalStatus, InstructionProposalTarget, ProposalAction,
     ProposalTargetScope, ProposeWorkItemInstructionParams,
 };
-use mast_proto::{WorkOutlineErrorCode, WorkOutlineMutation, derive_id};
+use mast_proto::{WorkItemStatus, WorkOutlineErrorCode, WorkOutlineMutation, derive_id};
 use serde::{Deserialize, Serialize};
 
 use crate::WorkspaceHost;
@@ -68,6 +68,15 @@ pub const REIMPORT_KEEPS_USER_SETTINGS: bool = true;
 pub fn reimport_setting<T>(kept: T, fresh: T) -> T {
     if REIMPORT_KEEPS_USER_SETTINGS { kept } else { fresh }
 }
+
+/// Whether a Space's own `.claude/skills/*` and `.claude/settings.json`
+/// hooks are proposed. They would become user-wide `userSkills`/`userHooks`
+/// rows (those have no Space scope, so a repository's hook would run in every
+/// Space's chats), so until David decides they are skipped with a note.
+pub const IMPORT_PROJECT_SKILLS_AND_HOOKS: bool = false;
+
+/// The note a skipped project-level skill or hook carries.
+pub const PROJECT_LEVEL_SKIPPED_NOTE: &str = "skipped: project-level hook/skill, pending a decision";
 
 /// Directories walked below a Space folder for nested `CLAUDE.md`/`AGENTS.md`.
 const MAX_WALK_DEPTH: usize = 8;
@@ -115,6 +124,10 @@ pub struct HookPayload {
     pub matcher: Option<String>,
     pub command: String,
     pub timeout_secs: Option<u32>,
+    /// The command's place among the commands of its event and matcher (in
+    /// file order), so sibling hooks have their own locators. Not hashed.
+    #[serde(skip)]
+    pub index: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,7 +177,13 @@ impl Clause {
             Payload::Text => format!("agentsFile:{}", self.citation()),
             Payload::Skill(skill) => format!("agentsFile:{}", skill.dir.display()),
             Payload::Hook(hook) => {
-                format!("agentsFile:{}#{}:{}", self.path, hook.event, hook.matcher.as_deref().unwrap_or("*"))
+                format!(
+                    "agentsFile:{}#{}:{}:{}",
+                    self.path,
+                    hook.event,
+                    hook.matcher.as_deref().unwrap_or("*"),
+                    hook.index
+                )
             }
         }
     }
@@ -184,6 +203,8 @@ pub struct Scan {
     /// Files (and skill folders) read.
     pub files: u32,
     pub clauses: Vec<Clause>,
+    /// Sources found but not proposed, with why.
+    pub skipped: Vec<SkippedSource>,
 }
 
 // ── discovery ───────────────────────────────────────────────────────────────
@@ -212,9 +233,11 @@ pub fn scan(home: &Path, spaces: &[ImportSpace]) -> Scan {
     if user_settings.is_file() {
         claim(user_settings, AgentsFileKind::Hook, None, &mut files);
     }
+    let mut skipped: Vec<SkippedSource> = Vec::new();
     let mut spaces: Vec<&ImportSpace> = spaces.iter().collect();
     spaces.sort_by(|a, b| a.space_id.cmp(&b.space_id));
     for space in spaces {
+        let seen_paths: BTreeSet<PathBuf> = files.iter().map(|(p, _, _)| p.clone()).collect();
         let id = Some(space.space_id.as_str());
         for path in repo_instruction_files(&space.folder) {
             claim(path, AgentsFileKind::RepoInstructions, id, &mut files);
@@ -230,16 +253,29 @@ pub fn scan(home: &Path, spaces: &[ImportSpace]) -> Scan {
                 claim(path, AgentsFileKind::MemoryNote, id, &mut files);
             }
         }
-        for dir in skill_dirs(&space.folder.join(".claude").join("skills")) {
-            claim(dir, AgentsFileKind::Skill, id, &mut files);
-        }
+        let project_skills = skill_dirs(&space.folder.join(".claude").join("skills"));
         let settings = space.folder.join(".claude").join("settings.json");
-        if settings.is_file() {
-            claim(settings, AgentsFileKind::Hook, id, &mut files);
+        if IMPORT_PROJECT_SKILLS_AND_HOOKS {
+            for dir in project_skills {
+                claim(dir, AgentsFileKind::Skill, id, &mut files);
+            }
+            if settings.is_file() {
+                claim(settings, AgentsFileKind::Hook, id, &mut files);
+            }
+        } else {
+            for dir in project_skills {
+                skipped.push(SkippedSource { path: dir.join("SKILL.md").to_string_lossy().into_owned(), note: PROJECT_LEVEL_SKIPPED_NOTE.to_owned() });
+            }
+            let has_hooks = read_small(&settings).is_some_and(|text| !hook_clauses(&settings, &text, id).is_empty());
+            if has_hooks && !seen_paths.contains(&settings) {
+                skipped.push(SkippedSource { path: settings.to_string_lossy().into_owned(), note: PROJECT_LEVEL_SKIPPED_NOTE.to_owned() });
+            }
         }
     }
 
-    let mut scan = Scan::default();
+    skipped.sort_by(|a, b| a.path.cmp(&b.path));
+    skipped.dedup();
+    let mut scan = Scan { skipped, ..Default::default() };
     let mut keys = BTreeSet::new();
     for (path, kind, space_id) in files {
         let clauses = match kind {
@@ -606,6 +642,7 @@ pub fn hook_clauses(path: &Path, text: &str, space_id: Option<&str>) -> Vec<Clau
     let Some(events) = value.get("hooks").and_then(|h| h.as_object()) else { return Vec::new() };
     let lines: Vec<&str> = text.lines().collect();
     let mut clauses = Vec::new();
+    let mut seen: HashMap<(String, Option<String>), usize> = HashMap::new();
     for (event, groups) in events {
         for group in groups.as_array().into_iter().flatten() {
             let matcher = group.get("matcher").and_then(|m| m.as_str()).filter(|m| !m.is_empty() && *m != "*");
@@ -619,11 +656,15 @@ pub fn hook_clauses(path: &Path, text: &str, space_id: Option<&str>) -> Vec<Clau
                 };
                 let timeout_secs =
                     hook.get("timeout").and_then(|t| t.as_u64()).and_then(|t| u32::try_from(t).ok());
+                let slot = seen.entry((event.clone(), matcher.map(str::to_owned))).or_default();
+                let index = *slot;
+                *slot += 1;
                 let payload = HookPayload {
                     event: neutral_event(event),
                     matcher: matcher.map(str::to_owned),
                     command: command.to_owned(),
                     timeout_secs,
+                    index,
                 };
                 let escaped = serde_json::to_string(command).unwrap_or_default();
                 let needle = escaped.trim_matches('"');
@@ -667,6 +708,9 @@ pub enum Written {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decision: Option<Decision>,
     },
+    /// Written by a later version: kept as it is, never re-proposed.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -676,6 +720,9 @@ pub enum Decision {
     Approved { at_ms: i64, row_id: String },
     #[serde(rename_all = "camelCase")]
     Rejected { at_ms: i64 },
+    /// Written by a later version.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One proposal the import made: its citation and the copy of what it
@@ -707,6 +754,19 @@ pub struct WorkerRecord {
     pub chat_id: String,
     pub space_id: String,
     pub started_at_ms: i64,
+    /// The run's work item, completed once every clause it was given is
+    /// proposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
+    /// The run's nonce (its clauses and attempt): a retry of the same click
+    /// finds this record and reuses its item and chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_nonce: Option<String>,
+    /// `(path, contentHash)` of each clause the run was given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clauses: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -764,6 +824,20 @@ pub struct ProposeOutcome {
     pub written_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub over_budget: Option<String>,
+    /// Clauses this worker was given that are not proposed yet. At 0 the
+    /// run's work item is completed: the worker replies and stops.
+    pub remaining: u32,
+}
+
+/// A started (or found again) import run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartedRun {
+    pub work_item_id: String,
+    pub chat_id: String,
+    /// The `create_chat` operation id: launching twice is one chat.
+    pub chat_operation_id: String,
+    /// `true` when a live run of the same clauses was found again.
+    pub existing: bool,
 }
 
 /// The import's state on this device: the ledger file, guarded by one lock.
@@ -783,6 +857,8 @@ pub struct Prepared {
     pub fresh: Vec<Clause>,
     pub already_proposed: u32,
     pub source_changed: Vec<AgentsImportProposalView>,
+    /// Sources left out pending a decision (project-level skills and hooks).
+    pub skipped: Vec<SkippedSource>,
 }
 
 impl AgentsImport {
@@ -794,11 +870,52 @@ impl AgentsImport {
         self.data_dir.join(LEDGER_FILE)
     }
 
-    pub fn load(&self) -> Ledger {
-        std::fs::read(self.ledger_path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+    /// The ledger. A missing file is an empty ledger. A file that does not
+    /// parse is backed up beside itself (`agents-import.json.<ms>.bak`, once
+    /// per distinct content) and refused, so nothing overwrites the span
+    /// history (rejected spans stay rejected, D-93).
+    pub fn load(&self) -> Result<Ledger, String> {
+        let path = self.ledger_path();
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Ledger::default()),
+            Err(e) => return Err(format!("agents import ledger: {e}")),
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(ledger) => Ok(ledger),
+            Err(error) => {
+                let backup = self.back_up(&bytes);
+                Err(format!(
+                    "The agents import ledger {} does not parse ({error}); it is kept as it is{}. Fix or remove it, \
+                     then run Import Agents Files again",
+                    path.display(),
+                    match backup {
+                        Ok(b) => format!(" and backed up to {}", b.display()),
+                        Err(e) => format!(" (backup failed: {e})"),
+                    }
+                ))
+            }
+        }
+    }
+
+    /// Copy unreadable ledger bytes to a timestamped `.bak`, unless a backup
+    /// with the same bytes already exists.
+    fn back_up(&self, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        let prefix = format!("{LEDGER_FILE}.");
+        if let Ok(entries) = std::fs::read_dir(&self.data_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(&prefix)
+                    && name.ends_with(".bak")
+                    && std::fs::read(entry.path()).is_ok_and(|b| b == bytes)
+                {
+                    return Ok(entry.path());
+                }
+            }
+        }
+        let path = self.data_dir.join(format!("{prefix}{}.bak", chrono::Utc::now().timestamp_millis()));
+        std::fs::write(&path, bytes)?;
+        Ok(path)
     }
 
     fn save(&self, ledger: &Ledger) -> Result<(), String> {
@@ -815,28 +932,130 @@ impl AgentsImport {
     /// Whether `chat_id` is an import worker started on this device.
     pub fn is_worker(&self, chat_id: &str) -> bool {
         let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
-        workers
-            .get_or_insert_with(|| self.load().workers.into_iter().map(|w| w.chat_id).collect())
-            .contains(chat_id)
+        if workers.is_none() {
+            // An unreadable ledger answers no (and is read again next time).
+            let Ok(ledger) = self.load() else { return false };
+            *workers = Some(ledger.workers.into_iter().map(|w| w.chat_id).collect());
+        }
+        workers.as_ref().is_some_and(|w| w.contains(chat_id))
     }
 
-    /// Record `chat_id` as an import worker (it may then call
-    /// `import_propose`, and only that).
-    pub fn register_worker(&self, chat_id: &str, space_id: &str, now_ms: i64) -> Result<(), String> {
-        let _guard = self.guard();
-        let mut ledger = self.load();
-        if !ledger.workers.iter().any(|w| w.chat_id == chat_id) {
-            ledger.workers.push(WorkerRecord {
-                chat_id: chat_id.to_owned(),
-                space_id: space_id.to_owned(),
-                started_at_ms: now_ms,
-            });
-            self.save(&ledger)?;
-        }
+    fn remember_worker(&self, chat_id: &str) {
         if let Some(workers) = self.workers.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             workers.insert(chat_id.to_owned());
         }
-        Ok(())
+    }
+
+    /// Start (or find again) one import run in `space_id`: its work item and
+    /// its worker's chat id, registered so the chat's first tool list is
+    /// already its one-tool catalog. The chat itself is launched by the
+    /// caller with [`StartedRun::chat_operation_id`].
+    ///
+    /// The run's nonce is this device, Space and the clauses it hands out,
+    /// plus how many earlier runs of the same clauses finished. A retry of
+    /// the same click (a double click, a resent request) finds the live run
+    /// and gets the same item and chat back; nothing is created twice.
+    pub fn start_run(
+        &self,
+        service: &WorkOutlineService,
+        device_id: &str,
+        space_id: &str,
+        fresh: &[Clause],
+        skipped: &[SkippedSource],
+        now_ms: i64,
+    ) -> Result<StartedRun, String> {
+        let _guard = self.guard();
+        let mut ledger = self.load()?;
+        let assigned = &fresh[..fresh.len().min(MAX_PROMPT_CLAUSES)];
+        let mut keys: Vec<(String, String)> =
+            assigned.iter().map(|c| (c.path.clone(), c.content_hash.clone())).collect();
+        keys.sort();
+        let base = &text_hash(&format!(
+            "{device_id}\n{space_id}\n{}",
+            keys.iter().map(|(p, h)| format!("{p}\t{h}")).collect::<Vec<_>>().join("\n")
+        ))[..32];
+        let items = service.snapshot(space_id).items;
+        let live = |item_id: &str| {
+            items
+                .iter()
+                .any(|i| i.id == item_id && i.archived_at.is_none() && i.status != WorkItemStatus::Completed)
+        };
+        let same_run = |w: &&WorkerRecord| w.run_nonce.as_deref().is_some_and(|n| n.starts_with(&format!("{base}.")));
+        if let Some(run) = ledger.workers.iter().filter(same_run).find(|w| {
+            w.completed_at_ms.is_none() && w.work_item_id.as_deref().is_some_and(live)
+        }) {
+            return Ok(StartedRun {
+                work_item_id: run.work_item_id.clone().unwrap_or_default(),
+                chat_id: run.chat_id.clone(),
+                chat_operation_id: format!("agents-import-chat:{}", run.run_nonce.as_deref().unwrap_or_default()),
+                existing: true,
+            });
+        }
+        let attempt = ledger.workers.iter().filter(same_run).count();
+        let nonce = format!("{base}.{attempt}");
+        let mut description = format!(
+            "Propose this device's agents files as instructions, directives, skills and hooks ({} clauses). \
+             Nothing is applied until you approve it.",
+            assigned.len()
+        );
+        for skip in skipped {
+            description.push_str(&format!("\n\n{}: {}", skip.note, skip.path));
+        }
+        let item_operation = format!("agents-import-item:{nonce}");
+        let item = WorkOutlineMutation::CreateWorkItem(mast_proto::CreateWorkItemParams {
+            space_id: space_id.to_owned(),
+            parent_work_item_id: None,
+            placement: Default::default(),
+            title: WORK_ITEM_TITLE.to_owned(),
+            description: Some(description),
+            status: None,
+            operation_id: item_operation.clone(),
+        });
+        let work_item_id = match service.mutate(&item) {
+            Ok(reply) => reply.work_item_id.unwrap_or_else(|| derive_id(&item_operation, mast_proto::roles::ITEM)),
+            Err(e) if e.code == WorkOutlineErrorCode::OperationConflict => {
+                derive_id(&item_operation, mast_proto::roles::ITEM)
+            }
+            Err(e) => return Err(e.to_wire_message()),
+        };
+        let chat_operation_id = format!("agents-import-chat:{nonce}");
+        let chat_id = derive_id(&chat_operation_id, mast_proto::roles::CHAT);
+        ledger.workers.retain(|w| w.chat_id != chat_id);
+        ledger.workers.push(WorkerRecord {
+            chat_id: chat_id.clone(),
+            space_id: space_id.to_owned(),
+            started_at_ms: now_ms,
+            work_item_id: Some(work_item_id.clone()),
+            run_nonce: Some(nonce),
+            clauses: keys,
+            completed_at_ms: None,
+        });
+        self.save(&ledger)?;
+        self.remember_worker(&chat_id);
+        Ok(StartedRun { work_item_id, chat_id, chat_operation_id, existing: false })
+    }
+
+    /// Complete the worker's run once every clause it was given is proposed:
+    /// its work item is marked completed (so the item and its chat finish).
+    /// Returns how many of its clauses are still unproposed.
+    fn finish_run(&self, service: &WorkOutlineService, ledger: &mut Ledger, chat_id: &str, now_ms: i64) -> u32 {
+        let Some(index) = ledger.workers.iter().position(|w| w.chat_id == chat_id) else { return 0 };
+        let worker = &ledger.workers[index];
+        let remaining = worker.clauses.iter().filter(|(p, h)| ledger.find(p, h).is_none()).count() as u32;
+        if remaining > 0 || worker.completed_at_ms.is_some() {
+            return remaining;
+        }
+        let Some(item_id) = worker.work_item_id.clone() else { return 0 };
+        let complete = WorkOutlineMutation::UpdateWorkItem(mast_proto::UpdateWorkItemParams {
+            work_item_id: item_id.clone(),
+            changes: mast_proto::WorkItemChanges { status: Some(WorkItemStatus::Completed), ..Default::default() },
+            operation_id: format!("agents-import-done:{}", worker.run_nonce.as_deref().unwrap_or(chat_id)),
+        });
+        match service.mutate_as(&complete, &service.system_actor()) {
+            Ok(_) => ledger.workers[index].completed_at_ms = Some(now_ms),
+            Err(error) => tracing::warn!(%error, item_id, "agents import: the run's item was not completed"),
+        }
+        0
     }
 
     /// The Spaces hosted on this device, each with its memory roots.
@@ -865,10 +1084,15 @@ impl AgentsImport {
 
     /// Scan, and split the clauses into new ones (for the worker) and ones
     /// already proposed. Writes nothing.
-    pub fn prepare(&self, service: &WorkOutlineService, workspace: &WorkspaceHost, now_ms: i64) -> Prepared {
+    pub fn prepare(
+        &self,
+        service: &WorkOutlineService,
+        workspace: &WorkspaceHost,
+        now_ms: i64,
+    ) -> Result<Prepared, String> {
         let scan = self.scan(workspace);
-        let ledger = self.load();
-        let mut prepared = Prepared { files: scan.files, ..Default::default() };
+        let ledger = self.load()?;
+        let mut prepared = Prepared { files: scan.files, skipped: scan.skipped.clone(), ..Default::default() };
         for clause in &scan.clauses {
             if ledger.find(&clause.path, &clause.content_hash).is_some() {
                 prepared.already_proposed += 1;
@@ -881,7 +1105,7 @@ impl AgentsImport {
             .into_iter()
             .filter(|v| v.source_changed)
             .collect();
-        prepared
+        Ok(prepared)
     }
 
     /// Every proposal the import made, with its current state.
@@ -890,10 +1114,10 @@ impl AgentsImport {
         service: &WorkOutlineService,
         workspace: &WorkspaceHost,
         now_ms: i64,
-    ) -> Vec<AgentsImportProposalView> {
-        let ledger = self.load();
+    ) -> Result<Vec<AgentsImportProposalView>, String> {
+        let ledger = self.load()?;
         let scan = self.scan(workspace);
-        self.views(service, workspace, &ledger, &scan, now_ms)
+        Ok(self.views(service, workspace, &ledger, &scan, now_ms))
     }
 
     fn views(
@@ -911,7 +1135,7 @@ impl AgentsImport {
             .iter()
             .filter_map(|s| match &s.written {
                 Written::Instruction { space_id, .. } | Written::Directive { space_id, .. } => Some(space_id.as_str()),
-                Written::Local { .. } => None,
+                Written::Local { .. } | Written::Unknown => None,
             })
             .collect();
         for space in spaces {
@@ -944,7 +1168,9 @@ impl AgentsImport {
                         None => (ImportProposalState::Pending, None),
                         Some(Decision::Approved { row_id, .. }) => (ImportProposalState::Approved, Some(row_id.clone())),
                         Some(Decision::Rejected { .. }) => (ImportProposalState::Rejected, None),
+                        Some(Decision::Unknown) => (ImportProposalState::Pending, None),
                     },
+                    Written::Unknown => (ImportProposalState::Pending, None),
                 };
                 let source_changed = state == ImportProposalState::Approved
                     && !current.contains(&(span.path.as_str(), span.content_hash.as_str()));
@@ -979,7 +1205,7 @@ impl AgentsImport {
         now_ms: i64,
     ) -> Result<ProposeOutcome, String> {
         let _guard = self.guard();
-        let mut ledger = self.load();
+        let mut ledger = self.load()?;
         let worker = ledger
             .workers
             .iter()
@@ -987,13 +1213,20 @@ impl AgentsImport {
             .cloned()
             .ok_or("Only the Import Agents Files worker may call import_propose")?;
         if let Some(record) = ledger.find(&args.path, &args.content_hash) {
-            return Ok(ProposeOutcome {
+            let mut outcome = ProposeOutcome {
                 status: "alreadyProposed",
                 proposal_id: record.id.clone(),
                 target: record.target,
                 written_id: None,
                 over_budget: record.over_budget.clone(),
-            });
+                remaining: 0,
+            };
+            let before = ledger.clone();
+            outcome.remaining = self.finish_run(service, &mut ledger, chat_id, now_ms);
+            if ledger != before {
+                self.save(&ledger)?;
+            }
+            return Ok(outcome);
         }
         let scan = scan(&self.home, &self.spaces(workspace));
         let clause = scan
@@ -1096,7 +1329,7 @@ impl AgentsImport {
         let written_id = match &written {
             Written::Instruction { proposal_id, .. } => Some(proposal_id.clone()),
             Written::Directive { directive_id, .. } => Some(directive_id.clone()),
-            Written::Local { .. } => None,
+            Written::Local { .. } | Written::Unknown => None,
         };
         let record = SpanRecord {
             id: span_id(&clause.path, &clause.content_hash),
@@ -1113,15 +1346,22 @@ impl AgentsImport {
             written,
             created_at_ms: now_ms,
         };
-        let outcome = ProposeOutcome {
+        let mut outcome = ProposeOutcome {
             status: "proposed",
             proposal_id: record.id.clone(),
             target,
             written_id,
             over_budget,
+            remaining: 0,
         };
         ledger.spans.push(record);
+        // Save the span first: completing the item must never lose it.
         self.save(&ledger)?;
+        let before = ledger.clone();
+        outcome.remaining = self.finish_run(service, &mut ledger, chat_id, now_ms);
+        if ledger != before {
+            self.save(&ledger)?;
+        }
         Ok(outcome)
     }
 
@@ -1204,7 +1444,7 @@ impl AgentsImport {
         now_ms: i64,
     ) -> Result<AgentsImportProposalView, String> {
         let _guard = self.guard();
-        let mut ledger = self.load();
+        let mut ledger = self.load()?;
         let index = ledger
             .spans
             .iter()
@@ -1381,8 +1621,9 @@ pub fn worker_prompt(fresh: &[Clause]) -> String {
          - Nothing you propose is applied until David approves it. A proposal over its budget is flagged, not \
          refused.\n\
          - `alreadyProposed` means it was proposed before; move on.\n\
+         - Each answer's `remaining` counts your clauses not yet proposed. At 0 Mast completes your work item.\n\
          \n\
-         When every clause is proposed, reply with one line: how many you proposed and how many were flagged.\n",
+         When `remaining` is 0, reply with one line (how many you proposed and how many were flagged) and stop.\n",
     );
     let shown = fresh.len().min(MAX_PROMPT_CLAUSES);
     let _ = writeln!(prompt, "\n{} clauses:", fresh.len());
