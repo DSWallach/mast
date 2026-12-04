@@ -1,0 +1,3 @@
+- `dismiss_friction` is fast again. Each call used to decode every chat, build the whole work outline and decode every friction report twice (once while holding the registry lock), then write two batches; on a large registry calls took minutes. Now a dismissal looks the report up by id and writes one small change (status, cleared promotion, reason) in one batch.
+- `dismiss_friction` refuses an unknown id, another Space's report and a report that is already dismissed at once, before any authorization reads. A repeat dismissal is now refused with the reason already recorded, instead of overwriting it, and writes nothing.
+- Promoting or reopening a friction report finds it by its stored fingerprint instead of decoding every report in the Space.
