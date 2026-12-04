@@ -43,6 +43,14 @@ impl StatusOwner {
             Self::Coordinator => "coordinatorStatus",
         }
     }
+
+    /// Where the full text of a migrated status is: its stored revision.
+    fn revision_pointer(self, revision: u32) -> String {
+        match self {
+            Self::Manager => format!("revision {revision} of the Manager status (`briefing_read` kind `manager-status`)"),
+            Self::Coordinator => format!("revision {revision} of the Coordinator status artifact on this item"),
+        }
+    }
 }
 
 /// What migrating one old-layout status writes and seeds.
@@ -55,7 +63,11 @@ pub(crate) struct Migration {
 }
 
 /// The migration of `status`, or `None` when it is already a brief.
-pub(crate) fn plan(owner: StatusOwner, item_id: &str, status: &str, now: &str) -> Option<Migration> {
+/// `revision` is the stored revision the status was read from: a brief field
+/// cut at the section limit points to it.
+pub(crate) fn plan(
+    owner: StatusOwner, item_id: &str, status: &str, now: &str, revision: Option<u32>,
+) -> Option<Migration> {
     if mast_proto::status_layout(status) == StatusLayout::Brief {
         return None;
     }
@@ -80,20 +92,44 @@ pub(crate) fn plan(owner: StatusOwner, item_id: &str, status: &str, now: &str) -
         })
         .collect();
     sources.extend(import::status_sources(prefix, item_id, status));
-    Some(Migration { brief: mast_proto::legacy_status_brief(&legacy), sources })
+    // The same wording under Decisions and Standing preferences (or twice in
+    // one section) is one proposal: the first is kept.
+    let mut seen: Vec<(DirectiveKind, String)> = Vec::new();
+    sources.retain(|source| {
+        let key = (source.kind, bare(&source.text));
+        let fresh = !seen.contains(&key);
+        if fresh {
+            seen.push(key);
+        }
+        fresh
+    });
+    let full_text = revision.map(|revision| owner.revision_pointer(revision));
+    Some(Migration { brief: mast_proto::legacy_status_brief(&legacy, full_text.as_deref()), sources })
 }
 
 /// A statement without a trailing attribution marker such as
 /// `(user, 11-20)` or `(coordinator, 14:45Z)`, a final full stop and case.
+/// The marker is one word, a comma and one more token; any other trailing
+/// parenthetical, with a comma or not (`(see notes, p2)`), is the statement's.
 fn bare(text: &str) -> String {
     let mut text = text.trim();
-    if text.ends_with(')')
-        && let Some(open) = text.rfind('(')
-        && text[open + 1..].contains(',')
+    if let Some(inner) = text.strip_suffix(')')
+        && let Some(open) = inner.rfind('(')
+        && is_attribution(&inner[open + 1..])
     {
         text = text[..open].trim_end();
     }
     text.trim_end_matches('.').split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// `who, when`: one word naming who said it, then one token naming when.
+fn is_attribution(marker: &str) -> bool {
+    let Some((who, when)) = marker.split_once(',') else { return false };
+    let (who, when) = (who.trim(), when.trim());
+    !who.is_empty()
+        && who.chars().all(char::is_alphabetic)
+        && !when.is_empty()
+        && !when.contains(char::is_whitespace)
 }
 
 /// `sources` without those the ledger already holds in any state. A decision
@@ -105,11 +141,13 @@ pub(crate) fn without_recorded(sources: Vec<Source>, views: &[DirectiveView]) ->
 
 /// The status a successor of `item_id` is seeded with: a brief as it stands;
 /// an old-layout status migrated (see the module docs).
+/// `revision` is the stored revision `status` was read from, when known.
 pub(crate) fn migrate_for_handoff(
     workspace: &WorkspaceHost, space: Option<&str>, item_id: &str, owner: StatusOwner, status: String,
+    revision: Option<u32>,
 ) -> String {
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
-    let Some(migration) = plan(owner, item_id, &status, &now) else { return status };
+    let Some(migration) = plan(owner, item_id, &status, &now, revision) else { return status };
     let fallback = |status: String| {
         crate::automatic_manager_handoff::substitute_directive_sections(workspace, space, item_id, status)
     };
@@ -141,7 +179,7 @@ mod tests {
     const NOW: &str = "2026-12-04 09:00 UTC";
 
     fn migration() -> Migration {
-        plan(StatusOwner::Manager, "proj", STATUS, NOW).expect("the fixture is the old layout")
+        plan(StatusOwner::Manager, "proj", STATUS, NOW, None).expect("the fixture is the old layout")
     }
 
     #[test]
@@ -180,7 +218,7 @@ mod tests {
     fn status_migration_reads_an_old_coordinator_status() {
         let status = "## Goal\nShip the soak\n\n## Workers and what each is doing\n- w1: tests\n\n\
 ## Decisions\n- One job per slot a/b/c, cap 3 total (user, 11-20)\n\n## Next steps\n- merge w1\n";
-        let migration = plan(StatusOwner::Coordinator, "item", status, NOW).unwrap();
+        let migration = plan(StatusOwner::Coordinator, "item", status, NOW, None).unwrap();
         let locators: Vec<_> = migration.sources.iter().map(|s| (s.kind, s.locator.as_str())).collect();
         assert_eq!(
             locators,
@@ -197,7 +235,7 @@ mod tests {
     #[test]
     fn status_migration_is_idempotent_by_operation_id() {
         let first = migration();
-        let again = plan(StatusOwner::Manager, "proj", STATUS, "2026-12-05 10:00 UTC").unwrap();
+        let again = plan(StatusOwner::Manager, "proj", STATUS, "2026-12-05 10:00 UTC", None).unwrap();
         let ids = |m: &Migration| m.sources.iter().map(|s| import::operation_id(s, 0)).collect::<Vec<_>>();
         assert_eq!(ids(&first), ids(&again));
     }
@@ -217,6 +255,51 @@ mod tests {
         assert_eq!(bare("Use option A (see notes)"), "use option a (see notes)");
     }
 
+    #[test]
+    fn status_migration_bare_keeps_a_parenthetical_that_is_not_an_attribution() {
+        assert_eq!(bare("Cap 3 total (coordinator, 14:45Z)"), "cap 3 total");
+        assert_eq!(bare("Use option A (see notes, p2)."), "use option a (see notes, p2)");
+        assert_eq!(bare("Slots a, b (or c, d)"), "slots a, b (or c, d)");
+        assert_ne!(bare("Use option A (see notes, p2)"), bare("Use option A"));
+    }
+
+    #[test]
+    fn status_migration_proposes_a_repeated_decision_once() {
+        let status = "## Goals\n- Ship the soak\n\n## Decisions\n- One job per slot (user, 11-20)\n\n\
+## Standing preferences\n- One job per slot.\n- Never push to fedora\n\n## Next steps\n- merge w1\n";
+        let migration = plan(StatusOwner::Coordinator, "item", status, NOW, None).unwrap();
+        let decisions: Vec<_> =
+            migration.sources.iter().filter(|s| s.kind == DirectiveKind::Decision).map(|s| s.text.as_str()).collect();
+        assert_eq!(decisions.len(), 2, "{decisions:?}");
+        assert!(decisions[0].starts_with("One job per slot"), "{decisions:?}");
+        assert!(decisions[1].starts_with("Never push to fedora"), "{decisions:?}");
+    }
+
+    #[test]
+    fn status_migration_folds_nested_goals_into_one_proposal() {
+        let status = "## Goals\n- Ship v0.3.0\n  - before the UI overhaul\n  - with the soak green\n\
+- Keep the laptop cool\n\n## Next steps\n- merge w1\n";
+        let migration = plan(StatusOwner::Coordinator, "item", status, NOW, None).unwrap();
+        let focus: Vec<_> =
+            migration.sources.iter().filter(|s| s.kind == DirectiveKind::Focus).map(|s| s.text.as_str()).collect();
+        assert_eq!(focus.len(), 2, "{focus:?}");
+        assert!(
+            focus[0].contains("Ship v0.3.0")
+                && focus[0].contains("before the UI overhaul")
+                && focus[0].contains("with the soak green"),
+            "{focus:?}"
+        );
+        assert_eq!(focus[1], "Keep the laptop cool");
+    }
+
+    #[test]
+    fn status_migration_cut_field_points_to_the_stored_revision() {
+        let status = format!("## Goals\n- Ship\n\n## Next steps\n- {}\n", "x".repeat(2_000));
+        let migration = plan(StatusOwner::Coordinator, "item", &status, NOW, Some(4)).unwrap();
+        let next = &mast_proto::status_sections(&migration.brief)[1].1;
+        assert!(next.ends_with("revision 4 of the Coordinator status artifact on this item]"), "{next}");
+    }
+
     /// D-118: a brief, which is what every status is once a role publishes
     /// after the change, is passed through with no plan and no write; and no
     /// directive review is a state-changing agent tool, so approving or
@@ -224,7 +307,7 @@ mod tests {
     #[test]
     fn status_migration_and_manager_status_ignore_directive_review_commits() {
         let brief = mast_proto::render_status_brief(NOW, "x", "y", "None");
-        assert_eq!(plan(StatusOwner::Manager, "proj", &brief, NOW), None);
+        assert_eq!(plan(StatusOwner::Manager, "proj", &brief, NOW, None), None);
         for tool in crate::manager_status::STATE_CHANGING_TOOLS {
             assert!(!tool.contains("review"), "{tool}");
         }

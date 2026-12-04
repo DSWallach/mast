@@ -129,6 +129,35 @@ pub fn manager_provenance(artifact: &ArtifactView, revision: &ArtifactRevision) 
         && stamp.role_id == mast_proto::standing_role_id(mast_proto::StandingRoleKind::Manager, item)
 }
 
+/// Whether any genuine Manager status revision of `project_item` is a brief
+/// (D-94): once one is, the role never publishes the old layout again, even
+/// when its newest revision is unreadable here or an older build wrote an old
+/// layout after it. Revisions are read newest first and the walk stops at the
+/// first brief, so a role that writes the brief reads one revision.
+pub(crate) fn manager_status_briefed(service: &ArtifactsService, space_id: &str, project_item: &str) -> bool {
+    service.workspace().artifacts_of_space(space_id).into_iter()
+        .filter(|artifact| artifact.archived_at.is_none()
+            && artifact.work_item_id.as_deref() == Some(project_item)
+            && BriefingKind::ManagerStatus.matches(artifact.role.as_deref()))
+        .any(|artifact| {
+            let genuine: Vec<u32> = artifact.revisions.iter()
+                .filter(|revision| manager_provenance(&artifact, revision))
+                .map(|revision| revision.id)
+                .collect();
+            any_brief(service, &artifact, genuine)
+        })
+}
+
+/// Whether any of `revisions` of `artifact` reads as a brief, newest first.
+pub(crate) fn any_brief(service: &ArtifactsService, artifact: &ArtifactView, mut revisions: Vec<u32>) -> bool {
+    revisions.sort_unstable_by(|a, b| b.cmp(a));
+    revisions.into_iter().any(|revision| {
+        service.revision_bytes(&pinned_to(artifact.clone(), revision)).is_ok_and(|bytes| {
+            mast_proto::status_layout(&String::from_utf8_lossy(&bytes)) == mast_proto::StatusLayout::Brief
+        })
+    })
+}
+
 /// A candidate offered to a [`BriefingScope`].
 pub struct BriefingSource<'a> {
     pub kind: BriefingKind,

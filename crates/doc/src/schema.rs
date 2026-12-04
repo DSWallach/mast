@@ -578,6 +578,26 @@ impl SessionDoc {
             .collect()
     }
 
+    /// The user messages, newest first. Each is read only when the iterator
+    /// reaches it, and other roles' entries only by their role field, so a
+    /// caller that wants the last few never reads a long transcript whole.
+    pub fn user_entries_newest_first(&self) -> impl Iterator<Item = SessionMessageEntry> + '_ {
+        let messages = self.doc.get_list("messages");
+        (0..messages.len()).rev().filter_map(move |index| {
+            let Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) =
+                messages.get(index)
+            else {
+                return None;
+            };
+            match map.get("role") {
+                Some(loro::ValueOrContainer::Value(LoroValue::String(role)))
+                    if role.as_str() == "user" => {}
+                _ => return None,
+            }
+            entry_from_json(map.get_deep_value().to_json_value()).ok()
+        })
+    }
+
     /// The id of the first user message, from its scalar fields only: no part
     /// text is read, and the scan ends at the first user entry (normally the
     /// first message).
@@ -1787,6 +1807,22 @@ mod tests {
             status: Some(MessageStatus::Complete),
             continuation_of: None,
         }
+    }
+
+    /// The hand-off packet reads David's last messages through this walk.
+    #[test]
+    fn handoff_packet_reads_user_entries_newest_first() {
+        let doc = SessionDoc::init("chat-1").unwrap();
+        assert_eq!(doc.user_entries_newest_first().count(), 0);
+        doc.push_message(&user_entry("m1", "first")).unwrap();
+        let mut reply = user_entry("a1", "a reply");
+        reply.role = MessageRole::Assistant;
+        doc.push_message(&reply).unwrap();
+        doc.push_message(&user_entry("m2", "second")).unwrap();
+        let ids: Vec<String> = doc.user_entries_newest_first().map(|entry| entry.id).collect();
+        assert_eq!(ids, ["m2", "m1"]);
+        let newest = doc.user_entries_newest_first().next().unwrap();
+        assert_eq!(newest, doc.read_entries().unwrap()[2]);
     }
 
     #[test]

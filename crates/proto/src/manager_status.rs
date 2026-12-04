@@ -245,8 +245,11 @@ fn is_none(body: &str) -> bool {
     body.is_empty() || body.eq_ignore_ascii_case("none")
 }
 
-/// The items of a section: its bullets (`- `, `* ` or `1. `), or each
-/// non-empty line when it has none. "None" is no item.
+/// The items of a section: its top-level bullets (`- `, `* ` or `1. `), or
+/// each non-empty line when it has none. "None" is no item. A bullet indented
+/// deeper than the first one, and a plain line under a bullet, belong to the
+/// bullet above: they are folded into its item (`; ` before a sub-bullet, a
+/// space before a continuation line), so one goal stays one item.
 pub fn status_section_items(body: &str) -> Vec<String> {
     let bullet = |line: &str| -> Option<String> {
         let line = line.trim_start();
@@ -259,7 +262,30 @@ pub fn status_section_items(body: &str) -> Vec<String> {
         }
         line[digits..].strip_prefix(". ").map(|rest| rest.trim().to_owned())
     };
-    let bullets: Vec<String> = body.lines().filter_map(bullet).filter(|item| !is_none(item)).collect();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut top: Option<usize> = None;
+    let mut bullets: Vec<String> = Vec::new();
+    for line in body.lines() {
+        match bullet(line) {
+            Some(item) if top.is_none_or(|top| indent(line) <= top) => {
+                top = Some(top.map_or(indent(line), |top| top.min(indent(line))));
+                bullets.push(item);
+            }
+            Some(sub) => {
+                if let Some(parent) = bullets.last_mut() && !is_none(&sub) {
+                    parent.push_str("; ");
+                    parent.push_str(&sub);
+                }
+            }
+            None => {
+                if let Some(parent) = bullets.last_mut() && !line.trim().is_empty() {
+                    parent.push(' ');
+                    parent.push_str(line.trim());
+                }
+            }
+        }
+    }
+    bullets.retain(|item| !is_none(item));
     if !bullets.is_empty() {
         return bullets;
     }
@@ -304,8 +330,9 @@ pub fn parse_legacy_status(content: &str) -> LegacyStatus {
     status
 }
 
-/// `text` within the brief's per-section limit.
-fn clip_section(text: &str) -> String {
+/// `text` within the brief's per-section limit. A cut section ends with a
+/// note naming where the full text is, when `full_text` names it.
+fn clip_section(text: &str, full_text: Option<&str>) -> String {
     let text = text.trim();
     if is_none(text) {
         return "None".to_owned();
@@ -313,8 +340,13 @@ fn clip_section(text: &str) -> String {
     if text.chars().count() <= STATUS_BRIEF_SECTION_MAX_CHARS {
         return text.to_owned();
     }
-    let mut clipped: String = text.chars().take(STATUS_BRIEF_SECTION_MAX_CHARS - 1).collect();
+    let note = full_text
+        .map(|place| format!(" [cut at {STATUS_BRIEF_SECTION_MAX_CHARS} characters; the full text is in {place}]"))
+        .unwrap_or_default();
+    let keep = STATUS_BRIEF_SECTION_MAX_CHARS.saturating_sub(1 + note.chars().count());
+    let mut clipped: String = text.chars().take(keep).collect();
     clipped.push('…');
+    clipped.push_str(&note);
     clipped
 }
 
@@ -325,6 +357,14 @@ pub const MIGRATED_BRIEF_DOING: &str = "Mast moved this status to the brief at h
 /// A brief rendered from its three fields, each clipped to the section limit.
 /// It passes [`validate_manager_status`] for any input.
 pub fn render_status_brief(updated: &str, doing: &str, next: &str, waiting_on: &str) -> String {
+    render_status_brief_from(updated, doing, next, waiting_on, None)
+}
+
+/// [`render_status_brief`], where a cut field names `full_text`, the stored
+/// revision the fields came from, so the successor can read what was cut.
+pub fn render_status_brief_from(
+    updated: &str, doing: &str, next: &str, waiting_on: &str, full_text: Option<&str>,
+) -> String {
     let updated = updated.lines().next().unwrap_or_default().trim();
     let updated = if updated.is_empty() { "unknown" } else { updated };
     // A heading line inside a field would add a section.
@@ -333,7 +373,7 @@ pub fn render_status_brief(updated: &str, doing: &str, next: &str, waiting_on: &
             .lines()
             .map(|line| line.trim_start_matches('#').trim_start().to_owned())
             .collect();
-        clip_section(&text.join("\n"))
+        clip_section(&text.join("\n"), full_text)
     };
     let fields = [flat(doing), flat(next), flat(waiting_on)];
     let body: Vec<String> = MANAGER_STATUS_SECTIONS
@@ -349,13 +389,17 @@ pub fn render_status_brief(updated: &str, doing: &str, next: &str, waiting_on: &
 /// the known sections to what-I-was-doing. Goals, Decisions and Standing
 /// preferences are left for the ledger; Active work items, Workers, Pending
 /// wakes and Recent user requests are dropped (the packet renders them).
-pub fn legacy_status_brief(legacy: &LegacyStatus) -> String {
+/// `full_text` names the stored revision the status was read from; a field
+/// cut at the section limit points to it.
+pub fn legacy_status_brief(legacy: &LegacyStatus, full_text: Option<&str>) -> String {
     let doing = if legacy.other.trim().is_empty() {
         MIGRATED_BRIEF_DOING.to_owned()
     } else {
         format!("{MIGRATED_BRIEF_DOING}\n{}", legacy.other)
     };
-    render_status_brief(legacy.updated.as_deref().unwrap_or_default(), &doing, &legacy.next, &legacy.waiting_on)
+    render_status_brief_from(
+        legacy.updated.as_deref().unwrap_or_default(), &doing, &legacy.next, &legacy.waiting_on, full_text,
+    )
 }
 
 /// Recorded on a revision when the inline publish writes it: which role
@@ -580,13 +624,43 @@ mod tests {
         assert_eq!(legacy.goals, vec!["Ship v0.3.0", "Keep the laptop cool"]);
         assert_eq!(legacy.waiting_on, "- Which slot for the soak?");
         assert!(legacy.other.is_empty() && legacy.next.is_empty());
-        let brief = legacy_status_brief(&legacy);
+        let brief = legacy_status_brief(&legacy, None);
         assert_eq!(validate_manager_status(&brief), Ok(()), "{brief}");
         for absent in ["option A", "Haiku", "W5-T11", "24 follow up", "Ship v0.3.0"] {
             assert!(!brief.contains(absent), "{absent} in {brief}");
         }
         let waiting = status_sections(&brief).into_iter().find(|(h, _)| *h == "What I am waiting on").unwrap();
         assert_eq!(waiting.1, "- Which slot for the soak?");
+    }
+
+    #[test]
+    fn manager_status_parse_folds_nested_goal_bullets_into_their_goal() {
+        let old = "## Goals\n- Ship v0.3.0\n  - before the UI overhaul\n  - with the soak green\n- Keep the laptop cool\n  on every slot\n* Third\n";
+        let legacy = parse_legacy_status(old);
+        assert_eq!(
+            legacy.goals,
+            vec![
+                "Ship v0.3.0; before the UI overhaul; with the soak green",
+                "Keep the laptop cool on every slot",
+                "Third",
+            ]
+        );
+        // A section whose first bullet is indented still reads top-level bullets.
+        assert_eq!(status_section_items("  - a\n    - a1\n  - b\n"), vec!["a; a1", "b"]);
+        assert_eq!(status_section_items("plain\nlines\n"), vec!["plain", "lines"]);
+    }
+
+    #[test]
+    fn manager_status_migrated_field_cut_points_to_the_stored_revision() {
+        let legacy = LegacyStatus { waiting_on: "w".repeat(4_000), ..LegacyStatus::default() };
+        let brief = legacy_status_brief(&legacy, Some("revision 7 of the Manager status"));
+        assert_eq!(validate_manager_status(&brief), Ok(()), "{brief}");
+        let waiting = status_sections(&brief).into_iter().find(|(h, _)| *h == "What I am waiting on").unwrap().1;
+        assert!(waiting.ends_with("w… [cut at 1500 characters; the full text is in revision 7 of the Manager status]"), "{waiting}");
+        assert_eq!(waiting.chars().count(), STATUS_BRIEF_SECTION_MAX_CHARS);
+        // A field within the limit carries no note.
+        let short = legacy_status_brief(&LegacyStatus { waiting_on: "w".into(), ..LegacyStatus::default() }, Some("r"));
+        assert!(!short.contains("cut at"), "{short}");
     }
 
     #[test]

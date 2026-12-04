@@ -1,4 +1,4 @@
-## Hand-off packet (rendered by Mast from records)
+## Hand-off packet (current, rendered by Mast from records)
 Role: Manager
 Scope: Better Instruction management (item `proj-1`)
 Predecessor: Manager (chat `chat-mgr-1`)

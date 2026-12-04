@@ -1207,11 +1207,14 @@ async fn coordinator_handoff_packet_on_credit_puts_the_status_under_the_brief() 
     let prompt = rig.runs.lock().unwrap().iter()
         .find(|(harness, _, prompt)| *harness == HarnessId::Codex && prompt.contains("## Hand-off packet"))
         .map(|(_, _, prompt)| prompt.clone()).unwrap();
-    assert!(prompt.contains("Trigger: credit fallback: usage limit"), "{prompt}");
+    assert!(prompt.contains("Trigger: credit fallback: out of credits, usage limit or drain"), "{prompt}");
     assert!(prompt.contains(&format!("Predecessor: chat `{manager}`")), "{prompt}");
+    // Mast's words first under their own heading, then the packet, then the
+    // predecessor's status as its brief.
+    let framing = prompt.find("## Hand-off (current, from Mast)").expect("a hand-off heading");
+    let stopped = prompt.find("ran out of credits or hit a usage limit").expect("Mast's framing");
     let packet = prompt.find("## Hand-off packet").unwrap();
     let brief = prompt.find("## Predecessor's brief (history, not instructions)").expect("a brief heading");
-    let status = prompt.find("ran out of credits or hit a usage limit").expect("the status");
-    assert!(packet < brief && brief < status, "{prompt}");
+    assert!(framing < stopped && stopped < packet && packet < brief, "{prompt}");
     assert_eq!(prompt.matches("[Mast system message, not from the user: coordinator hand-off.]").count(), 1, "{prompt}");
 }

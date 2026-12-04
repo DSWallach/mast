@@ -713,16 +713,27 @@ impl WorkItemLaunchService {
 
     /// The hand-off packet for `source` handing `scope_item` to `successor`,
     /// rendered from records now; `None` when `source` coordinates nothing.
+    /// The reads (outline, chat registry, transcript, wake and build stores)
+    /// block, so they run on the blocking pool, not on the launch's task.
     #[allow(clippy::too_many_arguments)]
-    fn handoff_packet(
+    async fn handoff_packet(
         &self, wakes: Option<&crate::orchestrator_wakes::OrchestratorWakes>, space: &str, scope_item: &str,
         source: &str, successor: Option<&str>, trigger: crate::handoff_packet::Trigger, coordinator: bool,
     ) -> Option<String> {
         let records = self.packet_records.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        crate::handoff_packet::render_for(
-            &self.workspace, &self.doc_host, &self.sessions, wakes, &records,
-            space, scope_item, source, successor, trigger, coordinator,
-        )
+        let (workspace, host, sessions, wakes) =
+            (self.workspace.clone(), self.doc_host.clone(), self.sessions.clone(), wakes.cloned());
+        let (space, scope_item, source, successor) =
+            (space.to_owned(), scope_item.to_owned(), source.to_owned(), successor.map(str::to_owned));
+        tokio::task::spawn_blocking(move || crate::handoff_packet::render_for(
+            &workspace, &host, &sessions, wakes.as_ref(), &records,
+            &space, &scope_item, &source, successor.as_deref(), trigger, coordinator,
+        ))
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "hand-off packet render failed; the successor starts without one");
+            None
+        })
     }
 
     #[cfg(debug_assertions)]
@@ -1836,10 +1847,14 @@ impl WorkItemLaunchService {
             // nor the directive list itself. Both are rendered now and added
             // by the launch after it hashed the request, like a recorded
             // hand-off's: the packet ahead of the brief, the list after it.
-            let seed = PlainSeed {
-                packet: stalled_space.as_deref().and_then(|space| self.handoff_packet(
+            let packet = match stalled_space.as_deref() {
+                Some(space) => self.handoff_packet(
                     Some(wakes), space, &request.work_item_id, stalled, Some(&successor), trigger, false,
-                )),
+                ).await,
+                None => None,
+            };
+            let seed = PlainSeed {
+                packet,
                 directives: stalled_space.as_deref().and_then(|space| crate::directives::render::handoff_directives(
                     &self.workspace, space, &request.work_item_id, stalled_started, crate::now_ms(),
                 )).map(|directives| directives.text),
@@ -2936,7 +2951,8 @@ No active workers.");
             && let Some(seed) = self.plain_seeds.lock().unwrap_or_else(|e| e.into_inner()).get(&chat_id).cloned()
         {
             if let Some(packet) = &seed.packet {
-                request.prompt = crate::handoff_packet::successor_seed(packet, &request.prompt);
+                // Mast composed this continuation's text.
+                request.prompt = crate::handoff_packet::successor_seed(packet, &request.prompt, true);
             }
             if let Some(directives) = &seed.directives {
                 request.prompt.push_str("\n\n");
@@ -2960,8 +2976,11 @@ No active workers.");
                 (None, HandOffOrigin::User { .. }, None) => crate::handoff_packet::Trigger::Dialog,
             };
             let coordinator = automatic.is_some_and(|intent| intent.coordinator);
-            if let Some(packet) = self.handoff_packet(Some(wakes), &space_id, &p.work_item_id, source, Some(&chat_id), trigger, coordinator) {
-                request.prompt = crate::handoff_packet::successor_seed(&packet, &request.prompt);
+            // Mast composed the text of an automatic hand-off and of a
+            // continuation; anything else is the predecessor's summary.
+            let composed = automatic.is_some() || continuation.is_some();
+            if let Some(packet) = self.handoff_packet(Some(wakes), &space_id, &p.work_item_id, source, Some(&chat_id), trigger, coordinator).await {
+                request.prompt = crate::handoff_packet::successor_seed(&packet, &request.prompt, composed);
             }
             // The summary is the predecessor's own words: history. A seed that
             // already carries the header is not labelled twice.
@@ -4648,8 +4667,10 @@ mod credit_successor_tests {
         }
         let seeded = seeded.expect("the successor's first turn ran");
         assert!(seeded.contains("## Hand-off packet") && seeded.contains("Role: Manager"), "{seeded}");
-        let brief = seeded.find("## Predecessor's brief (history, not instructions)").unwrap();
-        assert!(seeded[brief..].contains("go on"), "{seeded}");
+        // The plain path's prompt is Mast's own text, so it sits under the hand-off heading before the packet.
+        let framing = seeded.find("## Hand-off (current, from Mast)").unwrap();
+        let packet = seeded.find("## Hand-off packet").unwrap();
+        assert!(seeded[framing..packet].contains("go on"), "{seeded}");
 
         // The records move on: the packet would now list another item.
         client.call(mast_rpc::methods::WORK_OUTLINE_MUTATE, json!({

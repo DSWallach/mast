@@ -605,13 +605,12 @@ fn start_inner(
                     // With no request made (it went straight to critical) the
                     // latest status is all there is.
                     let status = coordinator_status()
-                        .filter(|(revision, _)| asked_at.is_none_or(|asked| *revision > asked))
-                        .map(|(_, text)| text);
+                        .filter(|(revision, _)| asked_at.is_none_or(|asked| *revision > asked));
                     let running = crate::agent_tools::command_run::running_commands(workspace.device_id(), &session.chat_id);
-                    let status = status.map(|text| {
+                    let status = status.map(|(revision, text)| {
                         crate::status_migration::migrate_for_handoff(
                             &workspace, chat.space_id.as_deref(), &role.scope_item_id,
-                            crate::status_migration::StatusOwner::Coordinator, text,
+                            crate::status_migration::StatusOwner::Coordinator, text, Some(revision),
                         )
                     });
                     crate::coordinator_handoff::successor_prompt(&session.chat_id, status.as_deref(), verdict.trigger, &running)
@@ -623,11 +622,11 @@ fn start_inner(
                     // its first hand-off; the transcript fallback is not a status.
                     let status = status()
                         .filter(|entry| critical || asked_at.is_some_and(|revision| entry.revision > revision))
-                        .and_then(|entry| entry.content)
-                        .map(|text| {
+                        .and_then(|entry| entry.content.map(|text| (entry.revision, text)))
+                        .map(|(revision, text)| {
                             crate::status_migration::migrate_for_handoff(
                                 &workspace, chat.space_id.as_deref(), &role.scope_item_id,
-                                crate::status_migration::StatusOwner::Manager, text,
+                                crate::status_migration::StatusOwner::Manager, text, Some(revision),
                             )
                         })
                         .unwrap_or_else(|| no_status_text(&host, &session.chat_id));
@@ -776,10 +775,11 @@ pub(crate) fn manager_prompt(
     ledger: Option<&crate::living_docs::LivingDocStore>,
     project: &str,
 ) -> String {
-    let status = without_history_header(status);
+    let status = crate::handoff_packet::quote_brief(without_history_header(status));
     let mut prompt = format!(
-        "{}\n\nContinue this project using the latest Manager status:\n\n{status}",
-        mast_proto::HANDOFF_HISTORY_HEADER
+        "{}\n\nContinue this project using the latest Manager status, quoted below as the predecessor's brief.\n\n{}\n\n{status}",
+        mast_proto::HANDOFF_HISTORY_HEADER,
+        crate::handoff_packet::BRIEF_HEADING,
     );
     if let Some(ledger) = ledger {
         let ledger = ledger.ledger(project);
@@ -810,6 +810,14 @@ pub(crate) fn manager_prompt(
 
 /// The latest Manager status of a project, if it has readable content.
 pub(crate) fn manager_status(artifacts: &ArtifactsService, space: &str, scope_item_id: &str) -> Option<String> {
+    manager_status_revision(artifacts, space, scope_item_id).map(|(_, text)| text)
+}
+
+/// The latest Manager status of a project and its revision, if it has
+/// readable content.
+pub(crate) fn manager_status_revision(
+    artifacts: &ArtifactsService, space: &str, scope_item_id: &str,
+) -> Option<(u32, String)> {
     briefing::read(
         artifacts,
         &ProjectSubtreeScope::new(space, scope_item_id),
@@ -818,7 +826,7 @@ pub(crate) fn manager_status(artifacts: &ArtifactsService, space: &str, scope_it
     )
     .ok()
     .and_then(|entries| entries.into_iter().next())
-    .and_then(|entry| entry.content)
+    .and_then(|entry| entry.content.map(|text| (entry.revision, text)))
 }
 
 /// What a successor is told when its predecessor left no readable status:
@@ -928,7 +936,10 @@ mod prompt_tests {
         reopened.open(dir.path().join("pending-handoffs.json")).unwrap();
         let prompt = manager_prompt("STATUS BODY", reopened.living_docs().as_deref(), "proj");
         assert!(prompt.starts_with(mast_proto::HANDOFF_HISTORY_HEADER));
-        assert!(prompt.contains("\n\nContinue this project using the latest Manager status:\n\nSTATUS BODY"));
+        assert!(prompt.contains(&format!(
+            "\n\nContinue this project using the latest Manager status, quoted below as the predecessor's brief.\n\n{}\n\nSTATUS BODY",
+            crate::handoff_packet::BRIEF_HEADING
+        )));
         assert_eq!(prompt.matches(mast_proto::HANDOFF_HISTORY_HEADER).count(), 1);
         assert!(prompt.contains("[owed] repo:docs/mcp.md since abc1234567"));
         assert!(prompt.contains("[drift] repo:docs/drifted.md"));
