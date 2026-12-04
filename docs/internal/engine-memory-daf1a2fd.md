@@ -16,10 +16,11 @@ with `addr2line`.
 
 ## Findings
 
-| | glibc, default | glibc, 2 arenas | jemalloc |
-|---|---|---|---|
-| Peak RSS | 912 MB (75 s) | 375 MB | — |
-| RSS at 5 min | 517 MB, rising | 259 MB | 250 MB |
+| | v0.3.7, glibc default | v0.3.7, 2 arenas | v0.3.7, jemalloc | this fix |
+|---|---|---|---|---|
+| Peak RSS | 912 MB (75 s) | 375 MB | — | 348 MB (60 s) |
+| RSS at 5 min | 517 MB, rising | 259 MB | 250 MB | 166 MB |
+| RSS at 10 min | — | — | — | 147 MB, flat since ~4 min |
 
 - The engine allocates about 19 GiB in its first 4 minutes (~80 MB/s). With
   glibc's per-thread arenas, that churn is left behind as free-but-resident
