@@ -18,6 +18,8 @@ The successor's first prompt is, in order:
 
 The brief has its own history header stripped first, so the header appears once.
 
+Only coordinators get a packet: a Manager or Lead, or a chat with live workers or an automatic coordinator hand-off. The assistant and plain workers do not (`coordinator_role` returns `None`).
+
 ## Sections
 
 | Section | Source | Budget (chars) | Over budget |

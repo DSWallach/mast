@@ -345,7 +345,7 @@ pub(crate) fn coordinator_role(workspace: &WorkspaceHost, source: &str, coordina
         Some(StandingRoleKind::Manager) => Some("Manager"),
         Some(StandingRoleKind::Lead) => Some("Lead"),
         Some(StandingRoleKind::Assistant) => None,
-        Some(_) | None if coordinator || crate::coordinator_handoff::has_live_workers(workspace, source) => Some("Coordinator"),
+        None if coordinator || crate::coordinator_handoff::has_live_workers(workspace, source) => Some("Coordinator"),
         _ => None,
     }
 }
