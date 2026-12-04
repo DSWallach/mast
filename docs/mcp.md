@@ -672,6 +672,47 @@ carry them. The tools run headless without an approval prompt, so a worker's
 over the user's own config. A run attached to an already-running OpenCode
 server gets no tools.
 
+### Reading artifacts, chats with no item, and link targets
+
+`artifact_read` reads any artifact of the calling chat's Space, for every role
+(Worker, Verifier and read-only reviewers included). `artifactId` takes the
+full id, a unique prefix of at least 6 characters, or a `mast-artifact:<id>`
+URL. `revision` picks an older revision. Long text comes in slices of about
+`maxTokens` (200 to 20000, default 6000): when `nextOffset` is set, call again
+with `offset: nextOffset`. Another Space's artifacts are refused. An artifact
+stored on a paired device, or an image, returns its metadata with
+`contentAvailable: false` and a note. `artifact_get_decisions` and
+`context_read_slice` name `artifact_read` when they cannot find a target.
+
+`artifact_publish` takes the whole document as inline `content` instead of a
+`path`, from any role. The text is staged as a file named after the title
+(`.md` by default, or the extension of `kind`) and published the usual way,
+under the same 10 MiB limit. `path` and `content` together, empty content,
+and image or options kinds are refused. The Manager status keeps its own rules
+(below).
+
+A chat with no work item can still read the outline. `work_outline_read_subtree`,
+`work_outline_health` and `work_item_external_run_list` read any item of the
+chat's Space named by `workItemId`. `work_outline_read_current` returns
+`entryPoints` (the Space's projects and top-level items, with
+`workerDestinationItemId`), and `list_projects` lists the same under
+`workItems` for the caller's own Space. Tools that write still need an
+association; their refusal names `list_projects` and
+`work_outline_associate_current_chat`.
+
+Required Action links (`links` of `work_outline_create_user_action_request`)
+accept:
+
+- `artifact` and `chat`: one in the caller's scope, or any on a paired device;
+- `file`: a path inside the chat's workspace, or an existing absolute path on
+  this device that is not inside another user's home folder (a log under
+  `/tmp`, for example);
+- `url`: https, `mast://chat/<id>`, `mast://open/chat/<id>` or
+  `mast-artifact:<id>`;
+- `diff` and `pr` as before.
+
+A refused link names these rules.
+
 ## Tools
 
 Chats are referenced by full id, a unique id prefix, or an exact title.
@@ -682,7 +723,7 @@ name (default: the local engine's device).
 | ------------------ | --------------------------------------------------------- |
 | `whoami`           | `LocalDevice`, `EngineInfo`, origin chat summary          |
 | `list_devices`     | `WatchDevices` snapshot                                   |
-| `list_projects`    | `WatchSpaces` snapshot                                    |
+| `list_projects`    | `WatchSpaces` snapshot (+ own Space's `WatchWorkOutline` entry points) |
 | `list_harnesses`   | `ListHarnesses`                                           |
 | `list_models`      | `ListModels {harness}`                                    |
 | `model_stats`      | `GetModelStats` (read-only; every role but Worker and Verifier) |
