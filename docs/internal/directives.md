@@ -13,7 +13,9 @@ Code: `crates/proto/src/directives.rs` (wire types and the shared resolver),
 `crates/doc/src/registry/work_outline/directives.rs` (rows and write rules),
 `crates/engine/src/directives/` (reads, conflict matcher, set diff),
 `crates/engine/src/agent_tools/directive_tools.rs` (agent tools) and
-`crates/engine/src/rpc/directives.rs` (RPCs). Capability: `directive-ledger-v1`.
+`crates/engine/src/rpc/directives.rs` (RPCs). Capabilities: `directive-ledger-v1`,
+and `directive-ledger-v2` for the focus/task/override kinds, approval-at-creation
+and stored lapse dates (below).
 
 ## Rows
 
@@ -22,11 +24,16 @@ cascade and the orphan sweep cover them:
 
 | Kind | Id | Fields |
 |---|---|---|
-| `directives` | `derive_id(operationId, "directive")` | Written once: `spaceId`, `projectItemId`, `seq`, `scope`, `kind`, `topic`, `text`, `source`, `supersedes`, `expiresWhen`, `rationale`, `createdBy`, `createdAt`, `inputsHash`. One last-writer-wins register each: `approval {by, at, text?, supersedes?}`, `rejection {by, at, reason?}`, `expiry {by, at, reason}`. |
+| `directives` | `derive_id(operationId, "directive")` | Written once: `spaceId`, `projectItemId`, `seq`, `scope`, `kind`, `topic`, `text`, `source`, `supersedes`, `overrides?`, `ledgerVersion?`, `rationale`, `createdBy`, `createdAt`, `inputsHash`. One last-writer-wins register each: `approval {by, at, text?, supersedes?}`, `rejection {by, at, reason?}`, `expiry {by, at, reason}`, `seen {by, at}`, and `expiresWhen` (set at creation; v2 approval and Renew rewrite it). |
 | `directiveCopies` | `derive_id(operationId, "directiveCopy")` | `directiveId`, `spaceId`, `kind`, `locator`, `deviceId`, `hash?`, `recordedBy`, `recordedAt`. |
 | `directiveSetRevisions` | `derive_id(operationId, "directiveSetRevision")` | `spaceId`, `projectItemId?`, `generation`, `entries [{id, label, textHash, state}]`, `hash`, `approvedBy?`, `approvedAt?`, `holderChatId?`, `createdBy`, `createdAt`. Immutable. |
 
-`kind` is `rule`, `decision` or `preference`. `scope` is `{scope: "spaceRoot"}`
+`kind` is `focus`, `task`, `override` or `decision` (ledger v2). `rule` and
+`preference` are legacy: still read and resolved, never proposed again (T5
+migrates them). An `override` carries `overrides`, either
+`{kind: "instruction", instructionId}` (a live instruction in the same Space)
+or `{kind: "text", scope, quote}` (up to 400 characters of instruction text);
+every other kind refuses it. `scope` is `{scope: "spaceRoot"}`
 or `{scope: "workItem", workItemId}` (the item and its descendants; a
 `proposeDirective` call without one targets the Space root, while a stored row
 whose scope is missing or unreadable reads as `unknown` and applies nowhere), and
@@ -47,7 +54,42 @@ unknown status reads as `proposed`), and the mutators refuse `unknown`.
 
 `mast_proto::directives::resolve_directives` turns rows into views at a given
 time. Every device runs the same function on the same synced facts, so there is
-no background writer and nothing to race:
+no background writer and nothing to race. Rows carry `ledgerVersion: 2` when
+written by a v2 host; rows without it are legacy and resolve exactly as before.
+
+### Ledger v2 rows
+
+1. **Base.** An `approval` makes it approved, whatever the `rejection` says.
+   Otherwise a `rejection` makes it rejected. Otherwise a verified
+   `userMessage` source (or a `user` write) is approved at creation, with no
+   24-hour window. Anything else (agent, import, instruction, a failed
+   citation) is in force **unapproved**. Nothing lapses unreviewed by a
+   resolver rule; lapse is the stored `expiresWhen`.
+2. **Weight** (`DirectiveView.weight`, lowest first): `none` (not in force),
+   `inert` (an unapproved override: shown, no effect), `unapproved`,
+   `approved` (focus, task, decision; and an approved override without an `at`
+   lapse or target), `instruction` (the rung instructions sit on), `override`
+   (an approved override naming its target with an `at` lapse). So an approved
+   override outranks instructions, instructions outrank approved directives,
+   and those outrank unapproved ones. `effective_overrides` and
+   `override_for_instruction` return the overrides at that rung.
+3. **Supersession.** A `supersedes` link acts only once its source is
+   approved. An approved, in-force row with a topic lists older in-force rows
+   with the same topic and scope that it does not already replace in
+   `offeredSupersedes`; the card offers them, the resolver never applies them.
+4. **Lapse is data.** `proposeDirective` stores `expiresWhen`: `itemCompleted`
+   for a work-item scope, otherwise `at` = creation + 7 days. An override
+   lapses `at` approval + 24 hours (unapproved: creation + 7 days). On
+   approval the registry rewrites `expiresWhen` in the same update as
+   `approval` (`default_lapse`), unless the row was already approved or its
+   lapse is `itemCompleted`/`commitLanded`; the user may pass `expiresAt`
+   instead. **Renew** (`renew`) adds 7 days to an `at` lapse (24 hours for an
+   override). Older peers read the stored `at` and agree.
+5. **Undo.** A user-cited row is `undoable` until the user marks it `seen` (or
+   approves it explicitly). Rejecting it while undoable puts back what it
+   replaced; a seen row must be retired instead.
+
+### Legacy rows
 
 1. **Base.** An `approval` makes it approved, whatever the `rejection` says.
    Otherwise a `rejection` makes it rejected. Otherwise a `userMessage` source
@@ -73,7 +115,7 @@ The view's `text` is the approved edit when there is one, else the proposal
 | Operation | User | Agent | System |
 |---|---|---|---|
 | `proposeDirective` | yes, approved at creation | yes: its Space root, its item, or an item above it; source `agent` or a `userMessage` in its own chat | `import` / `instruction` sources only |
-| `reviewDirectives` (approve, edit, reject, retire, accept all) | yes | **never**, admin grant or not | never |
+| `reviewDirectives` (approve, edit, reject, retire, renew, seen, accept all) | yes | **never**, admin grant or not | never |
 | `recordDirectiveCopy` | yes | its own Space's directives | yes |
 | `recordDirectiveSetRevision` | yes, and only the user may mark a set approved | never | yes |
 | `expireDirective` | yes | never | yes |
@@ -85,7 +127,13 @@ admin-granted agent may approve.
 
 On the same device, rejecting an approved directive is refused ("retire it
 instead"), approving a rejected one is allowed and wins, and approving an
-already approved directive with no new text or links writes nothing.
+already approved directive with no new text or links writes nothing. On a v2
+row, rejecting is refused once the user has marked it `seen` ("already
+reviewed; retire it instead"); `renew` needs a v2 row in force with an `at`
+lapse; `seen` is written once. `proposeDirective` refuses `rule` and
+`preference`, an `override` without `overrides`, and any other kind with
+them; a non-user caller may not set an override's lapse or an `at` lapse
+beyond 7 days.
 
 ## Concurrency and replay
 
@@ -134,8 +182,9 @@ paraphrase with other numbers fails. Nor may a citation widen what the user
 said: a Space-root scope from a chat that has a work item, or replacing a
 directive whose scope is not at or above the new one's, fails too. These are
 ambiguous changes, so they go through the user's batched review instead. A failed
-check is not an error: the directive is stored with source `agent`, is not in
-force, and the reply says why (`sourceRejected`). The registry also refuses an
+check is not an error: the directive is stored with source `agent`, is in force
+unapproved at the lowest weight (a legacy host: proposed, not in force), and
+the reply says why (`sourceRejected`). The registry also refuses an
 agent citing another chat's message.
 
 ## Conflicts

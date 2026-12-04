@@ -1,16 +1,46 @@
 # Directives
 
-A directive is one rule, decision or preference you stated that should steer later work, such as "Desktop slots a–f; heavy cap 2 in a–d, 1 in e/f". Mast stores each directive once, with an id (`D-21`), a source and a state. When you change your mind, the new directive replaces the old one, and Mast takes the old wording out of every place it can reach, so a successor chat never reads both and guesses. Without this, a hand-off summary, a status record or a memory note keeps repeating a rule you reversed.
+A directive is one current instruction you gave that should steer later work: the immediate focus, an ongoing task, a decision, or a temporary override of an instruction, such as "Desktop slots a–f; heavy cap 2 in a–d, 1 in e/f". Mast stores each directive once, with an id (`D-21`), a source and a state. When you change your mind, the new directive replaces the old one, and Mast takes the old wording out of every place it can reach, so a successor chat never reads both and guesses. Without this, a hand-off summary, a status record or a memory note keeps repeating a rule you reversed.
 
 You never create a directive in a form. You state a rule in chat, and the chat (usually a Manager, Lead or coordinator) records it with `directive_propose`. You review what it recorded.
 
 ## What a directive is and where it comes from
 
-Each directive has a kind (`rule`, `decision` or `preference`), a topic such as `cargo.slots`, a scope (the whole Space, or one project and everything under it) and a source:
+Each directive has a kind, a topic such as `cargo.slots`, a scope (the whole Space, or one project and everything under it) and a source:
 
-- **Your own message.** The agent cites a message you typed in its chat. Mast checks that the message is yours, not an agent's relay. It also checks that your words name the rule's subject, agree with its negation and include its slot letters and numbers, and that the citation does not widen the rule's scope. This is a word check, not an understanding of meaning. If the check passes, the directive is in force at once.
-- **An agent's own words.** Nothing you said backs it, or the citation failed the check. It is a proposal and is not in force.
-- **Import.** Mast found the rule already written in a status record, an instruction or a memory note (see [Import existing rules](#import-existing-rules)). It is a proposal.
+- **Your own message.** The agent cites a message you typed in its chat. Mast checks that the message is yours, not an agent's relay. It also checks that your words name the rule's subject, agree with its negation and include its slot letters and numbers, and that the citation does not widen the rule's scope. This is a word check, not an understanding of meaning. If the check passes, the directive is approved at once.
+- **An agent's own words.** Nothing you said backs it, or the citation failed the check. It is in force **unapproved**, at the lowest weight, until you approve it.
+- **Import.** Mast found the rule already written in a status record, an instruction or a memory note (see [Import existing rules](#import-existing-rules)). It is in force unapproved.
+
+### Kinds
+
+| Kind | Use it for |
+|---|---|
+| `focus` | The immediate focus for work. |
+| `task` | An ongoing task. |
+| `decision` | A decision you made (the default). |
+| `override` | A temporary override of one instruction. It names the instruction it overrides, by id or by quoting its text. |
+
+Directives recorded before this change may read `rule` or `preference`. They still show and still apply, but no new directive uses those kinds.
+
+### Weights
+
+When a directive and an instruction disagree, Mast ranks them, highest first:
+
+1. An approved `override`. It beats the instruction it names until it lapses.
+2. Instructions.
+3. Approved `focus`, `task` and `decision` directives.
+4. Unapproved directives. They never displace an instruction or an approved directive.
+
+An unapproved `override` is shown but has **no effect** until you approve it.
+
+### Lapse
+
+Every directive carries the date it lapses, so every device agrees on it:
+
+- A directive scoped to one item lapses when that item completes.
+- Any other directive lapses 7 days after you approve it (or, while unapproved, 7 days after it was recorded). **Renew** adds 7 days.
+- An `override` lapses 24 hours after you approve it, unless you set another time when approving. **Renew** adds 24 hours.
 
 Labels count up across the whole Space. If two devices hand out the same number, the older directive keeps `D-21` and the other reads `D-21.` plus four characters of its id. Only you approve, edit, reject or retire a directive. No agent can, and no agent can turn off the review for its own proposals.
 
@@ -19,11 +49,12 @@ Labels count up across the whole Space. If two devices hand out the same number,
 | State | Meaning | What a successor is told |
 |---|---|---|
 | **In force** | Approved by you, or citing your own message. | Follow it. |
-| **Provisional** | Cites your message and is in force, but you have not looked at it. It confirms itself 24 hours after it was recorded unless you undo it. | Follow it. |
-| **Proposed** | An agent's proposal or a scanned rule. Not in force. | "Proposed, NOT in force": do not act on it. |
-| **Retired** | Replaced by a newer directive, expired, or retired by you. | "Ignore this wording wherever you see it." |
+| **Unapproved** | An agent's proposal or a scanned rule. In force at the lowest weight until you approve it; an unapproved override has no effect. | Follow it where no instruction or approved directive says otherwise. |
+| **Retired** | Replaced by a newer directive, lapsed, or retired by you. | "Ignore this wording wherever you see it." |
 
-A proposal that nobody reviews lapses after 7 days. It never takes effect, and **Accept anyway** brings it back. A directive can also expire by itself: when an item completes, or at a set time.
+A directive that cites your message is approved at once, but you can **Undo** it until you look at it. Undo puts back anything it replaced. A replacement only takes effect once it is approved: an unapproved directive that lists what it replaces leaves the older one in force. When an approved directive has the same topic and scope as an older one, the card offers to replace the older one; Mast never does that silently.
+
+Directives recorded before this change keep the older states: **Provisional** (cites your message, confirms itself after 24 hours) and **Proposed** (not in force, lapses unreviewed after 7 days; **Accept anyway** brings it back).
 
 A replacement can be undone only until you approve it. While it is provisional or has confirmed itself by the clock, **Undo** rejects it and the older rule is back in force. Once you approve it (Confirm, Accept, Edit, Accept all, or choosing it in **Which holds?**) Mast offers no undo: **Retire** ends the replacement but does not bring the older rule back. To restore the older wording, ask the chat to propose it again as a new directive.
 

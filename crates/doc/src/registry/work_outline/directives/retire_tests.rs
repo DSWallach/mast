@@ -3,7 +3,7 @@
 //! actor checks, and a late replay after a reversal.
 
 use mast_proto::directives::{
-    CopyStateKind, DirectiveDecision, DirectiveDecisionAction, DirectiveExpiry,
+    CopyStateKind, DirectiveDecision, DirectiveDecisionAction, DirectiveExpiry, DirectiveStatus,
     DismissDirectiveCopyParams, RetireDirectiveCopyParams, RetirementOutcome, TerminalState,
     text_hash,
 };
