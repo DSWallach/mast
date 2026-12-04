@@ -73,6 +73,17 @@ list) echo a; echo b; echo c ;;
 list0) ;;
 listfail) echo a; exit 1 ;;
 mixed) echo "test result: FAILED. 4 passed; 2 failed; 1 ignored; 0 measured" ;;
+nextest)
+    # A nextest run: FAIL lines repeat in the final summary, captured output holds a "test result"
+    # line and an earlier "Summary" line; only the last Summary line counts.
+    echo "     Summary [   0.1s] 1 test run: 1 passed, 0 skipped"
+    echo "        FAIL [   1.0s] crate::a"
+    echo "--- STDOUT: crate::a ---"
+    echo "test result: FAILED. 9 passed; 7 failed; 5 ignored"
+    echo "     Summary [   2.0s] 6 tests run: 3 passed (1 slow), 2 failed, 1 timed out, 4 skipped"
+    echo "        FAIL [   1.0s] crate::a"
+    echo "        FAIL [   1.0s] crate::b" ;;
+tmpdir) echo "TMP=$TMPDIR"; echo x > "$TMPDIR/fixture" && echo "test result: ok. 1 passed" ;;
 movelist) git update-ref -m "by hand" --no-deref HEAD "$2"; echo a; echo b ;;
 clean)
     # FAKE_CLEAN_TARGET: behave like cargo clean (remove the target dir; through a link, the link).
@@ -890,6 +901,24 @@ check "the start receipt records the selected count" 0 "start.selected=7" -- rc 
 check "the start receipt records the slot" 0 "start.slot=$tag" -- rc receipt h $tag-rc1
 check "the start receipt records the command" 0 "start.command=cargo mixed" -- rc receipt h $tag-rc1
 check "a start without --selected records none" 0 "start.selected=-" -- rc receipt h $tag-ok
+check "start a nextest-style job" 0 "started" -- rc start h "$tmp/wt" $tag $tag-nx -- cargo nextest
+rc wait h $tag-nx 20s > /dev/null 2>&1
+check "a nextest receipt counts only the final summary: passed" 0 "done.passed=3" -- rc receipt h $tag-nx
+check "a nextest receipt counts only the final summary: failed" 0 "done.failed=2" -- rc receipt h $tag-nx
+check "a nextest receipt counts only the final summary: skipped" 0 "done.skipped=4" -- rc receipt h $tag-nx
+check "a nextest receipt counts timed-out tests apart" 0 "done.timed_out=1" -- rc receipt h $tag-nx
+# Each job gets a TMPDIR under the slot target, removed when the job ends; a missing target is
+# never created for it.
+check "start a job in a slot with no target" 0 "started" -- rc start h "$tmp/wt" $tag $tag-tmp0 -- cargo tmpdir
+rc wait h $tag-tmp0 20s > /dev/null 2>&1
+[ ! -e "$W/mast-target-$tag" ] && pass "a missing slot target is not created for a TMPDIR" || fail "the job created $W/mast-target-$tag"
+grep -q "/rc-tmp/" "/tmp/$tag-tmp0.log" && fail "a job with no target got a TMPDIR under it" || pass "a job with no target keeps its TMPDIR"
+mkdir -p "$W/mast-target-$tag"
+check "start a job that writes a fixture" 0 "started" -- rc start h "$tmp/wt" $tag $tag-tmp -- cargo tmpdir
+check "the job's TMPDIR is under the slot target" 0 "/rc-tmp/$tag-tmp" -- rc wait h $tag-tmp 20s
+jtmp=$(sed -n 's/^TMP=//p' "/tmp/$tag-tmp.log")
+case $jtmp in (*/rc-tmp/$tag-tmp) [ ! -e "$jtmp" ] && pass "the job's TMPDIR is removed when it ends" || fail "the job's TMPDIR $jtmp was left behind" ;;
+(*) fail "the job's TMPDIR was '$jtmp'" ;; esac; rm -rf "$W/mast-target-$tag"
 rm -f /tmp/$tag-w.done.tmp
 printf 'name=x\n' > /tmp/$tag-w.done.tmp
 check "a half-written receipt is not a receipt" 2 "unknown job" -- rc receipt h $tag-w

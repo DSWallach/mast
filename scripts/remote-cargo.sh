@@ -2,6 +2,20 @@
 # Start a detached command on a remote build host and wait for it through an exit marker.
 # Never matches processes by command line; liveness is the job's own pid file, checked against the
 # process start time recorded with it so a reused pid is not mistaken for the job.
+#
+# POSIX sh (dash, or bash 4+ as sh). macOS /bin/sh and /bin/bash are bash 3.2, which cannot parse the
+# here-documents inside $(...) below ("syntax error near unexpected token ;;"), so under bash < 4 this
+# runs itself again with a newer bash (Homebrew's) or stops with a clear message. The build queue runs
+# it as `sh remote-cargo.sh`, so the shebang alone would not help.
+if [ -n "${BASH_VERSION:-}" ] && [ "${BASH_VERSINFO:-0}" -lt 4 ]; then
+    for rc_bash in ${REMOTE_CARGO_BASH:-} /opt/homebrew/bin/bash /usr/local/bin/bash; do
+        if [ -x "$rc_bash" ] && "$rc_bash" -c '[ "${BASH_VERSINFO:-0}" -ge 4 ]' 2>/dev/null; then
+            exec "$rc_bash" --posix "$0" "$@"
+        fi
+    done
+    echo "remote-cargo.sh: needs a POSIX sh or bash 4+; this is bash $BASH_VERSION (macOS /bin/sh). Install a newer bash (brew install bash) or set REMOTE_CARGO_BASH." >&2
+    exit 2
+fi
 set -eu
 
 usage() {
@@ -548,9 +562,15 @@ finish_checkout() {
     fi
 }
 PATH=$HOME/.cargo/bin:$PATH
+# tally <ERE>: the count of <ERE> (passed, failed, ...) the run reported. A nextest run counts only
+# its last "Summary [...]" line: its FAIL lines repeat in the final summary, and captured test output
+# can hold "test result" lines of its own. A plain cargo test run sums the per-binary "test result:"
+# lines, and only lines that start with it.
 tally() {
+    s=$(grep -aE "^ *Summary \[" "$f.log" 2>/dev/null | tail -n 1)
+    [ -n "$s" ] || s=$(grep -aE "^test result:" "$f.log" 2>/dev/null)
     t=0
-    for n in $(grep -aE "test result|Summary" "$f.log" 2>/dev/null | grep -aoE "[0-9]+ ($1)([;,. ]|\$)" | cut -d" " -f1); do t=$((t + n)); done
+    for n in $(printf "%s\n" "$s" | grep -aoE "[0-9]+ ($1)([;,. )]|\$)" | cut -d" " -f1); do t=$((t + n)); done
     echo $t
 }
 # The completion receipt lands before the exit marker, so a finished job always has one. Create-once
@@ -559,6 +579,7 @@ write_done() {
     {
         echo "name=$name"; echo "slot=$slot"; echo "finished_epoch=$(date +%s)"; echo "exit=$1"
         echo "passed=$(tally passed)"; echo "failed=$(tally failed)"; echo "skipped=$(tally "ignored|skipped")"
+        echo "timed_out=$(tally "timed out")"
         echo "head_start=${head0:-none}"
         if [ -e "$f.moved" ]; then echo "checkout=moved"; echo "cargo_exit=${cargo_rc:-none}"; echo "moved=$(head -n 1 "$f.moved")"
             case $(sed -n 2p "$f.moved") in
@@ -610,6 +631,19 @@ run_logged() {
         # the cap at every job end and every timer run. A slot env that sets its own size keeps it.
         : "${SCCACHE_CACHE_SIZE:=20G}"
         export SCCACHE_CACHE_SIZE
+        # Test fixtures go under the slot target, not /tmp: a full engine run creates enough fixture
+        # directories to exhaust the /tmp inodes. Each job gets its own TMPDIR, removed when it ends.
+        # Only in a target that already exists (links followed): never create the target, which
+        # through a dangling link would write onto whatever disk is under the missing mount.
+        if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -d "$CARGO_TARGET_DIR" ]; then
+            setup=tmpdir
+            TMPDIR=$CARGO_TARGET_DIR/rc-tmp/$name
+            mkdir -p "$CARGO_TARGET_DIR/rc-tmp" && mkdir "$TMPDIR" || exit 1
+            # A stopped or killed job leaves its TMPDIR behind; clear those after a day.
+            find "$CARGO_TARGET_DIR/rc-tmp" -mindepth 1 -maxdepth 1 -mtime +1 -exec rm -rf {} + 2>/dev/null || :
+            printf "%s\n" "$TMPDIR" > "$f.tmpdir"
+            export TMPDIR
+        fi
         setup=cwd
         cd "$dir" || exit 1
         # A symlinked slot target (mast-target-a..c point at /mnt/rust-builds): record the link so
@@ -636,6 +670,12 @@ run_logged() {
     ) 8>&- 6>&- >&5 2>&1 5>&-
     rc=$?
     relink
+    # Drop the job'"'"'s TMPDIR (see run_logged); only a path this job named itself.
+    if [ -s "$f.tmpdir" ]; then
+        jt=$(cat "$f.tmpdir")
+        case $jt in (*/rc-tmp/"$name") rm -rf "$jt" ;; esac
+        rm -f "$f.tmpdir"
+    fi
     # Keep numeric process markers readable by earlier wrappers.
     [ -e "$f.exit" ] || save_result "$rc"
     return 0
