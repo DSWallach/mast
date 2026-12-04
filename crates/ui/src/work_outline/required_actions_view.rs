@@ -437,6 +437,7 @@ pub(crate) struct RequiredActionsList {
     /// The directive cards drawn here, by project item id.
     directive_cards: HashMap<String, directive_card::CardState>,
     /// Cards open on first draw (the previews); folded otherwise.
+    #[cfg(feature = "snapshot")]
     pub(crate) directive_cards_open: bool,
     decision: Option<String>,
     /// Explicit detail visibility choices for open requests.
@@ -569,6 +570,7 @@ impl RequiredActionsList {
             handoff_chat_links_pending: HashSet::new(),
             resolving: None,
             directive_cards: HashMap::new(),
+            #[cfg(feature = "snapshot")]
             directive_cards_open: false,
             decision: None,
             info_visibility: HashMap::new(),
@@ -3024,6 +3026,7 @@ impl Render for RequiredActionsList {
         let theme = Theme::of(cx).clone();
         self.watch_directive_focus(window, cx);
         let rows = self.rows();
+        self.prune_directive_cards(&rows.open);
         let pending =
             pending_native_inputs(self.state.read(cx), &self.spaces, &self.chats, &self.scope);
         if !self.global {
