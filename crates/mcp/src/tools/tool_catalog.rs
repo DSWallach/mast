@@ -749,7 +749,7 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::REVIEW_PUBLISH,
-            description: "Publish a review for a PR or committed branch range. summary is one string of 3–8 lines separated by newlines. Risk: none means no risk, low means limited risk, med means material risk, high means severe risk. Hunks and anchors must match valid merge-base diff hunks; errors list the valid hunks. Verdict hints and suggested comments are never posted. Example: {\"prUrl\":\"https://github.com/a/b/pull/1\",\"headSha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"review\":{\"schema\":\"mast.review/v1\",\"pr\":{\"repo\":\"a/b\",\"number\":1,\"headSha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"baseSha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"summary\":\"Reviewed changes\\nChecked tests\\nNo findings\",\"steps\":[],\"highlights\":[],\"questions\":[],\"suggestedComments\":[]}}",
+            description: intern(format!("Publish a review for a PR or committed branch range. summary is one string of 3–8 lines separated by newlines, never an array. Every step needs id, title, file, hunks [{{newStart, newEnd}}], what, why, risk, riskNote and tags. Risk: none means no risk, low means limited risk, med means material risk, high means severe risk. Step hunks must match valid merge-base diff hunks; errors list the valid hunks. A highlight or suggested-comment anchor outside the diff does not refuse the review: it is moved onto a hunk of the same file and side within {} lines, or dropped, and the reply's warnings name each one with the valid hunks. Verdict hints and suggested comments are never posted. Example: {}", mast_proto::REVIEW_REANCHOR_LINES, mast_proto::agent_tools::REVIEW_PUBLISH_EXAMPLE)),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -792,7 +792,7 @@ fn review_schema() -> Value {
     json!({"type": "object", "properties": {
         "schema": {"type": "string", "enum": ["mast.review/v1"]},
         "pr": {"type": "object", "properties": {"repo": {"type": "string"}, "number": {"type": "integer", "minimum": 0}, "headSha": {"type": "string"}, "baseSha": {"type": "string"}}, "required": ["repo", "number", "headSha", "baseSha"]},
-        "summary": {"type": "string"}, "verdictHint": {"type": "string"},
+        "summary": {"type": "string", "description": "One string of 3–8 lines separated by newlines; an array is refused."}, "verdictHint": {"type": "string"},
         "steps": {"type": "array", "items": {"type": "object", "properties": {
             "id": {"type": "string"}, "title": {"type": "string"}, "file": {"type": "string"},
             "hunks": {"type": "array", "items": {"type": "object", "properties": {"newStart": {"type": "integer", "minimum": 0}, "newEnd": {"type": "integer", "minimum": 0}, "hunkHash": {"type": "string"}}, "required": ["newStart", "newEnd"]}},
@@ -1019,7 +1019,7 @@ pub(super) fn approved_build_catalog() -> Vec<ToolDef> {
     ]
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) enum ToolCatalogProfile {
     #[default]
     Full,
@@ -1261,7 +1261,10 @@ impl ToolCatalogProfile {
                 tool.description = "Read this chat's published review, or null. Select with prUrl or target (kind pr or branch, headSha, repo, base fields); omit both for the latest.";
             }
             agent_tool_names::REVIEW_PUBLISH => {
-                tool.description = "Publish a mast.review/v1 review with target (or prUrl+headSha+review.pr), 3-8 line summary, steps, highlights, questions and suggestedComments.";
+                // Names the step fields in one line instead of typing them in
+                // the schema (per-tool budget); the first invalid call's error
+                // carries the complete example (C29).
+                tool.description = "Publish a mast.review/v1 review for target (or prUrl+headSha+review.pr). summary: one string. Steps need id, title, file, hunks[{newStart,newEnd}], what, why, risk, riskNote, tags. Off-diff anchors: warnings.";
                 tool.input_schema["properties"]["review"] = json!({
                     "type": "object",
                     "properties": {
