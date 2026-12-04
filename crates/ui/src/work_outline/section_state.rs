@@ -56,6 +56,8 @@ pub(crate) enum SectionGroup {
     SpaceAutomation,
     SpaceModels,
     SpaceIntegrations,
+    /// The Space's standing roles (the Space Manager); always last.
+    SpaceRoles,
 }
 
 /// One section of a kind's page: its stable id, its group and its default.
@@ -71,7 +73,8 @@ const fn spec(id: &'static str, group: SectionGroup, default_open: bool) -> Sect
 }
 
 use SectionGroup::{
-    Context, Models, Project, SpaceAttention, SpaceAutomation, SpaceInstructions, SpaceIntegrations, SpaceModels, Work,
+    Context, Models, Project, SpaceAttention, SpaceAutomation, SpaceInstructions, SpaceIntegrations, SpaceModels,
+    SpaceRoles, Work,
 };
 
 /// Sections of a plain item.
@@ -140,6 +143,7 @@ const SPACE_ROOT_SECTIONS: &[SectionSpec] = &[
     spec("pr-prompts", SpaceModels, false),
     spec("linear", SpaceIntegrations, false),
     spec("pr-sync", SpaceIntegrations, false),
+    spec("space-manager", SpaceRoles, false),
 ];
 
 /// Every section a kind shows.
@@ -204,6 +208,17 @@ pub(crate) fn cap_entries(set: &mut BTreeSet<String>) {
             None => break,
         }
     }
+}
+
+/// The entries of `kind` whose id starts with `prefix`, except `keep`'s.
+fn stale_entries(set: &BTreeSet<String>, kind: DetailKind, prefix: &str, keep: &str) -> Vec<String> {
+    let mut stale = Vec::new();
+    for open in [true, false] {
+        let start = entry(open, kind, prefix);
+        let kept = entry(open, kind, keep);
+        stale.extend(set.range(start.clone()..).take_while(|e| e.starts_with(&start)).filter(|e| **e != kept).cloned());
+    }
+    stale
 }
 
 /// Read-modify-write the file: the change is applied to what is on disk now,
@@ -285,6 +300,29 @@ impl SectionStore {
         }
     }
 
+    /// Forget every choice whose id starts with `prefix`, except `keep`, and
+    /// rewrite the file only when one was there. The Details tab drops a
+    /// section's past attention episodes this way.
+    pub(crate) fn prune_prefix(&mut self, kind: DetailKind, prefix: &str, keep: &str, data_dir: Option<&Path>) {
+        let stale_id = |id: &str| id.starts_with(prefix) && id != keep;
+        self.pending.retain(|(k, id), _| *k != kind || !stale_id(id));
+        self.revealed.retain(|(k, id)| *k != kind || !stale_id(id));
+        let stale = stale_entries(&self.entries, kind, prefix, keep);
+        if stale.is_empty() {
+            return;
+        }
+        for gone in &stale {
+            self.entries.remove(gone);
+        }
+        if let (true, Some(dir)) = (self.loaded, data_dir) {
+            update_file(dir, |set| {
+                for gone in stale_entries(set, kind, prefix, keep) {
+                    set.remove(&gone);
+                }
+            });
+        }
+    }
+
     /// Expand all or Collapse all: an explicit entry for every section of the kind.
     pub(crate) fn set_all(&mut self, kind: DetailKind, open: bool, data_dir: Option<&Path>) {
         for spec in registry(kind) {
@@ -325,7 +363,7 @@ mod tests {
             let unique: BTreeSet<&str> = ids.iter().copied().collect();
             assert_eq!(ids.len(), unique.len(), "{kind:?} lists an id twice");
         }
-        assert_eq!(registry(DetailKind::SpaceRoot).len(), 17);
+        assert_eq!(registry(DetailKind::SpaceRoot).len(), 18);
         assert_eq!(registry(DetailKind::Project).len(), 21);
         assert_eq!(registry(DetailKind::Item).len(), 17);
         assert!(registry(DetailKind::Project).iter().any(|s| s.id == "manager"));
@@ -352,7 +390,7 @@ mod tests {
 
     #[test]
     fn the_space_root_registry_is_in_group_order() {
-        use SectionGroup::{SpaceAttention, SpaceAutomation, SpaceInstructions, SpaceIntegrations, SpaceModels};
+        use SectionGroup::{SpaceAttention, SpaceAutomation, SpaceInstructions, SpaceIntegrations, SpaceModels, SpaceRoles};
         let order: Vec<SectionGroup> = registry(DetailKind::SpaceRoot).iter().map(|s| s.group).collect();
         let mut seen: Vec<SectionGroup> = Vec::new();
         for group in &order {
@@ -361,7 +399,7 @@ mod tests {
                 seen.push(*group);
             }
         }
-        assert_eq!(seen, [SpaceAttention, SpaceInstructions, SpaceAutomation, SpaceModels, SpaceIntegrations]);
+        assert_eq!(seen, [SpaceAttention, SpaceInstructions, SpaceAutomation, SpaceModels, SpaceIntegrations, SpaceRoles]);
     }
 
     #[test]
@@ -550,5 +588,22 @@ mod tests {
             assert!(fresh.is_open(DetailKind::Project, spec.id, false), "{}", spec.id);
         }
         assert_eq!(fresh.choice(DetailKind::Item, "chats"), None, "another kind is untouched");
+    }
+
+    #[test]
+    fn prune_prefix_drops_stale_entries_under_the_prefix_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = loaded(dir.path());
+        for id in ["tab/a/x/attention/1", "tab/a/x/attention/2", "tab/a/x", "tab/b/x/attention/1"] {
+            store.set(DetailKind::Item, id, false, Some(dir.path()));
+        }
+        store.prune_prefix(DetailKind::Item, "tab/a/x/attention/", "tab/a/x/attention/2", Some(dir.path()));
+        let fresh = loaded(dir.path());
+        for s in [&store, &fresh] {
+            assert_eq!(s.choice(DetailKind::Item, "tab/a/x/attention/1"), None, "a past episode is gone");
+            assert_eq!(s.choice(DetailKind::Item, "tab/a/x/attention/2"), Some(false), "the kept one stays");
+            assert_eq!(s.choice(DetailKind::Item, "tab/a/x"), Some(false), "the calm key is not under the prefix");
+            assert_eq!(s.choice(DetailKind::Item, "tab/b/x/attention/1"), Some(false), "another item is untouched");
+        }
     }
 }

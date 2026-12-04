@@ -267,7 +267,9 @@ impl AgentGrant {
             device_id: self.device_id.clone(),
             admin_space_id: None,
             personal_assistant: false,
+            mast_manager_enabled: false,
             manager_scope_item_id: None,
+            space_manager_space_id: None,
             catalog_role: None,
         }
     }
@@ -1110,6 +1112,73 @@ fn check_child_auto_approve(
     Ok(())
 }
 
+/// The widest effective sandbox rank a child of `parent` may have. A
+/// read-only Lead's cap is plain workspace-write: its own Auto does not lift
+/// it to full access.
+fn child_cap_rank(parent: Option<&mast_proto::ChatConfig>, parent_is_lead: bool) -> u8 {
+    let parent_auto = parent.is_some_and(|c| c.auto_approve);
+    match parent {
+        Some(c) if parent_is_lead && c.sandbox == SandboxLevel::ReadOnly => sandbox_rank(SandboxLevel::WorkspaceWrite),
+        Some(c) => effective_rank(c.sandbox, parent_auto),
+        None => effective_rank(SandboxLevel::WorkspaceWrite, parent_auto),
+    }
+}
+
+/// A Reviewer's or Verifier's config under `parent`
+/// ([`narrow_check_role_run`]). It is never wider than the request, nor than
+/// the parent allows its children.
+pub(crate) fn narrow_check_role_config(
+    kind: mast_proto::StandingRoleKind,
+    config: &mast_proto::ChatConfig,
+    parent: Option<&mast_proto::ChatConfig>,
+    parent_is_lead: bool,
+) -> mast_proto::ChatConfig {
+    let mut narrowed = config.clone();
+    (narrowed.sandbox, narrowed.auto_approve) =
+        narrow_check_role_run(kind, config.sandbox, config.auto_approve, parent, parent_is_lead);
+    narrowed
+}
+
+/// The sandbox and Auto a check role asking for `sandbox` (on Auto if
+/// `auto_approve`) runs with under `parent`, the parent's child cap
+/// ([`check_child_config`]) applied to the request with Auto resolved:
+/// - a Reviewer runs at most workspace-write (its role forbids commits) and
+///   never on Auto;
+/// - a Verifier has no fixed ceiling, since it builds, and keeps Auto only
+///   when the parent itself runs on Auto and the result still fits the cap.
+///   Under a read-only parent it runs read-only and cannot build.
+///
+/// Once Auto is dropped, the result is never wider than the sandbox asked
+/// for; a narrower request, such as read-only, is never widened.
+pub(crate) fn narrow_check_role_run(
+    kind: mast_proto::StandingRoleKind,
+    sandbox: SandboxLevel,
+    auto_approve: bool,
+    parent: Option<&mast_proto::ChatConfig>,
+    parent_is_lead: bool,
+) -> (SandboxLevel, bool) {
+    let cap = child_cap_rank(parent, parent_is_lead);
+    let mut rank = effective_rank(sandbox, auto_approve).min(cap);
+    if kind == mast_proto::StandingRoleKind::Reviewer {
+        rank = rank.min(sandbox_rank(SandboxLevel::WorkspaceWrite));
+    } else if auto_approve && parent.is_some_and(|config| config.auto_approve) {
+        // Auto counts as full access unless read-only: keep it only where
+        // that still fits the cap, on the sandbox asked for.
+        let kept = if rank == 0 { SandboxLevel::ReadOnly } else { sandbox };
+        if effective_rank(kept, true) <= cap {
+            return (kept, true);
+        }
+    }
+    // Auto is dropped: never wider than the sandbox asked for, either.
+    let rank = rank.min(sandbox_rank(sandbox));
+    let level = match rank {
+        0 => SandboxLevel::ReadOnly,
+        1 => SandboxLevel::WorkspaceWrite,
+        _ => SandboxLevel::DangerFullAccess,
+    };
+    (level, false)
+}
+
 /// A child chat's config may never be wider than its parent's. Auto (full
 /// access, never asks) needs an Auto parent; it forces full access in the
 /// Codex harness (read-only is never widened), so an Auto child counts as
@@ -1127,12 +1196,7 @@ fn check_child_config(
     parent_is_lead: bool,
 ) -> Result<(), AgentToolError> {
     let parent_auto = parent.is_some_and(|c| c.auto_approve);
-    // A read-only Lead's cap is plain workspace-write: its own Auto does not lift it to full access.
-    let cap_rank = match parent {
-        Some(c) if parent_is_lead && c.sandbox == SandboxLevel::ReadOnly => sandbox_rank(SandboxLevel::WorkspaceWrite),
-        Some(c) => effective_rank(c.sandbox, parent_auto),
-        None => effective_rank(SandboxLevel::WorkspaceWrite, parent_auto),
-    };
+    let cap_rank = child_cap_rank(parent, parent_is_lead);
     check_child_auto_approve(parent, child.auto_approve)?;
     let parent_rules = parent.is_some_and(|c| c.approval_rules);
     if child.approval_rules && !child.auto_approve && !parent_auto && !parent_rules {
@@ -1212,15 +1276,25 @@ fn parse_args<T: serde::de::DeserializeOwned>(arguments: &Value) -> Result<T, Ag
 struct CallContext<'a> {
     grant: AgentGrant,
     workspace: &'a WorkspaceHost,
-    /// The Space this chat administers right now (a live user grant on this
-    /// call), else `None`.
+    /// The Space this chat administers right now (a live user grant, or the
+    /// Space Manager role it holds, on this call), else `None`.
     admin_space: Option<String>,
+    /// The Space whose Space Manager this chat is on this call, when that
+    /// (not a user grant) is where `admin_space` came from. Its runs and the
+    /// workers it starts are read-only, and its bulk changes follow the
+    /// role's confirmation setting.
+    space_manager_space: Option<String>,
     /// The chat is the user's personal assistant on this call: its chat
     /// tools reach every Space.
     personal_assistant: bool,
     /// The project item whose subtree this chat manages on this call (it
     /// holds a manager role right now), else `None`.
     manager_scope: Option<String>,
+    /// The item whose subtree this chat's Manager, Lead or Coordinator role
+    /// reaches with the chat tools on this call, else `None`. Never a
+    /// project Manager's powers: builds, admin batches and the queue read
+    /// `manager_scope` only.
+    role_scope: Option<String>,
     /// The chat's title, for attribution.
     chat_title: String,
     chat_has_parent: bool,
@@ -1296,6 +1370,7 @@ fn attributed_note(context: &CallContext, note: Option<String>) -> Option<String
 }
 
 mod admin_tool;
+mod project_coordination;
 mod workflow_pack_tool;
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -1323,6 +1398,13 @@ struct ClaimChildArgs {
     /// launch whose reply was lost across an upgrade is not stranded.
     #[serde(default)]
     legacy_inputs_hash: Option<String>,
+    /// The Space a new chat would be created in, and whether it gets a first
+    /// turn: a Mast Manager's first turn in another Space is refused here,
+    /// before the chat exists.
+    #[serde(default)]
+    space_id: Option<String>,
+    #[serde(default)]
+    first_turn: bool,
 }
 
 /// Ledger keys binding a `create_chat` operation to its inputs (the same
@@ -1727,7 +1809,9 @@ impl AgentToolsService {
         let mut origin = context.grant.origin();
         origin.admin_space_id = context.admin_space.clone();
         origin.personal_assistant = context.personal_assistant;
+        origin.mast_manager_enabled = self.tokens.personal_assistant().is_enabled();
         origin.manager_scope_item_id = context.manager_scope.clone();
+        origin.space_manager_space_id = context.space_manager_space.clone();
         origin.catalog_role = self.catalog_role(context);
         origin
     }
@@ -1735,12 +1819,16 @@ impl AgentToolsService {
     fn catalog_role(&self, context: &CallContext<'_>) -> Option<mast_proto::AgentRoleProfile> {
         use mast_proto::{AgentRoleProfile, StandingRoleKind};
 
+        if context.space_manager_space.is_some() {
+            return Some(AgentRoleProfile::SpaceManager);
+        }
         if context.admin_space.is_some() || context.personal_assistant {
             return Some(AgentRoleProfile::Admin);
         }
         match self.workspace.standing_role_of_chat(&context.grant.chat_id).map(|role| role.role) {
             Some(StandingRoleKind::Manager) => Some(AgentRoleProfile::Manager),
             Some(StandingRoleKind::Lead) => Some(AgentRoleProfile::Lead),
+            Some(StandingRoleKind::Coordinator) => Some(AgentRoleProfile::Coordinator),
             // A Lead a paired Manager started here holds no role row.
             _ if self.workspace.peer_lead_item(&context.grant.chat_id).is_some() => Some(AgentRoleProfile::Lead),
             _ if context.chat_has_parent => {
@@ -1798,7 +1886,13 @@ impl AgentToolsService {
             .ok()
             .flatten()
             .ok_or_else(AgentToolError::unauthenticated)?;
-        if chat.space_id.as_deref() != Some(grant.space_id.as_str()) {
+        // A token with no Space belongs to a spaceless Mast Manager chat on
+        // this device; it stays valid only while that chat is the Mast
+        // Manager (checked below, with the designation).
+        let spaceless = grant.space_id.is_empty()
+            && chat.space_id.as_deref().is_none_or(str::is_empty)
+            && chat.device_id == self.workspace.device_id();
+        if !spaceless && chat.space_id.as_deref() != Some(grant.space_id.as_str()) {
             return Err(AgentToolError::unauthenticated());
         }
         // Counted before the check: a call that passes it before a hand-off
@@ -1824,20 +1918,37 @@ impl AgentToolsService {
             .tokens
             .personal_assistant()
             .is_assistant(&chat, || self.workspace.read_chats().unwrap_or_default());
+        if spaceless && !personal_assistant {
+            // Cleared, turned off or handed on: the next call is refused.
+            return Err(AgentToolError::unauthenticated());
+        }
+        // A Space Manager administers its own Space, read from the live role
+        // row on every call, so turning it off or handing it on ends the
+        // rights at the next call. A user's admin grant outranks it.
+        let space_manager_space = if admin_space.is_some() || personal_assistant {
+            None
+        } else {
+            self.workspace
+                .space_manager_space_of_chat(&grant.chat_id)
+                .filter(|space| *space == grant.space_id)
+        };
+        let admin_space = admin_space.or_else(|| space_manager_space.clone());
         // One precedence rule: a grant the user made on purpose (a Space
         // admin grant, or the personal-assistant designation) wins everywhere,
         // so the manager's narrower reach never applies on top of it.
-        let manager_scope = if admin_space.is_some() || personal_assistant {
-            None
+        let (manager_scope, role_scope) = if admin_space.is_some() || personal_assistant {
+            (None, None)
         } else {
-            self.manager_scope_of(&chat)
+            (self.manager_scope_of(&chat), self.role_scope_of(&chat))
         };
         Ok(CallContext {
             grant,
             workspace: &self.workspace,
             admin_space,
+            space_manager_space,
             personal_assistant,
             manager_scope,
+            role_scope,
             chat_title: chat.title.clone().unwrap_or_default(),
             chat_has_parent: chat.parent_chat_id.is_some(),
             publish_receipt: std::cell::Cell::new(None),
@@ -1894,8 +2005,21 @@ impl AgentToolsService {
     /// chat's own Space. Read from the synced role record on every call, so a
     /// hand-off moves the grant and a rotation ends it at once.
     pub(crate) fn manager_scope_of(&self, chat: &mast_proto::Chat) -> Option<String> {
+        self.live_role_scope(chat, |kind| kind == mast_proto::StandingRoleKind::Manager)
+    }
+
+    /// The item whose subtree the chat's role reaches with the chat tools:
+    /// a project Manager's project, or an item role's own item. Only the
+    /// chat tools read it; an item role never gains a Manager's powers.
+    pub(crate) fn role_scope_of(&self, chat: &mast_proto::Chat) -> Option<String> {
+        self.live_role_scope(chat, |kind| {
+            kind == mast_proto::StandingRoleKind::Manager || crate::coordination_tier::is_item_role(kind)
+        })
+    }
+
+    fn live_role_scope(&self, chat: &mast_proto::Chat, kinds: impl Fn(mast_proto::StandingRoleKind) -> bool) -> Option<String> {
         let role = self.workspace.standing_role_of_chat(&chat.id)?;
-        if role.role != mast_proto::StandingRoleKind::Manager {
+        if !kinds(role.role) {
             return None;
         }
         let space = chat.space_id.as_deref()?;
@@ -2028,7 +2152,7 @@ impl AgentToolsService {
         let allowed = role.is_some_and(|role| {
             matches!(
                 role.role,
-                mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead
+                mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator
             ) && self
                 .work_outline
                 .snapshot(&context.grant.space_id)
@@ -3115,6 +3239,18 @@ impl AgentToolsService {
                  Report your findings to the parent chat with report_to_parent.",
             ).into());
         }
+        // A Reviewer or Verifier checks its item and reports; the role it
+        // reports to decides the status, of the item and of anything under it.
+        if let Some(role) = self.workspace.standing_role_of_chat(&context.grant.chat_id)
+            && role.role.is_check_role()
+            && in_subtree(&self.work_outline.snapshot(&context.grant.space_id), &role.scope_item_id, &target)
+        {
+            return Err(WorkOutlineError::unauthorized(format!(
+                "A {} cannot change the status of the item it checks. \
+                 Report your verdict to the parent chat with report_to_parent.",
+                crate::coordination_tier::check_role_name(role.role),
+            )).into());
+        }
         if context.admin_space.is_none() {
             let own_item = context.require_item("changing status")?;
             let snapshot = self.work_outline.snapshot(&context.grant.space_id);
@@ -3688,6 +3824,20 @@ impl AgentToolsService {
     /// `chat_project_scope_chats`: the Chats on items inside the caller's
     /// project, or the caller's own item subtree when outside a project.
     fn project_scope_chats(&self, context: &CallContext, arguments: &Value) -> Value {
+        // The Mast Manager's message pre-check, on the live designation.
+        // Every other caller is let through: its reach is unchanged. The
+        // engine checks again where the message is queued.
+        if let Some(target) = arguments["mastManagerMessageTo"].as_str() {
+            return match crate::mast_manager_authority::refuse_send(
+                &self.workspace,
+                self.tokens.personal_assistant(),
+                &context.grant.chat_id,
+                target,
+            ) {
+                Ok(()) => json!({ "allowed": true }),
+                Err(reason) => json!({ "allowed": false, "reason": reason }),
+            };
+        }
         // Message reach also includes children and administrative scope. The
         // Auto exception needs an actual shared project, including when two
         // independently managed projects happen to share a Space.
@@ -3706,7 +3856,10 @@ impl AgentToolsService {
         }
         // A Lead sees its own subtree, never the whole project: the chats on
         // items inside its item, and every chat below it in the chat tree.
-        let lead = self.catalog_role(context) == Some(mast_proto::AgentRoleProfile::Lead);
+        let lead = matches!(
+            self.catalog_role(context),
+            Some(mast_proto::AgentRoleProfile::Lead | mast_proto::AgentRoleProfile::Coordinator)
+        );
         let mut chat_ids: Vec<String> = context
             .current_item_id()
             .map(|root| {
@@ -3773,7 +3926,7 @@ impl AgentToolsService {
     /// Every chat assigned inside the caller's managed project, or that held a
     /// standing role scoped inside it (live or archived, never the caller), or none when the caller manages nothing.
     fn manager_scope_chats(&self, context: &CallContext) -> Vec<String> {
-        let Some(root) = context.manager_scope.as_deref() else {
+        let Some(root) = context.role_scope.as_deref() else {
             return Vec::new();
         };
         let snapshot = self.work_outline.snapshot(&context.grant.space_id);
@@ -3790,6 +3943,25 @@ impl AgentToolsService {
             if snapshot.is_within(root, &role.scope_item_id) {
                 chats.extend(role.chain.iter().cloned());
             }
+        }
+        // An item role also reaches every chat below it in the chat tree and its
+        // own parent, never a sibling role's subtree.
+        let item_role = self
+            .workspace
+            .standing_role_of_chat(&context.grant.chat_id)
+            .is_some_and(|role| crate::coordination_tier::is_item_role(role.role));
+        if item_role {
+            let all = self.workspace.read_chats().unwrap_or_default();
+            let mut frontier = vec![context.grant.chat_id.clone()];
+            while let Some(parent) = frontier.pop() {
+                for chat in all.iter().filter(|c| c.parent_chat_id.as_deref() == Some(parent.as_str())) {
+                    if !chats.contains(&chat.id) {
+                        chats.push(chat.id.clone());
+                        frontier.push(chat.id.clone());
+                    }
+                }
+            }
+            chats.extend(all.iter().find(|c| c.id == context.grant.chat_id).and_then(|c| c.parent_chat_id.clone()));
         }
         chats.retain(|id| *id != context.grant.chat_id);
         chats.sort();
@@ -4224,6 +4396,12 @@ impl AgentToolsService {
     ) -> Result<Value, AgentToolError> {
         let operation_id = context.operation_id(arguments)?;
         let mut args: ClaimChildArgs = parse_args(arguments)?;
+        if args.first_turn
+            && let Some(space_id) = args.space_id.as_deref()
+        {
+            crate::mast_manager_authority::refuse_new_chat(&self.workspace, self.tokens.personal_assistant(), &context.grant.chat_id, space_id)
+                .map_err(|reason| AgentToolError::refused(AgentToolErrorCode::Forbidden, reason))?;
+        }
         let hash = args.inputs_hash.trim();
         if hash.is_empty() || hash.len() > 128 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(AgentToolError::invalid("inputsHash must be a hex digest"));
@@ -4358,6 +4536,9 @@ impl AgentToolsService {
                 "agents may only start Chats they created",
             ));
         }
+        // A first Turn is a message: the Mast Manager's rule applies to it.
+        crate::mast_manager_authority::refuse_send(&self.workspace, self.tokens.personal_assistant(), &context.grant.chat_id, &chat_id)
+            .map_err(|reason| AgentToolError::refused(AgentToolErrorCode::Forbidden, reason))?;
         if args.prompt.trim().is_empty() {
             return Err(AgentToolError::invalid("prompt is empty"));
         }
@@ -4600,8 +4781,13 @@ impl AgentToolsService {
         )?;
         // A caller that names a harness or model chose a new worker on purpose;
         // only an unqualified launch continues the item's stopped one.
-        if args.standing_role.is_some_and(|role| !matches!(role, mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Manager)) {
-            return Err(AgentToolError::invalid("a child can only be started as a lead or a manager"));
+        if args.standing_role.is_some_and(|role| {
+            !matches!(
+                role,
+                mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator | mast_proto::StandingRoleKind::Manager
+            )
+        }) {
+            return Err(AgentToolError::invalid("a child can only be started as a lead, a coordinator or a manager"));
         }
         // A caller can only narrow a child to a review; any other role is refused.
         if args.launch_role.is_some_and(|role| !matches!(role, mast_proto::LaunchRole::Reviewer | mast_proto::LaunchRole::Verifier))
@@ -4798,8 +4984,25 @@ impl AgentToolsService {
         // A Lead a paired Manager started here has no item of this device's
         // outline (its item is the Manager's); it hands off on a local item
         // made for its chat, as a hand-off from the dialog does.
+        // A Space Manager has no item: it hands only itself off, down its
+        // own path (`hand_off_space_manager`), which the RPC layer picks from
+        // `space_manager`.
+        let space_manager = self.workspace.chat_was_space_manager(&context.grant.chat_id);
+        // A Mast Manager with no Space has no item either: it hands only
+        // itself off, down `hand_off_mast_manager`.
+        let mast_manager = !space_manager
+            && context.current_item_id().is_none()
+            && self.workspace.chat(&context.grant.chat_id).ok().flatten().is_some_and(|chat| {
+                chat.space_id.as_deref().is_none_or(str::is_empty)
+                    && (self.tokens.personal_assistant().designates(&chat.id)
+                        || self.tokens.personal_assistant().designates(&mast_proto::work_outline::derive_id(
+                            &operation_id,
+                            mast_proto::work_outline::roles::CHAT,
+                        )))
+            });
         let own_item = match context.current_item_id() {
             Some(item) => item,
+            None if space_manager || mast_manager => String::new(),
             None if self.workspace.peer_lead_item(&context.grant.chat_id).is_some() => self
                 .workspace
                 .ensure_chat_work_item(&context.grant.chat_id)
@@ -4836,6 +5039,20 @@ impl AgentToolsService {
             Some(_) => return Err(AgentToolError::invalid("contextWindow must be a non-empty string or a positive token count")),
         }
         let caller_id = context.grant.chat_id.clone();
+        if space_manager {
+            if selection.source_chat.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                return Err(AgentToolError::invalid("a Space Manager hands off only itself; omit sourceChat"));
+            }
+            if selection.auto_approve == Some(true) {
+                return Err(AgentToolError::refused(
+                    AgentToolErrorCode::Forbidden,
+                    "autoApprove refused: a Space Manager runs read-only and on Ask",
+                ));
+            }
+        }
+        if mast_manager && selection.source_chat.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            return Err(AgentToolError::invalid("a Mast Manager with no Space hands off only itself; omit sourceChat"));
+        }
         let (source, work_item_id) = match selection.source_chat.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(requested) => self.delegated_hand_off_source(&context, &own_item, requested, &operation_id)?,
             None => (caller_id.clone(), own_item),
@@ -4887,6 +5104,8 @@ impl AgentToolsService {
                 launch_role,
             },
             delegated: source != caller_id,
+            space_manager,
+            mast_manager,
             source,
             harness: selection.harness,
             model: selection.model,
@@ -4902,7 +5121,7 @@ impl AgentToolsService {
         let context = self.call_context(params)?;
         let snapshot = self.work_outline.snapshot(&context.grant.space_id);
         let role = self.workspace.standing_role_of_chat(&context.grant.chat_id)
-            .filter(|role| matches!(role.role, mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead))
+            .filter(|role| matches!(role.role, mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator))
             .filter(|role| snapshot.item(&role.scope_item_id).is_some_and(|item| item.archived_at.is_none()))
             .ok_or_else(|| AgentToolError::refused(
                 AgentToolErrorCode::Forbidden, "swap_worker requires a current Manager or Lead role"))?;
@@ -5032,6 +5251,12 @@ pub struct OrchestratorSuccessor {
     pub source: String,
     /// Whether the caller handed off a chat other than itself.
     pub delegated: bool,
+    /// The caller is (or was) a Space Manager: it has no item, and its
+    /// successor is made by `hand_off_space_manager`.
+    pub space_manager: bool,
+    /// The caller is the Mast Manager with no Space: its successor is made
+    /// by `hand_off_mast_manager`.
+    pub mast_manager: bool,
     pub harness: Option<mast_proto::HarnessId>,
     pub model: Option<String>,
     pub reasoning: Option<mast_proto::ReasoningLevel>,
@@ -5472,6 +5697,55 @@ mod tests {
         assert!(check_child_config(Some(&manager), &wide_lead, false).is_err(), "a Lead is no wider than the Manager");
         // A Lead stored with full access (under a full-access Manager) keeps that reach for its workers.
         assert!(check_child_config(Some(&wide_lead), &worker, true).is_ok(), "a full-access Lead's worker");
+    }
+
+    #[test]
+    fn a_reviewer_is_narrowed_to_its_parents_cap_with_auto_resolved() {
+        let with = |sandbox, auto_approve| mast_proto::ChatConfig { sandbox, auto_approve, ..worker_config(None) };
+        let narrowed = |child: &mast_proto::ChatConfig, parent: Option<&mast_proto::ChatConfig>, lead| {
+            let out = narrow_check_role_config(mast_proto::StandingRoleKind::Reviewer, child, parent, lead);
+            check_child_config(parent, &out, lead).expect("a narrowed Reviewer passes the child check");
+            (out.sandbox, out.auto_approve)
+        };
+        let (ro, ww, full) = (SandboxLevel::ReadOnly, SandboxLevel::WorkspaceWrite, SandboxLevel::DangerFullAccess);
+        // Auto would run full access: it is dropped and the sandbox capped at workspace-write.
+        assert_eq!(narrowed(&with(ww, true), Some(&with(full, true)), false), (ww, false));
+        assert_eq!(narrowed(&with(full, false), None, false), (ww, false));
+        // A read-only parent that is not a Lead keeps its Reviewer read-only.
+        assert_eq!(narrowed(&with(ww, true), Some(&with(ro, false)), false), (ro, false));
+        // A read-only Lead's cap is workspace-write.
+        assert_eq!(narrowed(&with(ww, true), Some(&with(ro, false)), true), (ww, false));
+        // A read-only request is never widened, and read-only on Auto stays read-only.
+        assert_eq!(narrowed(&with(ro, false), Some(&with(full, false)), false), (ro, false));
+        assert_eq!(narrowed(&with(ro, true), None, false), (ro, false));
+    }
+
+    /// A Verifier has no fixed ceiling (it builds) but is never wider than
+    /// its parent allows a child, and keeps Auto only under an Auto parent.
+    #[test]
+    fn a_verifier_is_narrowed_to_its_parents_cap_keeping_auto_only_under_an_auto_parent() {
+        let with = |sandbox, auto_approve| mast_proto::ChatConfig { sandbox, auto_approve, ..worker_config(None) };
+        let narrowed = |child: &mast_proto::ChatConfig, parent: Option<&mast_proto::ChatConfig>, lead| {
+            let out = narrow_check_role_config(mast_proto::StandingRoleKind::Verifier, child, parent, lead);
+            check_child_config(parent, &out, lead).expect("a narrowed Verifier passes the child check");
+            (out.sandbox, out.auto_approve)
+        };
+        let (ro, ww, full) = (SandboxLevel::ReadOnly, SandboxLevel::WorkspaceWrite, SandboxLevel::DangerFullAccess);
+        // Full access asked: read-only under a read-only parent, workspace-write under a workspace-write one.
+        assert_eq!(narrowed(&with(full, false), Some(&with(ro, false)), false), (ro, false));
+        assert_eq!(narrowed(&with(full, false), Some(&with(ww, false)), false), (ww, false));
+        // No workspace-write ceiling: full access under a full-access parent.
+        assert_eq!(narrowed(&with(full, false), Some(&with(full, false)), false), (full, false));
+        // Auto is kept under an Auto parent; under any other it is dropped,
+        // leaving no more than the sandbox asked for.
+        assert_eq!(narrowed(&with(ww, true), Some(&with(ww, true)), false), (ww, true));
+        assert_eq!(narrowed(&with(ww, true), Some(&with(full, false)), false), (ww, false));
+        assert_eq!(narrowed(&with(ww, true), Some(&with(ww, false)), false), (ww, false));
+        // A read-only Auto Lead caps at workspace-write, which Auto would exceed.
+        assert_eq!(narrowed(&with(ww, true), Some(&with(ro, true)), true), (ww, false));
+        // No parent caps at workspace-write; a read-only request is never widened.
+        assert_eq!(narrowed(&with(full, true), None, false), (ww, false));
+        assert_eq!(narrowed(&with(ro, false), Some(&with(full, true)), false), (ro, false));
     }
 
     #[test]

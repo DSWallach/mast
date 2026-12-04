@@ -1054,7 +1054,7 @@ async fn a_peer_hosted_lead_is_read_only_reports_a_digest_and_keeps_to_its_subtr
         .await
         .unwrap_err();
     assert!(
-        deeper.contains("depth 3 is over the limit of 2"),
+        deeper.contains("depth 4 is over the limit of 3"),
         "{deeper}"
     );
 
@@ -1271,7 +1271,7 @@ async fn a_peer_lead_hand_off_keeps_its_role_workers_limits_and_the_firewall() {
         .await
         .unwrap_err();
     assert!(
-        deeper.contains("depth 3 is over the limit of 2"),
+        deeper.contains("depth 4 is over the limit of 3"),
         "{deeper}"
     );
     succ_tools

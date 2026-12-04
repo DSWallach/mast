@@ -34,9 +34,12 @@ pub enum AgentRoleProfile {
     #[default]
     Worker,
     Lead,
+    Coordinator,
     Manager,
     Verifier,
     Admin,
+    /// A Space's Space Manager: Space-wide admin, read-only runs.
+    SpaceManager,
 }
 
 /// Mast's built-in default Claude Code model: the composer default for a new
@@ -1603,6 +1606,10 @@ pub mod agent_tools {
         /// Checked at every authenticate.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub personal_assistant: bool,
+        /// The device's Mast Manager is turned on (whether or not this chat
+        /// is it). Absent on older engines.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub mast_manager_enabled: bool,
         /// This chat is the current holder of a project manager role: its
         /// chat tools and `work_outline_admin` reach the subtree of this
         /// item and nothing else. Derived from the role record at every
@@ -1611,6 +1618,12 @@ pub mod agent_tools {
         /// grant is simply absent there.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub manager_scope_item_id: Option<String>,
+        /// This chat is the current holder of its Space's Space Manager role,
+        /// which is turned on: Space-wide admin rights, derived from the role
+        /// row at every authenticate, so turning the role off or handing it on
+        /// ends them at the next call. Absent on older engines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub space_manager_space_id: Option<String>,
         /// Catalog role derived from current engine state. Older engines omit it.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_catalog_role")]
         pub catalog_role: Option<super::AgentRoleProfile>,

@@ -621,10 +621,8 @@ mod tests {
 
     #[test]
     fn theme_appearance_selects_the_color_scheme() {
-        let light = Theme {
-            appearance: crate::theme::Appearance::Light,
-            ..Theme::default()
-        };
+        let mut light = Theme::default();
+        light.appearance = crate::theme::Appearance::Light;
         let dark_flag = Theme::default().appearance.is_dark();
         let fragment_theme = FragmentTheme::from_theme(&light);
         assert!(!fragment_theme.dark);

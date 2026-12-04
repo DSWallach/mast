@@ -1061,6 +1061,7 @@ fn api_manager_stored_off(snapshot: &mut WorkOutlineSnapshot) {
         state: mast_proto::StandingRoleState::Idle,
         worker_model: None,
         read_only: Some(false),
+        disabled_at_ms: None,
     });
 }
 
@@ -1164,6 +1165,7 @@ fn a_chain_chip_toggles_its_entry_off_and_on_at_once(cx: &mut TestAppContext) {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         });
     });
     assert!(has(vcx, "chat-item-manager-fallback-row:1. claude-code, claude-sonnet-5-5"));
@@ -1190,6 +1192,7 @@ fn manager_role_with_worker_model(worker_model: Option<mast_proto::StandingRoleM
             state: mast_proto::StandingRoleState::Idle,
             worker_model,
             read_only: None,
+            disabled_at_ms: None,
         });
     }
 }
@@ -1341,6 +1344,7 @@ fn the_settings_tab_manager_settings_follow_a_role_that_hands_off(cx: &mut TestA
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: Some(false),
+            disabled_at_ms: None,
         });
     });
     open_settings(&shell, vcx);

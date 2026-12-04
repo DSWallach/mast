@@ -86,6 +86,7 @@ impl Shell {
                     .work_item_tab_title(*id, cx)
                     .map(|(title, detail)| (*surface, title, false, detail)),
                 RightSurface::Picker
+                | RightSurface::Details
                 | RightSurface::Item
                 | RightSurface::Team
                 | RightSurface::Review => None,
@@ -104,6 +105,7 @@ impl Shell {
         let path = match surface {
             RightSurface::File(id) => self.file_surface_paths.get(&id)?.clone(),
             RightSurface::Picker
+            | RightSurface::Details
             | RightSurface::Item
             | RightSurface::Team
             | RightSurface::Review
@@ -170,6 +172,9 @@ impl Shell {
         if matches!(picked, RightSurface::Item | RightSurface::Team) {
             return picked;
         }
+        if picked == RightSurface::Details && self.details_tab_present(cx) {
+            return picked;
+        }
         let rows = self.right_surface_rows(cx);
         let exists = match picked {
             RightSurface::Picker => false,
@@ -191,6 +196,9 @@ impl Shell {
     }
 
     pub(super) fn set_right_active(&mut self, surface: RightSurface, cx: &mut Context<Self>) {
+        if self.guard_leaving_details(surface, cx) {
+            return;
+        }
         if surface != RightSurface::Team {
             self.stop_tracker_sync();
         }
@@ -232,6 +240,7 @@ impl Shell {
                 self.watch_tracker_sync(&chat_id, cx);
             }
             RightSurface::Picker
+            | RightSurface::Details
             | RightSurface::Item
             | RightSurface::Review
             | RightSurface::Settings
@@ -1474,6 +1483,7 @@ impl Shell {
             RightSurface::Artifact(id) => self.close_artifact_tab(id, cx),
             RightSurface::SideChat(id) => self.drop_side_chat(id, cx),
             RightSurface::Picker
+            | RightSurface::Details
             | RightSurface::Item
             | RightSurface::Team
             | RightSurface::Review
@@ -1540,6 +1550,7 @@ impl Shell {
         }
         match self.resolved_right_active(cx) {
             RightSurface::Picker
+            | RightSurface::Details
             | RightSurface::Item
             | RightSurface::Team
             | RightSurface::Review => None,
@@ -1693,6 +1704,7 @@ impl Shell {
                         .into_any_element()
                 }
                 RightSurface::Review => self.render_review(false, cx),
+                RightSurface::Details => self.render_details_tab_surface(cx),
                 RightSurface::Item => self.render_item_tab(cx),
                 RightSurface::Team => self.render_team_tab(cx),
                 RightSurface::Settings => self.render_settings_tab(cx),
@@ -1926,6 +1938,10 @@ impl Shell {
         let was_expanded = self.right_pane_expanded;
         let key = self.panel_key(cx);
         self.panels.update(&key, |p| p.changes_open = open);
+        // A role chat's Details tab is the one a fresh pane opens on.
+        if open && self.details_tab_present(cx) && self.panels.get(&key).right_active == RightSurface::Picker {
+            self.panels.update(&key, |p| p.right_active = RightSurface::Details);
+        }
         if !open {
             self.stop_tracker_sync();
             self.suspend_file_images(cx);

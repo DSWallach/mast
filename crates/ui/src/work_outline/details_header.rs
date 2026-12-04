@@ -85,7 +85,7 @@ impl WorkItemDetails {
     pub(super) fn render_action_bar(
         &mut self,
         item: &WorkItemView,
-        _snapshot: &WorkOutlineSnapshot,
+        snapshot: &WorkOutlineSnapshot,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -137,7 +137,7 @@ impl WorkItemDetails {
                         this.shell.update(cx, |shell, cx| shell.open_branch_review_for_chat(chat_id.clone(), cx)).ok();
                     })))
             })
-            .when(item.archived_at.is_none(), |el| {
+            .when(item.archived_at.is_none() && !self.embedded, |el| {
                 let space_id = self.space_id.clone();
                 let item_id = item.id.clone();
                 el.child(
@@ -150,6 +150,28 @@ impl WorkItemDetails {
                             })
                         })),
                 )
+            })
+            .when(!item.is_project && item.archived_at.is_none(), |el| {
+                use crate::work_outline::hints::{HintKey, WithHint};
+                use crate::work_outline::set_role::{RoleChoice, refusal};
+                let mut el = el;
+                for (id, label, choice) in [
+                    ("work-item-set-lead", "Set Lead\u{2026}", RoleChoice::Lead),
+                    ("work-item-set-coordinator", "Set Coordinator\u{2026}", RoleChoice::Coordinator),
+                ] {
+                    let refused = refusal(Some(snapshot), &item.id, choice);
+                    let space_id = self.space_id.clone();
+                    let item_id = item.id.clone();
+                    let mut button = crate::work_outline::hints::details_button(id, label, theme).debug_selector(|| id.into());
+                    button = match refused {
+                        Some(reason) => button.opacity(0.5).hint(reason, HintKey::None),
+                        None => button.on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(DetailsEvent::SetRole { space_id: space_id.clone(), item_id: item_id.clone(), choice })
+                        })),
+                    };
+                    el = el.child(button);
+                }
+                el
             })
             .child(
                 crate::work_outline::hints::details_button("details-expand-all", "Expand all", theme)

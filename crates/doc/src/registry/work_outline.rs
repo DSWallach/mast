@@ -31,7 +31,7 @@ use mast_proto::work_outline::{
     ArchiveWorkItemParams, AssignChatToWorkItemParams, CreateWorkItemExternalReferenceParams,
     CreateWorkItemParams, DescendantArchivePolicy, FieldPatch, MoveWorkItemParams,
     RemoveChatFromWorkItemParams, RemoveWorkItemExternalReferenceParams, RepairWorkOutlineParams,
-    QUEUE_MAX_PREREQUISITES, QueueChange, QueuePausedBy, RestoreWorkItemParams, SetQueuePausedParams, SetQueuePositionParams, UpdateWorkItemParams, WorkItemArchiveCause, WorkItemStatus,
+    QUEUE_MAX_PREREQUISITES, QueueChange, QueuePausedBy, RestoreWorkItemParams, SetQueuePausedParams, SetQueuePositionParams, UpdateWorkItemParams, WorkItemArchiveCause, WorkItemChanges, WorkItemStatus,
     WorkOutlineActor, WorkOutlineActorKind, WorkOutlineError, WorkOutlineErrorCode,
     WorkOutlineMutateReply, WorkOutlineMutation, WorkOutlinePlacement, WorkOutlineRepair,
     WorkOutlineSnapshot, derive_id, external_reference_id, limits, roles,
@@ -133,7 +133,7 @@ fn check_id(what: &str, id: &str) -> Outcome<()> {
     }
 }
 
-fn check_operation_id(id: &str) -> Outcome<()> {
+pub fn check_operation_id(id: &str) -> Result<(), WorkOutlineError> {
     if id.trim().is_empty() || id.chars().count() > limits::MAX_OPERATION_ID_CHARS {
         return Err(invalid("operationId must be a non-empty UUID"));
     }
@@ -408,6 +408,125 @@ fn place(siblings: &[(String, Option<String>)], index: usize, count: usize) -> O
 }
 
 impl RegistryDoc {
+    fn require_coordination_owner(&self, space_id: &str) -> Outcome<()> {
+        if let Ok(Some(space)) = self.space(space_id)
+            && space.device_id != self.device_id()
+        {
+            return Err(invalid("Change project coordination on the device that hosts this Space"));
+        }
+        Ok(())
+    }
+
+    /// Check both durable holders and first starts while the registry write
+    /// lock is held. A first-start chat reserves the Manager position before
+    /// its launch can queue the initial message.
+    fn check_project_coordination_change(
+        &self,
+        item_id: &str,
+        is_project: bool,
+        coordination: Option<mast_proto::ProjectCoordination>,
+    ) -> Outcome<()> {
+        use mast_proto::{ProjectCoordination, StandingRoleKind};
+
+        // A project's Coordinator holds it only in Coordinator mode, so any
+        // other setting waits for that Coordinator to end.
+        let was_project = self.live_item(item_id).is_ok_and(|item| item.is_project);
+        let wants_coordinator = is_project && coordination == Some(ProjectCoordination::Coordinator);
+        if !wants_coordinator && self.role_is_held(StandingRoleKind::Coordinator, item_id) {
+            // Marking an item with a running Coordinator as a project: say
+            // which choices keep it.
+            let message = if is_project && !was_project {
+                "This item's Coordinator is still running. Choose Coordinator in Coordination to keep it as the project's Coordinator, or end it first"
+            } else {
+                "The project's Coordinator must end before this change"
+            };
+            return Err(err(WorkOutlineErrorCode::OperationConflict, message));
+        }
+        // A project's Coordinator reports to no role, so an item Coordinator
+        // that reports to one cannot become it.
+        if wants_coordinator && !was_project {
+            let reports_up = self
+                .standing_role(StandingRoleKind::Coordinator, item_id)
+                .and_then(|role| role.current_chat_id)
+                .and_then(|chat| self.chat(&chat).ok().flatten())
+                .is_some_and(|chat| chat.parent_chat_id.is_some());
+            if reports_up {
+                return Err(err(
+                    WorkOutlineErrorCode::OperationConflict,
+                    "This item's Coordinator reports to a role above it, and a project's Coordinator reports to none. End it first, then start the project's Coordinator",
+                ));
+            }
+        }
+        let manager = self.standing_role(StandingRoleKind::Manager, item_id);
+        if is_project && matches!(
+            coordination.unwrap_or_else(|| ProjectCoordination::infer(manager.as_ref())),
+            ProjectCoordination::Manager { .. }
+        ) {
+            return Ok(());
+        }
+        if self.role_is_held(StandingRoleKind::Manager, item_id) {
+            let message = if is_project && !was_project {
+                "This item's Manager is still running. Choose Manager in Coordination to keep it, or end it first"
+            } else {
+                "The project's Manager must end before this change"
+            };
+            return Err(err(WorkOutlineErrorCode::OperationConflict, message));
+        }
+        Ok(())
+    }
+
+    /// A role's slot is taken by a holder, a role not yet idle, or a
+    /// first-start chat that reserved it.
+    fn role_is_held(&self, kind: mast_proto::StandingRoleKind, item_id: &str) -> bool {
+        self.standing_role(kind, item_id).is_some_and(|role| {
+            role.current_chat_id.is_some() || role.state != mast_proto::StandingRoleState::Idle
+        }) || self.read_kind::<crate::workspace::RawChat>(KIND_CHATS).into_iter().any(|raw| {
+            let chat = mast_proto::Chat::from(raw);
+            !chat.archived && chat.is_provisional_for(kind, item_id)
+        })
+    }
+
+    pub fn validate_project_coordination(&self, item_id: &str, mode: mast_proto::ProjectCoordination) -> Result<(), WorkOutlineError> {
+        let item = self.live_item(item_id)?;
+        if !item.is_project || item.archived() {
+            return Err(invalid("Select a live project"));
+        }
+        self.require_coordination_owner(&item.space_id)?;
+        if item.coordination != Some(mode) {
+            self.check_project_coordination_change(item_id, true, Some(mode))?;
+        }
+        Ok(())
+    }
+
+    /// Manager launches on old clients may still omit the setting. Explicit
+    /// Off and Coordinator always prevent adoption and first starts.
+    pub fn check_project_manager_start(&self, item_id: &str) -> Outcome<()> {
+        let item = self.live_item(item_id)?;
+        if !item.is_project {
+            return Err(invalid("Only a project can have a Manager"));
+        }
+        self.check_project_manager_adoption(item_id)
+    }
+
+    pub(super) fn check_project_manager_adoption(&self, item_id: &str) -> Outcome<()> {
+        let item = self.live_item(item_id)?;
+        if matches!(
+            item.coordination,
+            Some(mast_proto::ProjectCoordination::Off | mast_proto::ProjectCoordination::Coordinator)
+        ) {
+            return Err(invalid("The project is not configured for a Manager"));
+        }
+        Ok(())
+    }
+    /// A Coordinator on a project only when the project's coordination is
+    /// Coordinator; on any other item it is an item role (checked at launch).
+    pub(super) fn check_project_coordinator_adoption(&self, item_id: &str) -> Outcome<()> {
+        let item = self.live_item(item_id)?;
+        if item.is_project && item.coordination != Some(mast_proto::ProjectCoordination::Coordinator) {
+            return Err(invalid("The project is not configured for a Coordinator"));
+        }
+        Ok(())
+    }
     // ── reads ───────────────────────────────────────────────────────────────
 
     /// Clone everything the materializer needs (call under the registry lock,
@@ -424,6 +543,7 @@ impl RegistryDoc {
             chat_execution_bindings,
             execution_space,
             standing_roles: self.standing_roles(),
+            skip_bulk_confirmation: self.standing_role_bulk_skips(),
             space_live: self.row_state(KIND_SPACES, space_id) == RowState::Live,
             synced,
             items: self.overlay_rows(KIND_WORK_ITEMS),
@@ -916,6 +1036,20 @@ impl RegistryDoc {
             WorkOutlineMutation::UpdateWorkItem(p) => {
                 self.update_work_item(p, actor, now_ms).map(|_| empty)
             }
+            WorkOutlineMutation::SetProjectCoordination(p) => {
+                self.update_work_item(
+                    &UpdateWorkItemParams {
+                        work_item_id: p.work_item_id.clone(),
+                        changes: WorkItemChanges {
+                            coordination: Some(p.coordination),
+                            ..Default::default()
+                        },
+                        operation_id: p.operation_id.clone(),
+                    },
+                    actor,
+                    now_ms,
+                ).map(|_| empty)
+            }
             WorkOutlineMutation::MoveWorkItem(p) => self.move_work_item(p, now_ms).map(|_| empty),
             WorkOutlineMutation::SetQueuePosition(p) => {
                 self.set_queue_position(p, now_ms).map(|_| empty)
@@ -1405,6 +1539,35 @@ impl RegistryDoc {
             ));
         }
         let becomes_project = p.changes.is_project.unwrap_or(item.is_project);
+        if p.changes.coordination.is_some()
+            || (item.is_project && !becomes_project && item.coordination.is_some())
+        {
+            self.require_coordination_owner(&item.space_id)?;
+        }
+        if p.changes.coordination.is_some() && !becomes_project {
+            return Err(invalid("Coordination needs the item to be a project"));
+        }
+        if (p.changes.coordination.is_some() || (!becomes_project && item.coordination.is_some()))
+            && actor.kind != WorkOutlineActorKind::User
+        {
+            return Err(WorkOutlineError::unauthorized(
+                "Changing project coordination requires the user's approval",
+            ));
+        }
+        if p.changes.coordination.is_some() && item.archived() {
+            return Err(err(WorkOutlineErrorCode::Archived, "Restore the project before setting coordination"));
+        }
+        let coordination = if becomes_project {
+            p.changes.coordination.or(item.coordination)
+        } else {
+            None
+        };
+        if item.is_project != becomes_project || item.coordination != coordination {
+            self.check_project_coordination_change(&item.id, becomes_project, coordination)?;
+            if item.coordination != coordination {
+                set.insert("coordination".to_owned(), json!(coordination));
+            }
+        }
         let mut queue_clears: Vec<String> = Vec::new();
         if let Some(is_project) = p.changes.is_project
             && item.is_project != is_project

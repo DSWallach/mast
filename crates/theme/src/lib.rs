@@ -341,6 +341,57 @@ impl AccentPreset {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum OutlineColor {
+    #[default]
+    ThemeDefault,
+    Off,
+    Preset(AccentPreset),
+    Custom { light: Color, dark: Color },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RoleColors {
+    pub highlight: OutlineColor,
+    pub border: OutlineColor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RoleColorKey {
+    Pinned,
+    ProjectManager,
+    /// An item's Lead role. Settings written before the rename used
+    /// `itemManager`; it still reads as Lead.
+    #[serde(alias = "itemManager")]
+    Lead,
+    Coordinator,
+    SpaceManager,
+    MastManager,
+    Verifier,
+    Reviewer,
+    /// Worker rows stay plain unless the Worker colour is turned on.
+    Worker,
+}
+
+impl RoleColorKey {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pinned => "Pinned",
+            Self::ProjectManager => "Manager",
+            Self::Lead => "Lead",
+            Self::Coordinator => "Coordinator",
+            Self::SpaceManager => "Space Manager",
+            Self::MastManager => "Mast Manager",
+            Self::Verifier => "Verifier",
+            Self::Reviewer => "Reviewer",
+            Self::Worker => "Worker",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum AccentSelection {
     #[default]
     ThemeDefault,

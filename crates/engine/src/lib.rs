@@ -22,7 +22,11 @@ pub mod analytics;
 pub mod approval_commands;
 pub mod archivable;
 pub mod human_only;
-pub mod lead_role;
+pub mod coordination_tier;
+/// The old name of [`coordination_tier`], kept for one release.
+pub mod lead_role {
+    pub use crate::coordination_tier::*;
+}
 pub mod path_leases;
 pub mod peer_git;
 pub mod peer_call;
@@ -86,8 +90,10 @@ pub mod quota_costs;
 pub mod quota_probes;
 mod quota_override;
 pub mod quota_settings;
+pub mod space_manager;
 pub mod permission_rules;
 pub mod personal_assistant;
+pub mod mast_manager_authority;
 pub mod pr_chat_links;
 pub mod pr_dash;
 mod external_runs;
@@ -581,6 +587,7 @@ impl EngineCore {
         // drains, and a recovered Assistant turn must see its designation.
         sessions.agent_tokens().admin().set_store(data_dir.join("admin-grants.json"));
         sessions.agent_tokens().personal_assistant().set_store(data_dir.join("personal-assistant.json"));
+        sessions.agent_tokens().personal_assistant().reconcile_start(&workspace);
         sessions.agent_tokens().pending_handoffs.open(data_dir.join("pending-role-handoffs.json"))?;
         workspace.open_approval_proposals(data_dir.join("approval-proposals.json"));
         doc_host.set_sessions(sessions.clone());
