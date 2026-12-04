@@ -97,7 +97,8 @@ fn rig(items: usize, approved: usize, pending: usize) -> Rig {
                 kind: DirectiveKind::Decision,
                 topic: format!("topic.{i}"),
                 text: format!("Directive {i}: builds run on desktop slot {} with the gate passing and the target on /mnt", i % 5),
-                source: None,
+                source: (who.kind == WorkOutlineActorKind::System)
+                    .then(|| mast_proto::directives::DirectiveSource::Import { locator: format!("probe:{i}") }),
                 supersedes: Vec::new(),
                 expires_when: None,
                 rationale: None,
