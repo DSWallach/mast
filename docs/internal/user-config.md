@@ -335,6 +335,14 @@ chat is no longer running (archived, failed, or idle after its turn) with
 clauses left is closed the same way, and the click launches a new run. The chat id is derived from the launch operation id and registered
 before the launch, so its first tool list is already its catalog: the
 `AgentsImport` role sees only `import_propose`, and no other role sees it.
+Its native tools are restricted too: every run of a registered worker is
+read-only at dispatch (`DocHost::restrict_manager_request`, as for a
+Manager), whatever its stored config. Claude Code then denies Bash and the
+file-writing tools. Codex cannot switch its shell off, so it keeps a shell
+but runs it in Codex's read-only sandbox, where commands cannot write; the
+worker can still read files. A harness with no read-only mode (the ACP
+agents, Antigravity included, and Cursor) refuses the run rather than run
+it wider, so the import needs Claude Code or Codex.
 `import_propose {path, startLine, endLine, contentHash, target,
 directiveKind?, text}` (routed to the engine by `is_engine_agent_tool`)
 rescans, requires that clause to exist now at those

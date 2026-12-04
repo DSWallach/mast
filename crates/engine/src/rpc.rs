@@ -870,6 +870,7 @@ impl EngineRpc {
             crate::repos::home_dir(),
         ));
         agent_tools.set_agents_import(agents_import.clone());
+        doc_host.set_agents_import(agents_import.clone());
         let quota = crate::quota_probes::QuotaService::shared(&workspace.store_root());
         crate::quota_probes::wire_launch_quota(
             &quota,
