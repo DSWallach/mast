@@ -151,8 +151,11 @@ impl OutlineView {
                     .border_color(theme.accent.opacity(0.6))
             })
             .hover(|el| el.bg(theme.element_hover))
+            // D-68: a placeholder (no live holder) carries no stripe.
             .children(
-                crate::components::role_accent_strip(colour, theme)
+                row.is_live()
+                    .then(|| crate::components::role_accent_strip(colour, theme))
+                    .flatten()
                     .map(|strip| strip.debug_selector(|| "outline-rail-space-manager".into())),
             )
             .child(

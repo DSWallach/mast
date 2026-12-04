@@ -2736,64 +2736,114 @@ fn outline_renders_compact_rows_with_stable_selectors(cx: &mut gpui::TestAppCont
     );
 }
 
-/// D-72: the role stripe sits at the row's indent (just left of its content,
-/// after the guide arm), not at the rail edge, at every depth and in every
-/// layout; hover and selection fills stay full width. The Worker colour is
-/// on, so the fixture's Worker chat rows draw a stripe.
+/// D-68/D-72 on named rows: a stripe on the plain item (theme accent, the
+/// Worker colour off), the Lead, a role-less leaf and the selected row, at the
+/// row indent with an absolute x per layout; none on the project header or
+/// its vacant Manager slot. Carets keep 2 px clear of the stripe.
 #[gpui::test]
 fn role_stripes_sit_at_the_row_indent_in_every_layout(cx: &mut gpui::TestAppContext) {
-    use crate::components::{
-        ROLE_STRIPE_WIDTH, outline_role_stripe_geometry, outline_role_stripe_x,
-    };
-    use crate::work_outline::outline_view::OutlineView;
+    use crate::components::{ROLE_STRIPE_WIDTH, outline_role_stripe_geometry};
+    use crate::ui_style::UiLayout;
+    use crate::work_outline::model::{OutlineRowKind, RowRole};
     let dir = tempfile::tempdir().unwrap();
     let (overview, _state, vcx) = outline_overview(cx, dir.path());
-    overview.update(vcx, |o, cx| o.set_mode(OverviewMode::Outline, cx));
-    for layout in crate::ui_style::UiLayout::ALL.iter().copied() {
+    // Launch is a project whose Manager's chat is gone: a project header
+    // over a vacant Manager slot. API › Auth has a live Lead.
+    let mut snapshot = crate::work_outline::store::fixture_snapshot("s1");
+    snapshot.items.iter_mut().find(|item| item.id == LAUNCH).unwrap().is_project = true;
+    for (role, scope, chat) in [
+        (mast_proto::StandingRoleKind::Manager, LAUNCH, "chat-gone"),
+        (mast_proto::StandingRoleKind::Lead, API_AUTH, CHAT_AUTH),
+    ] {
+        snapshot.standing_roles.push(mast_proto::StandingRole {
+            id: mast_proto::standing_role_id(role, scope),
+            role,
+            scope_item_id: scope.into(),
+            current_chat_id: Some(chat.into()),
+            chain: vec![chat.into()],
+            fallback_chain: Vec::new(),
+            state: mast_proto::StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+            disabled_at_ms: None,
+        });
+    }
+    overview.update(vcx, |o, cx| {
+        o.set_outline_loads(fixture_loads(Some(snapshot)), cx);
+        o.set_mode(OverviewMode::Outline, cx);
+    });
+    draw(vcx);
+    let project = row_key::item("s1", LAUNCH);
+    let api = row_key::item("s1", API);
+    let plain = row_key::item("s1", HOUSEKEEPING);
+    let (vacant, lead) = overview.read_with(vcx, |o, cx| {
+        let rows = &o.outline.read(cx).model().rows;
+        let vacant = rows
+            .iter()
+            .find(|row| matches!(&row.kind, OutlineRowKind::Role(role) if role.item_id == LAUNCH))
+            .expect("the vacant Manager slot renders")
+            .key
+            .clone();
+        let lead = rows
+            .iter()
+            .find(|row| row.row_role() == Some(RowRole::Lead))
+            .expect("the Lead renders")
+            .key
+            .clone();
+        (vacant, lead)
+    });
+    overview.update(vcx, |o, cx| o.outline.update(cx, |outline, cx| outline.select(&api, cx)));
+    // (base, step) of the stripe x from the row's left edge, per layout.
+    let expected_x = |layout: UiLayout, depth: u16| -> f32 {
+        let (base, step) = match layout {
+            UiLayout::Compact => (3.0, 14.0),
+            UiLayout::Minimal | UiLayout::Guided => (4.0, 14.0),
+        };
+        base + step * f32::from(depth)
+    };
+    for layout in UiLayout::ALL.iter().copied() {
         vcx.update(|_, cx| {
-            let style =
-                crate::ui_style::UiStyle::resolve(crate::ui_style::UiStyleId::Default, layout);
-            cx.set_global(Theme::default().with_ui_style(style).with_worker_colour(true));
+            let style = crate::ui_style::UiStyle::resolve(crate::ui_style::UiStyleId::Default, layout);
+            cx.set_global(Theme::default().with_ui_style(style));
         });
         draw(vcx);
         let (_, inset) = outline_role_stripe_geometry(layout);
-        let rows: Vec<(String, u16)> = overview.read_with(vcx, |o, cx| {
-            o.outline
-                .read(cx)
-                .model()
-                .rows
-                .iter()
-                .map(|row| (row.key.clone(), row.depth))
-                .collect()
-        });
+        let depth_of = |vcx: &mut gpui::VisualTestContext, key: &str| -> u16 {
+            overview.read_with(vcx, |o, cx| {
+                o.outline.read(cx).model().rows.iter().find(|row| row.key == key).unwrap().depth
+            })
+        };
+        for key in [&project, &vacant] {
+            assert!(
+                row_bounds(vcx, format!("outline-row-{key}")).is_some(),
+                "{layout:?} {key} renders"
+            );
+            assert!(
+                row_bounds(vcx, format!("outline-role-stripe-{key}")).is_none(),
+                "{layout:?} {key}: no stripe"
+            );
+        }
         let mut border = None;
-        let mut depths = std::collections::BTreeSet::new();
-        for (key, depth) in rows {
-            let Some(stripe) = row_bounds(vcx, format!("outline-role-stripe-{key}")) else {
-                continue;
-            };
+        for key in [&api, &lead, &plain] {
+            let depth = depth_of(vcx, key);
             let row = row_bounds(vcx, format!("outline-row-{key}")).unwrap();
-            let left = outline_role_stripe_x(OutlineView::indent(depth), layout);
+            let stripe = row_bounds(vcx, format!("outline-role-stripe-{key}"))
+                .unwrap_or_else(|| panic!("{layout:?} {key}: a stripe"));
             // Measured from the row's outer edge; its 1 px border may offset
             // absolute children, the same for every row.
-            let offset = f32::from(stripe.origin.x - row.origin.x) - left;
-            assert!(offset == 0.0 || offset == 1.0, "{layout:?} {key}: {offset}");
+            let offset = f32::from(stripe.origin.x - row.origin.x) - expected_x(layout, depth);
+            assert!(offset == 0.0 || offset == 1.0, "{layout:?} {key} depth {depth}: {offset}");
             assert_eq!(*border.get_or_insert(offset), offset, "{layout:?} {key}");
             assert_eq!(f32::from(stripe.size.width), ROLE_STRIPE_WIDTH);
-            assert_eq!(
-                f32::from(stripe.origin.y - row.origin.y) - offset,
-                inset,
-                "{layout:?} {key} inset"
-            );
-            // At least 2 px clear between the stripe and the caret (a 10 px
-            // icon centred in the 14 px disclosure box); leaf rows have none.
-            if let Some(caret) = row_bounds(vcx, format!("outline-disclosure-{key}")) {
-                let clear = f32::from(caret.origin.x - stripe.origin.x - stripe.size.width) + 2.0;
-                assert!(clear >= 2.0, "{layout:?} {key}: {clear} px to the caret");
-            }
-            depths.insert(depth);
+            assert_eq!(f32::from(stripe.origin.y - row.origin.y) - offset, inset, "{layout:?} {key} inset");
         }
-        assert!(depths.len() >= 2, "{layout:?}: stripes at one depth only: {depths:?}");
+        // API is selected and kept its stripe above; the selection fill is
+        // separate. A row with children keeps 2 px between stripe and caret.
+        let stripe = row_bounds(vcx, format!("outline-role-stripe-{api}")).unwrap();
+        let caret = row_bounds(vcx, format!("outline-disclosure-{api}"))
+            .unwrap_or_else(|| panic!("{layout:?} {api}: a caret"));
+        let clear = f32::from(caret.origin.x - stripe.origin.x - stripe.size.width) + 2.0;
+        assert!(clear >= 2.0, "{layout:?} {api}: {clear} px to the caret");
     }
 }
 

@@ -39,7 +39,8 @@ pub fn outline_role_stripe_x(content_x: f32, layout: crate::ui_style::UiLayout) 
 }
 
 /// D-68: the role stripe on a chat or work-item row in the Overview rail, in
-/// the row's role colour ([`Theme::role_stripe`]). D-72: it is indented with
+/// the row's role colour ([`Theme::role_strip`], or the plain-row fallback).
+/// D-72: it is indented with
 /// the row, drawn just left of the content at `content_x`. The row must be
 /// `relative`. Only those rows may paint it (colour_rules_lint).
 pub fn outline_role_stripe(

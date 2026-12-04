@@ -194,6 +194,9 @@ pub(crate) struct ItemRow {
     /// all a pinned combined row carries when it is hoisted out of a
     /// collapsed ancestor, as the role row would have.
     pub combined_kid_keys: Vec<String>,
+    /// The item is a project: its row is a project header, which never
+    /// carries a role stripe (D-68).
+    pub is_project: bool,
 }
 
 impl ItemRow {
@@ -419,6 +422,12 @@ impl SpaceManagerRow {
         self.chat_id.is_none()
     }
 
+    /// A live holder: the role is held and its chat exists. Only then does
+    /// the Space Manager paint a stripe (D-68: none on placeholders).
+    pub(crate) fn is_live(&self) -> bool {
+        self.chat_id.is_some() && self.title.is_some()
+    }
+
     /// The sub-line's state word.
     pub(crate) fn state_label(&self) -> &'static str {
         if self.handing_off {
@@ -531,6 +540,25 @@ impl OutlineRow {
         match &self.kind {
             OutlineRowKind::Role(manager) => Some(manager),
             _ => None,
+        }
+    }
+
+    /// Whether this row may carry the D-68 role stripe at all, apart from
+    /// which colour it takes and from its label and badges: chat and
+    /// work-item rows, and live role holders. Project headers, placeholders
+    /// and vacant role slots, missing chats, notices and the unassociated
+    /// group never do. A Space row carries one only for a live Space Manager
+    /// combined with it, which the caller decides from
+    /// [`OutlineModel::space_managers`].
+    pub(crate) fn stripe_eligible(&self) -> bool {
+        match &self.kind {
+            OutlineRowKind::Item(item) => !item.is_project,
+            OutlineRowKind::Role(role) => role.chat_id.is_some() && role.title.is_some(),
+            OutlineRowKind::SpaceManager(row) => row.is_live(),
+            OutlineRowKind::Chat(chat) => !chat.dangling,
+            OutlineRowKind::Space { .. }
+            | OutlineRowKind::Unassociated { .. }
+            | OutlineRowKind::Notice { .. } => false,
         }
     }
 
@@ -1272,6 +1300,7 @@ fn item_node<'s>(
             combined_role: combined_role.map(Box::new),
             combined_chat: combined_chat.map(Box::new),
             combined_kid_keys,
+            is_project,
         }),
         children,
     })

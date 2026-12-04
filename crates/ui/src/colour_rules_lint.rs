@@ -36,7 +36,11 @@ const ROLE_COLOUR_ALLOWED: &[(&str, usize, &str)] = &[
         1,
         "Space Manager stripe on its Space row or own row",
     ),
-    ("work_outline/outline_view/role_accent.rs", 6, "role row stripe colour and label"),
+    (
+        "work_outline/outline_view/role_accent.rs",
+        7,
+        "role row stripe colour, label and plain-row stripe",
+    ),
     ("work_outline/outline_view/role_accent_tests.rs", 7, "tests of the role rows"),
     ("work_outline/outline_view/space_manager_row.rs", 2, "single-Space Space Manager entry"),
 ];

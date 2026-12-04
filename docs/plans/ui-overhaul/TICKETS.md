@@ -148,6 +148,7 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
 - **After D-70 sign-off:** redraw the Appearance Layout card previews (crates/ui/src/components/settings_parts.rs). They still draw a right pane in every layout. T3 only fixed the Compact card text.
 - **T2 review nit:** in crates/ui-driver/scenarios/reparent-chat.yaml step 7 (line 22), add `not_visible` for the row the filter hides.
 - **T1 review nit:** add a test that the bridge's `/appearance` route now returns 404.
+- **TM follow-up:** light-theme Worker vs Coordinator accent distinguishability (Manager-UI's light `worker_accent` is a green close to the Coordinator green; it shows when the Worker colour is on).
 - T5 review nits (9bf8fa3e):
   - The status bar's native Needs-you count uses the running snapshot's needs_you (awaiting, errored and tool-failed chats), not pending_native_inputs, so it can differ from the Overview pill when a chat has errored. Use the same source as the pill.
   - Remove the unread `walkthrough_rail` field beside `pane_dock` in ui_style.rs (a base merge restored it, and T9a keeps it).

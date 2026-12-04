@@ -3378,27 +3378,31 @@ impl OutlineView {
         let guides = self.guide_layer(ix, compact, theme, cx);
         let flash = self.move_flash_overlay(&key, theme);
         // D-68/D-72: the rail is the row's role colour (or the pinned
-        // accent), drawn as the indented stripe just left of the content.
-        // A Space row carries the Space Manager's stripe when the role is
-        // combined with it; the role's own row does when it is not.
+        // accent), drawn as the indented stripe just left of the content,
+        // on selected rows too. Whether a row carries one at all is decided
+        // apart from its label and badges (`stripe_eligible`). A Space row
+        // carries the Space Manager's stripe only for a live holder combined
+        // with it; the role's own row does when it is not.
         let space_manager_rail = match &row.kind {
             OutlineRowKind::Space { space_id, .. }
-                if self.model.space_managers.contains_key(space_id) =>
+                if self.model.space_managers.get(space_id).is_some_and(|sm| sm.is_live()) =>
             {
                 Some("space-manager")
             }
-            OutlineRowKind::SpaceManager(_) => Some("space-manager"),
+            OutlineRowKind::SpaceManager(sm) if sm.is_live() => Some("space-manager"),
             _ => None,
         };
         let stripe = space_manager_rail
             .map(|name| (name, theme.role_strip(mast_theme::RoleColorKey::SpaceManager)))
             .or_else(|| {
-                paint.rail.map(|rail| {
-                    let name = paint.label.map_or("pinned", |(role, _)| role.name());
-                    (name, rail)
+                row.stripe_eligible().then(|| match paint.rail {
+                    Some(rail) => {
+                        (paint.label.map_or("pinned", |(role, _)| role.name()), rail)
+                    }
+                    None => ("plain", role_accent::plain_row_stripe(theme)),
                 })
             })
-            .filter(|(_, rail)| rail.a > 0.0 && !(selected || in_group))
+            .filter(|(_, rail)| rail.a > 0.0)
             .map(|(name, rail)| {
                 let rail_selector = format!("outline-rail-{}", name.to_lowercase());
                 crate::components::outline_role_stripe(

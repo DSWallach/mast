@@ -143,6 +143,7 @@ fn combined_row(role: RoleRow, holder: &str) -> OutlineRow {
         combined_role: Some(Box::new(role)),
         combined_chat: Some(Box::new(chat(holder, true))),
         combined_kid_keys: Vec::new(),
+        is_project: false,
     }))
 }
 
