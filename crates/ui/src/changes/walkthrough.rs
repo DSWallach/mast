@@ -1196,7 +1196,7 @@ impl Render for Walkthrough {
             .child(crate::components::table_parts::chip(
                 &theme,
                 pane::count_label(pane::risk_count(&self.review.steps), "risk", "risks", words),
-                Some(theme.warning),
+                pane::risk_tone(pane::risk_count(&self.review.steps), theme.warning),
             ));
         let pane_header = self.pane_header(&theme, cx);
         let sections = self.review_sections(&drafts, &theme);

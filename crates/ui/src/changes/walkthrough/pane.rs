@@ -62,6 +62,12 @@ pub(super) fn risk_count(steps: &[ReviewStep]) -> usize {
         .count()
 }
 
+/// The risk chip's colour: warning when a step is flagged, the muted chip
+/// at 0 risks.
+pub(super) fn risk_tone(count: usize, warning: gpui::Hsla) -> Option<gpui::Hsla> {
+    (count > 0).then_some(warning)
+}
+
 /// A section chip: `5 steps` with words (Guided), `5` otherwise.
 pub(super) fn count_label(count: usize, singular: &str, plural: &str, words: bool) -> String {
     if !words {
@@ -426,6 +432,13 @@ mod tests {
             step(ReviewRisk::High),
         ];
         assert_eq!(risk_count(&steps), 2);
+    }
+
+    #[test]
+    fn the_risk_chip_is_muted_at_zero_risks() {
+        let warning = gpui::hsla(0.1, 0.8, 0.5, 1.0);
+        assert_eq!(risk_tone(0, warning), None);
+        assert_eq!(risk_tone(2, warning), Some(warning));
     }
 
     #[test]
