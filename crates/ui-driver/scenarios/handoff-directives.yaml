@@ -32,10 +32,22 @@ steps:
     criterion: handoff-directives.1
     caption: Project B, Crash when a worktree is deleted, has one too.
   # 2: the diff view opens on project A's card (cards start collapsed; Review opens one).
+  # The card shows its facts once the project's directives have loaded; clicking Review before then
+  # can land where the button was before the card grew.
+  - expect:
+      visible: "#directive-card-facts-cb110fa21791f9627f49ae2ac2f60190"
+      timeout_ms: 10000
+    caption: Project A's card has loaded its directives.
   - click: "#directive-card-expand-cb110fa21791f9627f49ae2ac2f60190"
     caption: Open project A's card with Review.
-  - scroll: { at: "#directive-card-cb110fa21791f9627f49ae2ac2f60190", dy: -400 }
-    caption: Scroll down to the card's buttons; the open card is taller than the window.
+  # R13: the open card stops at its 340 px cap with Open diff pinned inside it, so no scrolling is needed.
+  - expect:
+      visible: "#directive-card-row-cb110fa21791f9627f49ae2ac2f60190-D-10"
+      bounds:
+        "#directive-card-cb110fa21791f9627f49ae2ac2f60190": { height_within: [0, 341] }
+        "#directive-card-open-diff-cb110fa21791f9627f49ae2ac2f60190": { inside: "#directive-card-cb110fa21791f9627f49ae2ac2f60190" }
+      timeout_ms: 10000
+    caption: The card is open, within its cap, with Open diff inside it.
   - click: "#directive-card-open-diff-cb110fa21791f9627f49ae2ac2f60190"
     caption: Open the diff of project A's card.
   - expect:

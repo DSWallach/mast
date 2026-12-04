@@ -770,3 +770,46 @@ fn a_notice_button_opens_the_directives_section(cx: &mut TestAppContext) {
         "Undo opens the project's Directives section"
     );
 }
+
+/// R13: an open card with many rows stops at the layout's cap (340 px,
+/// 232 px in Compact), and its buttons stay pinned inside it.
+#[gpui::test]
+fn a_long_card_stops_at_the_cap_with_open_diff_inside(cx: &mut TestAppContext) {
+    let proposals: Vec<String> = (0..24).map(|ix| format!("p{ix}")).collect();
+    let rows: Vec<Value> = proposals
+        .iter()
+        .enumerate()
+        .map(|(ix, id)| row_json(id, &format!("D-{}", 40 + ix), "proposed", 1_000 + ix as i64))
+        .collect();
+    let added = proposals.clone();
+    let many: Extra = Box::new(move |method, _| match method {
+        methods::LIST_DIRECTIVES => Some(Ok(json!({
+            "directives": rows,
+            "approvedBase": {"revisionId": "r7", "generation": 7, "approvedAt": NOW - 30 * HOUR},
+        }))),
+        methods::COMPARE_DIRECTIVE_SETS => Some(Ok(json!({
+            "baseRevisionId": "r7", "added": added, "dropped": [], "changed": [], "carried": [],
+        }))),
+        _ => None,
+    });
+    let (harness, vcx) = harness(cx, true, many);
+    for style in [crate::ui_style::UiStyle::MINIMAL, crate::ui_style::UiStyle::COMPACT, crate::ui_style::UiStyle::GUIDED] {
+        vcx.update(|_, cx| cx.set_global(Theme::default().with_ui_style(style)));
+        harness.list.update(vcx, |_, cx| cx.notify());
+        draw(vcx);
+        let cap = style.tokens.needs_card_max_h;
+        let card = vcx.debug_bounds(Box::leak(card_selector().into_boxed_str())).expect("the card is drawn");
+        let height = f32::from(card.size.height);
+        assert!((height - cap).abs() < 0.5, "{:?}: card {height} px, cap {cap} px", style.layout);
+        for button in ["open-diff", "accept-all", "accept-user", "review-later"] {
+            let bounds = vcx
+                .debug_bounds(Box::leak(card_sel(button).into_boxed_str()))
+                .unwrap_or_else(|| panic!("{:?}: {button} is drawn", style.layout));
+            assert!(
+                bounds.top() >= card.top() && bounds.bottom() <= card.bottom(),
+                "{:?}: {button} sits inside the capped card",
+                style.layout
+            );
+        }
+    }
+}

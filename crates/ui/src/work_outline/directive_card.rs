@@ -42,6 +42,8 @@ pub(super) struct CardState {
     /// "Review later" folds the card to its header; nothing is written.
     collapsed: bool,
     edit: Option<CardEdit>,
+    /// The capped card's body (R13), kept here so its offset survives frames.
+    scroll: gpui::ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -86,9 +88,10 @@ pub(super) fn render(
     let Some(card) = list.directive_cards.get(&project) else {
         return div().into_any_element();
     };
-    let (store, collapsed, editing) = (
+    let (store, collapsed, card_scroll, editing) = (
         card.store.clone(),
         card.collapsed,
+        card.scroll.clone(),
         card.edit.as_ref().map(|edit| (edit.id.clone(), edit.input.clone(), edit.error.clone())),
     );
     let info = CardInfo {
@@ -146,51 +149,59 @@ pub(super) fn render(
         source.push(format!("compares the set you approved at generation {} with the set now", base.generation));
     }
 
-    let mut card = div()
-        .debug_selector({
-            let selector = format!("directive-card-{project}");
-            move || selector
-        })
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .p(px(8.0))
-        .rounded(px(Theme::CONTROL_RADIUS))
-        .border_1()
-        .border_color(theme.border)
-        .child(
-            div()
-                .flex()
-                .items_start()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .when(guided, |el| {
-                            el.child(rows::text("Directive review \u{00b7} FYI", 10.5, theme.text_faint))
-                        })
-                        .child(
-                            rows::text(title, 13.5, theme.text)
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .debug_selector({
-                                    let selector = format!("directive-card-title-{project}");
-                                    move || selector
-                                }),
-                        )
-                        .child(rows::text(source.join(" \u{00b7} "), 10.5, theme.text_muted).debug_selector({
-                            let selector = format!("directive-card-source-{project}");
-                            move || selector
-                        })),
-                )
-                .child(rows::chips_row(&chips, &format!("-{project}"), theme).flex_none()),
-        );
+    // R13: the card stops at the layout's cap. The title and chips stay pinned
+    // above, the buttons below, and the facts and row groups scroll between.
+    let capped = crate::components::needs_card_is_capped(&card_scroll);
+    let card = crate::components::needs_card_capped(
+        div()
+            .debug_selector({
+                let selector = format!("directive-card-{project}");
+                move || selector
+            })
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(8.0))
+            .rounded(px(Theme::CONTROL_RADIUS))
+            .border_1()
+            .border_color(theme.border),
+        theme,
+    );
+    let mut body =
+        crate::components::needs_card_body(format!("directive-card-body-{project}"), &card_scroll, theme);
+    let head = crate::components::needs_card_head(theme).child(
+        div()
+            .flex()
+            .items_start()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .when(guided, |el| {
+                        el.child(rows::text("Directive review \u{00b7} FYI", 10.5, theme.text_faint))
+                    })
+                    .child(
+                        rows::text(title, 13.5, theme.text)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .debug_selector({
+                                let selector = format!("directive-card-title-{project}");
+                                move || selector
+                            }),
+                    )
+                    .child(rows::text(source.join(" \u{00b7} "), 10.5, theme.text_muted).debug_selector({
+                        let selector = format!("directive-card-source-{project}");
+                        move || selector
+                    })),
+            )
+            .child(rows::chips_row(&chips, &format!("-{project}"), theme).flex_none()),
+    );
     let agent_line = facts.agent_proposals && !compact;
     if facts.confirm.is_some() || agent_line {
-        card = card.child(
+        body = body.child(
             div()
                 .flex()
                 .flex_col()
@@ -223,7 +234,7 @@ pub(super) fn render(
     }
     match &load {
         Load::HostTooOld(note) => {
-            card = card.child(
+            body = body.child(
                 rows::text(note.clone(), 11.0, theme.text_muted)
                     .debug_selector({
                         let selector = format!("directive-card-old-host-{project}");
@@ -232,7 +243,7 @@ pub(super) fn render(
             );
         }
         Load::Failed(error) if views.is_empty() => {
-            card = card.child(
+            body = body.child(
                 rows::text(error.clone(), 11.0, theme.warning)
                     .debug_selector({
                         let selector = format!("directive-card-load-error-{project}");
@@ -241,7 +252,7 @@ pub(super) fn render(
             );
         }
         Load::Idle | Load::Loading if views.is_empty() => {
-            card = card.child(rows::text("Loading directives\u{2026}", 11.0, theme.text_faint));
+            body = body.child(rows::text("Loading directives\u{2026}", 11.0, theme.text_faint));
         }
         _ => {}
     }
@@ -250,7 +261,7 @@ pub(super) fn render(
             let project = project.clone();
             cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.set_card_collapsed(&project, false, cx))
         };
-        card = card.child(div().flex().child(footer_button(
+        let actions = crate::components::needs_card_actions(capped, theme).child(div().flex().child(footer_button(
             format!("directive-card-expand-{project}"),
             "Review",
             ButtonVariant::Secondary,
@@ -258,13 +269,13 @@ pub(super) fn render(
             theme,
             expand,
         )));
-        return outer(row, theme).child(card).into_any_element();
+        return outer(row, theme).child(card.child(head).child(body).child(actions)).into_any_element();
     }
     if diff_rows.is_empty() && matches!(load, Load::Ready) {
-        card = card.child(rows::text("No pending directive changes", 11.0, theme.text_muted));
+        body = body.child(rows::text("No pending directive changes", 11.0, theme.text_muted));
     }
     // T13 may reword this Guided explainer; the text says what the card compares and what the buttons do.
-    card = card.children(crate::components::help_card(
+    body = body.children(crate::components::help_card(
         "directive-review",
         "Directive review",
         "This compares the directives you approved at the last hand-off with the set now. Accept or Confirm keeps a row, \
@@ -278,7 +289,7 @@ pub(super) fn render(
         if in_group.is_empty() {
             continue;
         }
-        card = card.child(
+        body = body.child(
             rows::text(group.label().to_uppercase(), 10.0, group.color(theme))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .pt(px(4.0))
@@ -288,12 +299,12 @@ pub(super) fn render(
                 }),
         );
         for diff_row in in_group {
-            card = card.child(render_row(list, &project, diff_row, &views, now_ms, editing.as_ref(), theme, cx));
+            body = body.child(render_row(list, &project, diff_row, &views, now_ms, editing.as_ref(), theme, cx));
         }
     }
     for (ix, (pair, note, error)) in conflicts.iter().enumerate() {
         let (pick_project, hide_project) = (project.clone(), project.clone());
-        card = card.child(rows::conflict_block(
+        body = body.child(rows::conflict_block(
             pair,
             ix,
             &format!("directive-card-conflict-{project}"),
@@ -304,14 +315,6 @@ pub(super) fn render(
             move |this: &mut RequiredActionsList, pair, side, cx| this.card_choose(&pick_project, pair, side, cx),
             move |this: &mut RequiredActionsList, pair, cx| this.card_hide_conflict(&hide_project, &pair, cx),
         ));
-    }
-    if let Some(error) = &batch_error {
-        card = card.child(
-            rows::text(error.clone(), 11.0, theme.warning).debug_selector({
-                let selector = format!("directive-card-error-{project}");
-                move || selector
-            }),
-        );
     }
     let accept_all_label = SharedString::from(format!("Accept all ({})", all_ids.len()));
     let accept_user_label = SharedString::from(if compact {
@@ -375,7 +378,15 @@ pub(super) fn render(
                 cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.set_card_collapsed(&project, true, cx))
             },
         ));
-    outer(row, theme).child(card.child(footer)).into_any_element()
+    let actions = crate::components::needs_card_actions(capped, theme)
+        .when_some(batch_error, |el, error| {
+            el.child(rows::text(error, 11.0, theme.warning).debug_selector({
+                let selector = format!("directive-card-error-{project}");
+                move || selector
+            }))
+        })
+        .child(footer);
+    outer(row, theme).child(card.child(head).child(body).child(actions)).into_any_element()
 }
 
 /// The list's own row container, so the card sorts and selects like any row.
@@ -471,6 +482,7 @@ fn ensure(list: &mut RequiredActionsList, row: &RequiredActionRow, cx: &mut Cont
             lease,
             collapsed: !list.directive_cards_open,
             edit: None,
+            scroll: gpui::ScrollHandle::new(),
             _subscriptions: vec![observation, finished],
         },
     );
