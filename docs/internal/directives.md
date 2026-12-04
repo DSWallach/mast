@@ -152,7 +152,7 @@ system actor, so a second run writes nothing.
 | approved, confirmed or provisional (`decision`) | `ledgerVersion: 2`; when it has no lapse, `itemCompleted` for an item scope, else `at` = migration + 7 days (D-99) |
 | proposed (agent or import) | `ledgerVersion: 2`; `at` = creation + 7 days (the instant the legacy reading would have rejected it unreviewed), unless an earlier `at` is stored (D-88) |
 | `rule` or `preference` in force | `ledgerVersion: 2`, no lapse of its own; it waits for the user's choice (`migrationChoice`). An item-scoped one still lapses when its item completes (D-99) |
-| proposed `rule` or `preference` (agent or import) | as a proposed row: `at` = creation + 7 days; it waits for the user's choice, unapproved |
+| proposed `rule` or `preference` (agent or import) | `ledgerVersion: 2`, no lapse; in force at unapproved weight, it waits for the user's choice |
 | rejected, expired, superseded | nothing |
 
 A user-cited row past its 24 hours, and every legacy rule, gets `seen
@@ -165,9 +165,11 @@ of force.
 A v2 `rule` or `preference` that is in force reads `migrationChoice: true` and
 `awaitsReview`. An approved one keeps approved weight and has no lapse of its
 own: a Space-root one stays in force until the user chooses, an item-scoped one
-lapses when its item completes (D-99). An agent's or an import's proposal stays
-unapproved and keeps its creation-time lapse; approving it is refused, so no
-approval ever starts a 7-day clock on a legacy kind. The card
+lapses when its item completes (D-99). An agent's or an import's proposal is in
+force at unapproved weight. The resolver suspends the lapse of every v2 legacy
+row (a stored `expiresWhen` is ignored) until the choice retires it, and
+approving one is refused, so no approval ever starts a 7-day clock on a legacy
+kind. The card
 counts it under `Legacy rules` (not `New` or `Changed`), and the review takes
 exactly one of:
 

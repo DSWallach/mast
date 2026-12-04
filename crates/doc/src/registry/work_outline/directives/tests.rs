@@ -1699,12 +1699,15 @@ fn an_agent_proposed_legacy_rule_takes_no_lapse_from_an_approval() {
     f.doc.migrate_directive_ledger(SPACE, NOW).unwrap();
     let mut doc = f.doc;
     let rule = f.proposed;
-    let lapse = Some(DirectiveExpiry::At {
-        at: record(&doc, &rule).created_at + mast_proto::directives::limits::UNREVIEWED_EXPIRY_MS,
-    });
+    let lapse = None;
     let waiting = view(&doc, &rule);
     assert!(waiting.migration_choice && !waiting.approved && waiting.awaits_review(), "{waiting:?}");
-    assert_eq!(record(&doc, &rule).expires_when, lapse, "the proposal keeps its creation-time lapse");
+    assert_eq!(waiting.weight, DirectiveWeight::Unapproved, "in force at unapproved weight");
+    assert_eq!(record(&doc, &rule).expires_when, lapse, "its lapse is suspended until the choice");
+    // Past creation + 7 days it is still in force and still waiting.
+    let created = record(&doc, &rule).created_at;
+    let late = view_at(&doc, &rule, created + mast_proto::directives::limits::UNREVIEWED_EXPIRY_MS + DAY);
+    assert!(late.in_force() && late.migration_choice && late.awaits_review(), "{late:?}");
     // Approve is refused and Accept all leaves it: no approval starts a
     // 7-day clock on a legacy kind.
     assert_eq!(
@@ -1746,4 +1749,21 @@ fn the_migration_preview_writes_nothing() {
     let after = f.doc.ledger_migration_preview(SPACE, NOW).unwrap();
     assert!(!after.wrote());
     assert_eq!(after.kept_v1, vec![f.done_item]);
+}
+
+#[test]
+fn a_waiting_legacy_rule_ignores_a_stored_lapse() {
+    // A legacy rule migrated with a creation-time `at` (an earlier build
+    // stored one) is still waiting for its choice after that instant.
+    let mut f = legacy_fixture();
+    set_kind(&mut f.doc, &f.proposed, DirectiveKind::Rule);
+    f.doc.upsert_device(&peer("dev-b", "desktop", Some(DAY), true)).unwrap();
+    f.doc.migrate_directive_ledger(SPACE, NOW).unwrap();
+    let due = record(&f.doc, &f.proposed).created_at + mast_proto::directives::limits::UNREVIEWED_EXPIRY_MS;
+    let set = BTreeMap::from([("expiresWhen".to_owned(), json!({"kind": "at", "at": due}))]);
+    f.doc.commit(vec![Planned::update(KIND_DIRECTIVES, &f.proposed, set)], &[]).unwrap();
+    assert!(matches!(record(&f.doc, &f.proposed).expires_when, Some(DirectiveExpiry::At { .. })));
+    let late = view_at(&f.doc, &f.proposed, due + DAY);
+    assert!(late.in_force() && late.migration_choice && late.awaits_review(), "{late:?}");
+    assert_eq!(late.expires_when, None);
 }
