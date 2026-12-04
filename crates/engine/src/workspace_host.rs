@@ -1107,6 +1107,17 @@ impl WorkspaceHost {
         self.mutate(|doc| doc.create_user_instruction(params, actor, now))
     }
 
+    /// Edit, reorder, archive or restore a Mast-global instruction
+    /// (`updateUserInstruction`, user only).
+    pub fn update_user_instruction(
+        &self,
+        params: &mast_proto::user_config::UpdateUserInstructionParams,
+        actor: &mast_proto::WorkOutlineActor,
+    ) -> Result<(), mast_proto::WorkOutlineError> {
+        let now = Utc::now().timestamp_millis();
+        self.mutate(|doc| doc.update_user_instruction(params, actor, now))
+    }
+
     /// Record the directive set revision a hand-off gave its successor.
     pub fn record_hand_off_directive_revision(
         &self,

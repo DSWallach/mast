@@ -12286,6 +12286,76 @@ async fn instruction_revision_manager_retry_with_mast_global_entries_first_stays
     rig.core.shutdown().await;
 }
 
+/// A Mast-global list that goes K1, K0, K1 (archive, then restore) pushes a
+/// new revision each time: the second K1 apply does not collide with the
+/// first, so the pass succeeds once and the next pass has nothing to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn instruction_revision_mast_global_archive_then_restore_pushes_once_without_conflict() {
+    let rig = rig().await;
+    let chat = launch(&rig, &params(&rig, "op-mg-k1", "launch k1")).await.expect("launch").chat_id;
+    settle(&rig, &chat).await;
+    let user = mast_proto::WorkOutlineActor {
+        kind: mast_proto::WorkOutlineActorKind::User,
+        device_id: DEVICE.into(),
+        chat_id: None,
+        message_id: None,
+    };
+    let row = rig
+        .core
+        .workspace
+        .create_user_instruction(
+            &mast_proto::user_config::CreateUserInstructionParams {
+                operation_id: "op-mg-k1-row".into(),
+                text: "Prefer small commits.".into(),
+                before_id: None,
+                source: None,
+            },
+            &user,
+        )
+        .unwrap();
+    let set_archived = |archived: bool| {
+        rig.core
+            .workspace
+            .update_user_instruction(
+                &mast_proto::user_config::UpdateUserInstructionParams {
+                    id: row.clone(),
+                    archived: Some(archived),
+                    ..Default::default()
+                },
+                &user,
+            )
+            .unwrap();
+    };
+    let mut revisions = Vec::new();
+    // K1, then K0 (archived), then K1 again (restored): one push each.
+    for (step, archived) in [("added", None), ("archived", Some(true)), ("restored", Some(false))] {
+        if let Some(archived) = archived {
+            set_archived(archived);
+        }
+        assert_eq!(rig.core.doc_host.push_mast_global_revisions_for_test(), [chat.clone()], "{step}: pushed once");
+        let carries_row = |revision_id: &str| {
+            rig.core
+                .workspace
+                .instruction_revision(revision_id)
+                .is_some_and(|revision| revision.body.entries.iter().any(|entry| entry.text == "Prefer small commits."))
+        };
+        let want = archived != Some(true);
+        wait_for(
+            || {
+                rig.core.workspace.selected_instruction_revision(&chat).is_some_and(|pin| {
+                    !revisions.contains(&pin.revision_id) && carries_row(&pin.revision_id) == want
+                })
+            },
+            "the pushed revision",
+        )
+        .await;
+        assert!(rig.core.doc_host.push_mast_global_revisions_for_test().is_empty(), "{step}: nothing left to push");
+        revisions.push(rig.core.workspace.selected_instruction_revision(&chat).unwrap().revision_id);
+    }
+    assert_ne!(revisions[0], revisions[2], "the restore applies a new revision on the K0 base");
+    rig.core.shutdown().await;
+}
+
 /// D-85: a Mast-global row arriving from another device gives a running chat a
 /// new revision through the engine's push, before the chat sends anything, and
 /// the next Turn carries it.

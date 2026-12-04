@@ -166,7 +166,10 @@ edits stay unapplied) with the current Mast-global entries, and applies it at
 the chat's next Turn through the harness's Replace strategy. The
 system-message fallback used for directive-only changes is not used for a
 Mast-global change. The revision and apply operation ids carry the Mast-global
-key, so each device mints the same ids for the same change.
+key, so each device mints the same ids for the same change. A push (no message)
+keys its apply operation by the new revision id, which covers the base, so a
+list that goes K1, K0, K1 (archive, then restore) applies a new revision each
+time instead of colliding with the first K1 apply.
 
 Delivery is pushed, not send-driven. Every engine runs `mast_global_push`: at
 startup and after each registry change (2 s debounce), when the Mast-global

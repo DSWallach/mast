@@ -8107,14 +8107,6 @@ impl DocHost {
             &format!("directive refresh {chat_id} {base_revision_id} {role:?} {key}{}", op_suffix(&global_key)),
             roles::REVISION,
         );
-        let apply_op = derive_id(
-            &format!(
-                "directive refresh apply {chat_id} {key} {}{}",
-                message_id.unwrap_or("next turn"),
-                op_suffix(&global_key)
-            ),
-            roles::APPLICATION,
-        );
         let revision_id = workspace
             .work_outline_mutate(
                 &WorkOutlineMutation::CreateInstructionRevision(CreateInstructionRevisionParams {
@@ -8130,6 +8122,18 @@ impl DocHost {
             )
             .and_then(|reply| reply.into_revision_id())
             .map_err(|error| EngineError::Other(format!("Could not update directives: {}", error.message)))?;
+        // A send's apply is keyed by its message. A push has no message, so it
+        // is keyed by the new revision (whose id covers its base): a list
+        // that goes K1, K0, K1 applies a new revision each time instead of
+        // colliding with the first K1 apply.
+        let apply_op = derive_id(
+            &format!(
+                "directive refresh apply {chat_id} {key} {}{}",
+                message_id.map_or_else(|| format!("next turn {revision_id}"), str::to_owned),
+                op_suffix(&global_key)
+            ),
+            roles::APPLICATION,
+        );
         workspace
             .work_outline_mutate(
                 &WorkOutlineMutation::ApplyInstructionRevision(ApplyInstructionRevisionParams {
