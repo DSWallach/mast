@@ -1221,3 +1221,27 @@ fn directive_an_agents_lapse_is_its_scope_item_or_within_7_days() {
     let commit = with("user-commit", DirectiveScope::work_item(w.as_str()), DirectiveExpiry::CommitLanded { sha: "abcdef1".into() });
     assert!(apply(&mut doc, commit).is_ok());
 }
+
+#[test]
+fn directive_an_override_needs_an_at_lapse() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    let target = || DirectiveOverrides::Text { scope: DirectiveScope::space_root(), quote: "No builds on the laptop".into() };
+    let with = |op: &str, expiry: DirectiveExpiry| {
+        let mut mutation = propose_kind(op, DirectiveKind::Override, DirectiveScope::work_item(w.as_str()), Some(target()));
+        if let WorkOutlineMutation::ProposeDirective(p) = &mut mutation {
+            p.expires_when = Some(expiry);
+        }
+        mutation
+    };
+    let error = apply(&mut doc, with("o1", DirectiveExpiry::ItemCompleted { work_item_id: w.clone() })).unwrap_err();
+    assert_eq!(error.code, WorkOutlineErrorCode::Invalid);
+    assert!(error.message.contains("`at` lapse"), "{}", error.message);
+    assert!(apply(&mut doc, with("o2", DirectiveExpiry::CommitLanded { sha: "abcdef1".into() })).is_err());
+    // A dated override scoped to the item is accepted, and lapses at its time or
+    // when the item completes, whichever is first.
+    let id = directive_id(apply(&mut doc, with("o3", DirectiveExpiry::At { at: NOW + 2 * DAY })));
+    let live = view(&doc, &id);
+    assert_eq!(live.weight, DirectiveWeight::Override);
+    assert_eq!(live.expires_when, Some(DirectiveExpiry::At { at: NOW + 2 * DAY }));
+}

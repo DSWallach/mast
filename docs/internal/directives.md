@@ -22,7 +22,12 @@ refuses focus, task and override, naming the devices that block, so an older
 device never reads a v2 row with v1 semantics. Only devices seen within
 `LEDGER_GATE_RECENT_DEVICE_MS` (30 days, by `lastSeenAt`) count, plus the
 writing device itself; a device never seen or not seen for 30 days does not
-block.
+block. Why 30 days: device rows are never deleted, so without a window one
+abandoned or reinstalled device would hold focus, task and override back for
+ever; a device that comes back after a month reads v2 rows with v1 semantics
+until it updates (agent rows as proposals, user-cited rows as provisional),
+which is safe because nothing extra takes effect there. The refusal names the
+blocking devices so David can update or retire them.
 
 ## Rows
 
@@ -143,7 +148,9 @@ instead"), approving a rejected one is allowed and wins, and approving an
 already approved directive with no new text or links writes nothing. On a v2
 row, rejecting is refused once the user has marked it `seen` ("already
 reviewed; retire it instead"); `renew` needs a v2 row in force with an `at`
-lapse; `seen` is written once. `proposeDirective` refuses `rule` and
+lapse; `seen` is written once. An override must carry an `at` lapse (an
+`itemCompleted` or `commitLanded` one is refused); one scoped to a work item
+also lapses when the item completes. `proposeDirective` refuses `rule` and
 `preference`, an `override` without `overrides`, and any other kind with
 them; a non-user caller may not set an override's lapse, and may set only
 `itemCompleted` for the row's own scope item or an `at` lapse within 7 days

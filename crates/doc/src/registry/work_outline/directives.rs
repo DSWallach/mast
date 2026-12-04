@@ -449,6 +449,16 @@ impl RegistryDoc {
                 }
             }
         }
+        // An override outranks instructions only with a dated lapse; one tied
+        // to an item lapses on its completion through its scope (D-99), so
+        // the lapse it carries is always `at`.
+        if p.kind == DirectiveKind::Override
+            && p.expires_when.as_ref().is_some_and(|e| !matches!(e, DirectiveExpiry::At { .. }))
+        {
+            return Err(invalid(
+                "An override needs an `at` lapse; scope it to the work item to also lapse when the item completes",
+            ));
+        }
         if let Some(expiry) = &p.expires_when {
             match expiry {
                 DirectiveExpiry::ItemCompleted { work_item_id } => {

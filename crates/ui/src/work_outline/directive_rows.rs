@@ -302,8 +302,11 @@ pub(crate) fn facts_lines(views: &[DirectiveView], now_ms: i64, fact_at: Option<
             model::date_label(at)
         ));
     }
-    if !parts.proposed.is_empty() {
+    if parts.proposed.iter().any(|view| view.status == mast_proto::directives::DirectiveStatus::Proposed) {
         lines.push("Agent proposals are not in force until accepted".to_owned());
+    }
+    if parts.proposed.iter().any(|view| view.unapproved()) {
+        lines.push("Agent directives apply at lower weight until accepted".to_owned());
     }
     lines
 }
