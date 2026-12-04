@@ -186,21 +186,7 @@ pub(crate) fn accept_chunks(ids: &[String]) -> Vec<ReviewChunk> {
         .collect()
 }
 
-/// The operation id of the follow-on `RecordDirectiveSetRevision`: the set's
-/// hash and the base it was taken against, so a set that goes H, H2, H writes
-/// a new revision the second time instead of replaying the first.
-pub(crate) fn approved_base_op_id(
-    project: Option<&str>,
-    current_hash: &str,
-    base: Option<&ApprovedBase>,
-) -> String {
-    let base_id = base.map_or("none", |base| base.revision_id.as_str());
-    let hash = text_hash(&format!(
-        "approved-base|{}|{current_hash}|{base_id}",
-        project.unwrap_or("")
-    ));
-    format!("approved-base:{}", &hash[..40])
-}
+pub(crate) use mast_proto::directives::approved_base_op_id;
 
 // ── row actions ─────────────────────────────────────────────────────────────
 

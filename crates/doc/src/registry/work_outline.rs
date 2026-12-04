@@ -1270,7 +1270,11 @@ impl RegistryDoc {
                 })
             }
             WorkOutlineMutation::ReviewDirectives(p) => {
-                self.review_directives(p, actor, now_ms).map(|_| empty)
+                let base = self.review_directives(p, actor, now_ms)?;
+                Ok(WorkOutlineMutateReply {
+                    directive_set_revision_id: base,
+                    ..Default::default()
+                })
             }
             WorkOutlineMutation::RecordDirectiveCopy(p) => {
                 let id = self.record_directive_copy(p, actor, now_ms)?;

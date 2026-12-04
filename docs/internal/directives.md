@@ -815,3 +815,19 @@ of the latest revision (by generation) of the requested project (the request's
 set. Hand-offs record revisions with `approved: false`, and only the user
 records an approved one, so this is the base the diff view and the hand-off
 dialog compare against. It is absent on an older host or before any approval.
+
+A review that leaves the project's set with nothing awaiting review records
+that set as the approved base in its own commit (D-118 F4), with the operation
+id `approved_base_op_id(project, hash, base)` the UI used for its follow-up
+`recordDirectiveSetRevision`, and returns the revision's id as
+`directiveSetRevisionId`. It writes nothing when the set already equals the
+approved base, is empty with no base, or holds more than 60 rows.
+
+### `ReviewDirectivesReply.state`
+
+`reviewDirectives` answers with the mutation reply plus `state`: the
+project's `listDirectives` (status `all`, with orphan marks and conflict
+pairs) and `getDirectiveSet` replies read after the commit (D-118 F3). The UI
+applies them at once and reads only `compareDirectiveSets` when a diff surface
+is open. A host without the field gets the old path: reload, then the UI's
+follow-up approved-base write.

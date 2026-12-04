@@ -31,13 +31,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mast_proto::directives::{
-    CopyRetirement, DirectiveAcceptScope, DirectiveCopy, DirectiveCopyKind,
+    ApprovedBase, CopyRetirement, DirectiveAcceptScope, DirectiveCopy, DirectiveCopyKind,
     DirectiveDecisionAction, DirectiveExpiry, DirectiveKind, DirectiveOverrides, DirectiveRecord,
     DirectiveScope, DirectiveScopeKind,
     DirectiveSetRevision, DirectiveSource, DirectiveView,
     DismissDirectiveCopyParams, ExpireDirectiveParams, ProposeDirectiveParams,
     RecordDirectiveCopyParams, RecordDirectiveSetRevisionParams, RetireDirectiveCopyParams,
-    LEDGER_VERSION_2, RetirementOutcome, ReviewDirectivesParams, current_entries, default_lapse, effective_expiry,
+    LEDGER_VERSION_2, RetirementOutcome, ReviewDirectivesParams, approved_base_op_id, current_entries, default_lapse, effective_expiry,
     in_project_set, label_for, renewed_lapse,
     limits as dlimits, resolution_window, resolve_directives, retire_target, roles as droles, set_hash,
     supersedes_cycle,
@@ -115,6 +115,39 @@ fn field<T: DeserializeOwned>(row: &RegistryRow, key: &str) -> Option<T> {
 
 /// One `directives` row, every field decoded on its own (an unreadable
 /// field degrades to its default instead of dropping the row).
+/// A directive set revision row's fields (`recordDirectiveSetRevision`, and
+/// the approved base a review records). `p.approved` must already be checked
+/// against the actor.
+fn set_revision_fields(
+    p: &RecordDirectiveSetRevisionParams,
+    entries: &[mast_proto::directives::DirectiveRevEntry],
+    generation: u32,
+    actor: &WorkOutlineActor,
+    now_ms: i64,
+) -> BTreeMap<String, Value> {
+    let mut set = BTreeMap::from([
+        ("spaceId".to_owned(), json!(p.space_id)),
+        ("generation".to_owned(), json!(generation)),
+        ("hash".to_owned(), json!(set_hash(entries))),
+        ("entries".to_owned(), serde_json::to_value(entries).unwrap_or(Value::Null)),
+        ("createdBy".to_owned(), actor_row_value(actor)),
+        ("createdAt".to_owned(), json!(now_ms)),
+        ("inputsHash".to_owned(), json!(inputs_hash(p))),
+        ("v".to_owned(), json!(WORK_OUTLINE_ROW_VERSION)),
+    ]);
+    if let Some(project) = &p.project_item_id {
+        set.insert("projectItemId".to_owned(), json!(project));
+    }
+    if let Some(chat) = &p.holder_chat_id {
+        set.insert("holderChatId".to_owned(), json!(chat));
+    }
+    if p.approved {
+        set.insert("approvedBy".to_owned(), actor_row_value(actor));
+        set.insert("approvedAt".to_owned(), json!(now_ms));
+    }
+    set
+}
+
 fn decode_directive(row: &RegistryRow) -> Option<DirectiveRecord> {
     Some(DirectiveRecord {
         id: row.id.clone(),
@@ -808,13 +841,14 @@ impl RegistryDoc {
 
     /// `reviewDirectives` (user only; checked by the dispatcher). Decisions
     /// first, then `acceptAll` for the pending directives no decision names.
-    /// One batch.
+    /// One batch, which also records the project's approved base when the
+    /// review leaves nothing pending (D-118 F4); returns that revision's id.
     pub fn review_directives(
         &mut self,
         p: &ReviewDirectivesParams,
         actor: &WorkOutlineActor,
         now_ms: i64,
-    ) -> Outcome<()> {
+    ) -> Outcome<Option<String>> {
         check_operation_id(&p.operation_id)?;
         self.require_space(&p.space_id)?;
         if p.decisions.len() > dlimits::MAX_DECISIONS {
@@ -1074,6 +1108,13 @@ impl RegistryDoc {
                 }
             }
         }
+        let base = if plan.is_empty() {
+            None
+        } else {
+            self.approved_base_write(&p.space_id, p.project_item_id.as_deref(), &plan, actor, now_ms)
+        };
+        let base_id = base.as_ref().map(|write| write.id.clone());
+        plan.extend(base);
         match global {
             None => self.commit(plan, &[]),
             // A Mast-global instruction is user config: the review joins its
@@ -1099,6 +1140,94 @@ impl RegistryDoc {
                 )
             }
         }
+        .map(|()| base_id)
+    }
+
+    /// The set revision a review records as the project's approved base
+    /// (D-118 F4), planned into the review's own batch so the user's click
+    /// costs one commit and the UI needs no follow-up write. `None` when the
+    /// set still holds a row awaiting review, already equals the approved
+    /// base, is empty with no base, or is over the entry cap, or when this
+    /// revision was already recorded.
+    fn approved_base_write(
+        &self,
+        space_id: &str,
+        project: Option<&str>,
+        plan: &[Planned],
+        actor: &WorkOutlineActor,
+        now_ms: i64,
+    ) -> Option<Planned> {
+        if actor.kind != WorkOutlineActorKind::User {
+            return None;
+        }
+        let views = self.directive_views_after(space_id, plan, now_ms);
+        if views.iter().any(|v| in_project_set(v, project) && v.awaits_review()) {
+            return None;
+        }
+        let entries = current_entries(&views, project);
+        if entries.len() > dlimits::MAX_REVISION_ENTRIES {
+            return None;
+        }
+        let revisions: Vec<DirectiveSetRevision> = self
+            .directive_set_revisions(space_id)
+            .into_iter()
+            .filter(|r| r.project_item_id.as_deref() == project)
+            .collect();
+        let base = revisions.iter().filter(|r| r.approved_at.is_some()).max_by_key(|r| r.generation);
+        let hash = set_hash(&entries);
+        match base {
+            Some(base) if base.hash == hash => return None,
+            None if entries.is_empty() => return None,
+            _ => {}
+        }
+        let base = base.map(|base| ApprovedBase {
+            revision_id: base.id.clone(),
+            generation: base.generation,
+            approved_at: base.approved_at.unwrap_or_default(),
+        });
+        let params = RecordDirectiveSetRevisionParams {
+            space_id: space_id.to_owned(),
+            project_item_id: project.map(str::to_owned),
+            holder_chat_id: None,
+            approved: true,
+            operation_id: approved_base_op_id(project, &hash, base.as_ref()),
+        };
+        let id = derive_id(&params.operation_id, droles::SET_REVISION);
+        if self.row_state(KIND_DIRECTIVE_SET_REVISIONS, &id) != RowState::Absent {
+            return None;
+        }
+        let generation = revisions.iter().map(|r| r.generation).max().unwrap_or(0) + 1;
+        let set = set_revision_fields(&params, &entries, generation, actor, now_ms);
+        Some(Planned::upsert(KIND_DIRECTIVE_SET_REVISIONS, &id, set))
+    }
+
+    /// `space_id`'s ledger as it will read once `plan` lands, resolved
+    /// without committing it (and without the shared cache).
+    fn directive_views_after(&self, space_id: &str, plan: &[Planned], now_ms: i64) -> Vec<DirectiveView> {
+        let mut rows = self.overlay_rows(KIND_DIRECTIVES);
+        for write in plan.iter().filter(|w| w.kind == KIND_DIRECTIVES) {
+            let at = rows.iter().position(|row| row.id == write.id);
+            match (write.op, at) {
+                (OpKind::Delete, Some(at)) => {
+                    rows.remove(at);
+                }
+                (OpKind::Delete, None) | (OpKind::Update, None) => {}
+                (_, Some(at)) => rows[at].fields.extend(write.set.clone().unwrap_or_default()),
+                (OpKind::Upsert, None) => rows.push(RegistryRow {
+                    kind: KIND_DIRECTIVES.to_owned(),
+                    id: write.id.clone(),
+                    seq: 0,
+                    deleted: false,
+                    del_hlc: None,
+                    fields: write.set.clone().unwrap_or_default(),
+                    clocks: BTreeMap::new(),
+                }),
+            }
+        }
+        let records: Vec<DirectiveRecord> =
+            rows.iter().filter_map(decode_directive).filter(|r| r.space_id == space_id).collect();
+        let copies = self.directive_copies(space_id);
+        resolve_directives(&records, &copies, &self.completed_work_items(space_id), now_ms)
     }
 
     /// `recordDirectiveCopy`.
@@ -1183,29 +1312,10 @@ impl RegistryDoc {
             .max()
             .unwrap_or(0)
             + 1;
-        let mut set = BTreeMap::from([
-            ("spaceId".to_owned(), json!(p.space_id)),
-            ("generation".to_owned(), json!(generation)),
-            ("hash".to_owned(), json!(set_hash(&entries))),
-            ("entries".to_owned(), serde_json::to_value(&entries).unwrap_or(Value::Null)),
-            ("createdBy".to_owned(), actor_row_value(actor)),
-            ("createdAt".to_owned(), json!(now_ms)),
-            ("inputsHash".to_owned(), json!(hash)),
-            ("v".to_owned(), json!(WORK_OUTLINE_ROW_VERSION)),
-        ]);
-        if let Some(project) = &p.project_item_id {
-            set.insert("projectItemId".to_owned(), json!(project));
+        if p.approved && actor.kind != WorkOutlineActorKind::User {
+            return Err(unauthorized("Only the user can approve a directive set"));
         }
-        if let Some(chat) = &p.holder_chat_id {
-            set.insert("holderChatId".to_owned(), json!(chat));
-        }
-        if p.approved {
-            if actor.kind != WorkOutlineActorKind::User {
-                return Err(unauthorized("Only the user can approve a directive set"));
-            }
-            set.insert("approvedBy".to_owned(), actor_row_value(actor));
-            set.insert("approvedAt".to_owned(), json!(now_ms));
-        }
+        let set = set_revision_fields(p, &entries, generation, actor, now_ms);
         self.commit(vec![Planned::upsert(KIND_DIRECTIVE_SET_REVISIONS, &id, set)], &[])?;
         Ok(id)
     }

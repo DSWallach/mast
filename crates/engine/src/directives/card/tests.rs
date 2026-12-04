@@ -1050,6 +1050,73 @@ async fn a_review_closes_the_card_in_the_same_call_with_one_commit_and_one_resol
     assert!(views.iter().all(|view| view.approved), "every pending row was accepted");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_review_that_leaves_nothing_pending_records_the_approved_base_in_its_commit() {
+    let rig = Rig::new();
+    for i in 0..3 {
+        rig.propose(&format!("op-{i}"), &format!("Proposal number {i}"), None);
+    }
+    assert_eq!(rig.pass().created, 1);
+    let service = crate::work_outline::WorkOutlineService::new(rig.host.clone());
+    let project = Some(rig.project.as_str());
+    assert!(super::super::ledger::approved_base(&rig.host, SPACE, project).is_none());
+    let params = ReviewDirectivesParams {
+        space_id: SPACE.into(),
+        project_item_id: Some(rig.project.clone()),
+        review_id: None,
+        decisions: Vec::new(),
+        accept_all: Some(mast_proto::directives::DirectiveAcceptScope::All),
+        operation_id: "rv-all".into(),
+    };
+    let generation = rig.host.registry_generation();
+
+    let (reply, report) = review_and_reconcile(&service, &rig.host, &params, now()).unwrap();
+
+    assert_eq!(report.resolved, 1);
+    // The base rides the review's commit (F4): still one commit for the
+    // review and one for the card.
+    assert_eq!(rig.host.registry_generation() - generation, 2);
+    let base = super::super::ledger::approved_base(&rig.host, SPACE, project).expect("the approved base");
+    assert_eq!(reply.directive_set_revision_id.as_deref(), Some(base.revision_id.as_str()));
+    let revisions = rig.host.directive_set_revisions(SPACE);
+    let recorded = revisions.iter().find(|r| r.id == base.revision_id).unwrap();
+    let current = mast_proto::directives::current_entries(&rig.host.directive_views(SPACE, now()), project);
+    assert_eq!(recorded.hash, mast_proto::directives::set_hash(&current), "the base is the set after the review");
+    assert_eq!(recorded.entries.len(), 3);
+
+    // A replay records nothing new, and a later review with nothing to
+    // change writes no second base.
+    let (again, _) = review_and_reconcile(&service, &rig.host, &params, now()).unwrap();
+    assert_eq!(again.directive_set_revision_id, None);
+    assert_eq!(rig.host.directive_set_revisions(SPACE).len(), revisions.len());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_review_that_leaves_a_row_pending_records_no_base() {
+    let rig = Rig::new();
+    let first = rig.propose("op-1", "Use option A", None);
+    rig.propose("op-2", "Use option B", None);
+    let service = crate::work_outline::WorkOutlineService::new(rig.host.clone());
+    let params = ReviewDirectivesParams {
+        space_id: SPACE.into(),
+        project_item_id: Some(rig.project.clone()),
+        review_id: None,
+        decisions: vec![mast_proto::directives::DirectiveDecision {
+            directive_id: first,
+            action: mast_proto::directives::DirectiveDecisionAction::Approve,
+            text: None,
+            supersedes: None,
+            reason: None,
+            expires_at: None,
+        }],
+        accept_all: None,
+        operation_id: "rv-one".into(),
+    };
+    let (reply, _) = review_and_reconcile(&service, &rig.host, &params, now()).unwrap();
+    assert_eq!(reply.directive_set_revision_id, None);
+    assert!(super::super::ledger::approved_base(&rig.host, SPACE, Some(rig.project.as_str())).is_none());
+}
+
 #[test]
 fn a_legacy_rule_waiting_for_its_choice_counts_on_the_card() {
     let mut legacy = row("d1", "D-1", cited(), DirectiveStatus::Active, false, T0);

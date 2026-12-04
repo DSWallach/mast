@@ -14143,7 +14143,8 @@ async fn a_cited_supersession_applies_at_once_and_a_retry_returns_the_same_direc
     assert_eq!(list["retired"][0]["supersededBy"], json!(["D-2"]));
 
     // The user confirms the wording over RPC.
-    a.rig
+    let reviewed = a
+        .rig
         .client
         .call(
             methods::REVIEW_DIRECTIVES,
@@ -14153,6 +14154,15 @@ async fn a_cited_supersession_applies_at_once_and_a_retry_returns_the_same_direc
         .await
         .unwrap();
     assert!(directive(&a.rig, &d3).approved);
+    // D-118 F3/F4: nothing is left pending, so the review recorded the
+    // approved base in its own commit, and the reply carries the state the
+    // card would otherwise reload.
+    let base = reviewed["directiveSetRevisionId"].as_str().expect("the review recorded the approved base");
+    assert_eq!(reviewed["state"]["list"]["approvedBase"]["revisionId"], base);
+    let state_rows = reviewed["state"]["list"]["directives"].as_array().unwrap();
+    assert!(state_rows.iter().any(|d| d["id"] == d3.as_str() && d["approved"] == true), "{state_rows:?}");
+    assert_eq!(reviewed["state"]["set"]["revision"]["id"], base);
+    assert!(!reviewed["state"]["set"]["currentHash"].as_str().unwrap().is_empty());
     let listed = a
         .rig
         .client

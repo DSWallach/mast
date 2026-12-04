@@ -868,3 +868,54 @@ fn a_snapshot_value_that_changed_drops_a_failed_clicks_retry_id(cx: &mut TestApp
     rig.settle(cx);
     assert_ne!(rig.mutations("setDirectiveAutoAccept").last().unwrap()["operationId"], failed_id, "a stale id is never reused");
 }
+
+/// A host with D-118 F3 answers a review with the project's state after the
+/// commit, and records the approved base itself (F4).
+fn review_with_state() -> Extra {
+    Box::new(|method, _| {
+        (method == methods::REVIEW_DIRECTIVES).then(|| {
+            Ok(json!({
+                "directiveSetRevisionId": "r-base",
+                "state": {
+                    "list": {
+                        "directives": [row("a", "approved"), row("b", "approved")],
+                        "approvedBase": {"revisionId": "r-base", "generation": 4, "approvedAt": 9},
+                    },
+                    "set": {"current": [], "currentHash": "H2"},
+                },
+            }))
+        })
+    })
+}
+
+#[gpui::test]
+fn a_review_reply_with_the_state_needs_no_reload(cx: &mut TestAppContext) {
+    let rig = Rig::new(cx, review_with_state(), false);
+    rig.ledger.lock().unwrap().views = vec![row("a", "approved"), row("b", "provisional")];
+    let lease = rig.open(cx, false);
+    assert_eq!(rig.read(cx, |s| s.pending_count()), 1);
+    rig.calls.lock().unwrap().clear();
+    let surface = lease.id();
+    rig.store.update(cx, |store, cx| store.review_row(surface, "b".into(), decisions(&["b"]), cx));
+    rig.settle(cx);
+    let methods_called: Vec<String> = rig.calls.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+    assert_eq!(methods_called, [methods::REVIEW_DIRECTIVES], "no reload and no approved-base write");
+    assert_eq!(rig.read(cx, |s| s.pending_count()), 0);
+    assert_eq!(rig.read(cx, |s| s.approved_base().map(|b| b.revision_id.clone())).as_deref(), Some("r-base"));
+    assert_eq!(rig.read(cx, |s| s.load().clone()), Load::Ready);
+}
+
+#[gpui::test]
+fn a_review_reply_with_the_state_reads_only_the_diff_for_a_diff_surface(cx: &mut TestAppContext) {
+    let rig = Rig::new(cx, review_with_state(), false);
+    rig.ledger.lock().unwrap().views = vec![row("a", "approved"), row("b", "provisional")];
+    let lease = rig.open(cx, true);
+    rig.calls.lock().unwrap().clear();
+    let surface = lease.id();
+    rig.store.update(cx, |store, cx| store.review_row(surface, "b".into(), decisions(&["b"]), cx));
+    rig.settle(cx);
+    let methods_called: Vec<String> = rig.calls.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+    assert_eq!(methods_called, [methods::REVIEW_DIRECTIVES, methods::COMPARE_DIRECTIVE_SETS]);
+    assert_eq!(rig.calls_of(methods::COMPARE_DIRECTIVE_SETS)[0]["baseRevisionId"], "r-base");
+    assert_eq!(rig.read(cx, |s| s.pending_count()), 0);
+}

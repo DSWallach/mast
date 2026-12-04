@@ -13,7 +13,8 @@ use super::*;
 use mast_proto::directives::{
     CompareDirectiveSetsParams, DismissDirectiveCopyParams, DismissOwedUpdateParams,
     GetDirectiveSetParams, ImportDirectivesParams, ListDirectivesParams, ProposeDirectiveParams,
-    RecordDirectiveCopyParams, ReviewDirectivesParams, text_hash,
+    ListDirectivesReply, RecordDirectiveCopyParams, ReviewDirectivesParams, ReviewDirectivesReply,
+    ReviewedDirectiveState, text_hash,
 };
 
 fn failed(error: mast_proto::WorkOutlineError) -> RpcError {
@@ -25,6 +26,45 @@ fn failed(error: mast_proto::WorkOutlineError) -> RpcError {
 #[serde(rename_all = "camelCase")]
 struct DismissOwedUpdateReply {
     removed: bool,
+}
+
+/// `listDirectives`: the ledger rows, orphan marks and conflict pairs.
+fn list_directives(
+    workspace: &crate::WorkspaceHost,
+    service: &crate::work_outline::WorkOutlineService,
+    p: &ListDirectivesParams,
+    now: i64,
+) -> Result<ListDirectivesReply, mast_proto::WorkOutlineError> {
+    let mut reply = crate::directives::ledger::list(workspace, p, now)?;
+    crate::directives::ledger::mark_orphaned_copies(workspace, &mut reply.directives);
+    let instructions = service.snapshot(&p.space_id).instructions;
+    reply.conflict_pairs = crate::directives::import::conflict_pairs(&reply.directives, &instructions);
+    Ok(reply)
+}
+
+/// The reviewed project's list and current set after the review (D-118 F3);
+/// `None` when either read fails (the UI then reloads).
+fn reviewed_state(
+    workspace: &crate::WorkspaceHost,
+    service: &crate::work_outline::WorkOutlineService,
+    p: &ReviewDirectivesParams,
+    now: i64,
+) -> Option<ReviewedDirectiveState> {
+    let list = ListDirectivesParams {
+        space_id: p.space_id.clone(),
+        work_item_id: p.project_item_id.clone(),
+        status: Some("all".to_owned()),
+        topic: None,
+    };
+    let set = GetDirectiveSetParams {
+        space_id: p.space_id.clone(),
+        project_item_id: p.project_item_id.clone(),
+        revision_id: None,
+    };
+    Some(ReviewedDirectiveState {
+        list: list_directives(workspace, service, &list, now).ok()?,
+        set: crate::directives::ledger::get_set(workspace, &set, now).ok()?,
+    })
 }
 
 impl EngineRpc {
@@ -50,11 +90,7 @@ impl EngineRpc {
                 )),
                 methods::LIST_DIRECTIVES => {
                     let p: ListDirectivesParams = parse_params(params)?;
-                    let mut reply = crate::directives::ledger::list(&self.workspace, &p, now).map_err(failed)?;
-                    crate::directives::ledger::mark_orphaned_copies(&self.workspace, &mut reply.directives);
-                    let instructions = self.work_outline.snapshot(&p.space_id).instructions;
-                    reply.conflict_pairs = crate::directives::import::conflict_pairs(&reply.directives, &instructions);
-                    return RpcReply::value(&reply);
+                    return RpcReply::value(&list_directives(&self.workspace, &self.work_outline, &p, now).map_err(failed)?);
                 }
                 methods::GET_DIRECTIVE_SET => {
                     let p: GetDirectiveSetParams = parse_params(params)?;
@@ -80,10 +116,14 @@ impl EngineRpc {
                 // An Accept resolves the ledger off the registry lock first,
                 // so the mutation finds the resolve cached (D-118 F7), and
                 // the card is brought up to date in the same call (F6).
+                // The reply carries the project's state after the commit
+                // (F3), so the card needs no reload.
                 mast_proto::WorkOutlineMutation::ReviewDirectives(p) => {
-                    crate::directives::card::review_and_reconcile(&service, &workspace, p, now).map(|(reply, _)| reply)
+                    let (reply, _) = crate::directives::card::review_and_reconcile(&service, &workspace, p, now)?;
+                    Ok(ReviewDirectivesReply { reply, state: reviewed_state(&workspace, &service, p, now) })
                 }
-                _ => service.mutate(&mutation),
+                // Without a state the reply serializes as the plain mutation reply.
+                _ => service.mutate(&mutation).map(|reply| ReviewDirectivesReply { reply, state: None }),
             })
                 .await
                 .map_err(|e| RpcError::Failed(e.to_string()))?

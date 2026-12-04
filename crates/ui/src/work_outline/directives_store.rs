@@ -41,7 +41,7 @@ use mast_proto::directives::{
     DirectiveSetReply, DirectiveSetRevision, DirectiveView, DismissDirectiveCopyParams,
     DismissOwedUpdateParams, GetDirectiveSetParams, ImportDirectivesParams, ImportDirectivesReply,
     ListDirectivesParams, ListDirectivesReply, RecordDirectiveSetRevisionParams,
-    ReviewDirectivesParams, in_project_set,
+    ReviewDirectivesParams, ReviewDirectivesReply, ReviewedDirectiveState, in_project_set,
 };
 use mast_proto::work_outline::SetDirectiveAutoAcceptParams;
 use mast_proto::{
@@ -202,6 +202,14 @@ fn decode<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T,
     serde_json::from_value(value).map_err(|error| {
         WorkOutlineError::new(WorkOutlineErrorCode::Invalid, format!("malformed reply: {error}"))
     })
+}
+
+/// `reviewDirectives`'s reply; an older host's has no `state`.
+pub(crate) fn decode_review_reply(value: serde_json::Value) -> Result<ReviewDirectivesReply, WorkOutlineError> {
+    if value.is_null() {
+        return Ok(ReviewDirectivesReply::default());
+    }
+    decode(value)
 }
 
 pub(crate) fn decode_reply(value: serde_json::Value) -> Result<WorkOutlineMutateReply, WorkOutlineError> {
@@ -771,6 +779,7 @@ impl DirectivesStore {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let mut outcome = Ok(None);
+            let mut state = None;
             for chunk in chunks {
                 let params = ReviewDirectivesParams {
                     space_id: space_id.clone(),
@@ -784,12 +793,16 @@ impl DirectivesStore {
                     .call(
                         methods::REVIEW_DIRECTIVES,
                         with_target(&params, target.as_deref()),
-                        decode_reply,
+                        decode_review_reply,
                     )
                     .await;
-                if let Err(error) = reply {
-                    outcome = Err(error);
-                    break;
+                match reply {
+                    // The last chunk's state is the state after them all.
+                    Ok(reply) => state = reply.state,
+                    Err(error) => {
+                        outcome = Err(error);
+                        break;
+                    }
                 }
             }
             tracing::info!(
@@ -803,15 +816,77 @@ impl DirectivesStore {
             this.update(cx, |this, cx| {
                 let _span = tracing::info_span!("directive_review_finish", key = %key, batch).entered();
                 let _timer = crate::freeze_watchdog::ui_action("directive_review_finish");
-                this.finish(surface, key, batch.then_some(total), true, outcome, cx)
+                this.finish_review(surface, key, batch.then_some(total), outcome, state, cx)
             })
             .ok();
         })
         .detach();
     }
 
-    /// The common end of every action: free the key, take the result for the
-    /// surface that is still open, tell subscribers, and reload.
+    /// The end of a review. A host with D-118 F3 sends the project's state
+    /// after the commit: the store applies it at once, with no reload, and
+    /// records no approved base (the review recorded it, F4). An open diff
+    /// surface still reloads for its comparison. An older host sends no
+    /// state: reload and record the base as before.
+    fn finish_review(
+        &mut self,
+        surface: SurfaceId,
+        key: String,
+        batch: Option<usize>,
+        result: Result<Option<String>, WorkOutlineError>,
+        state: Option<ReviewedDirectiveState>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = state.filter(|_| result.is_ok()) else {
+            self.finish(surface, key, batch, true, result, cx);
+            return;
+        };
+        self.settle(surface, key, batch, result, cx);
+        if self.fixture {
+            return;
+        }
+        // A new load sequence: a reload still in flight is older than this
+        // state, so its result is dropped.
+        self.load_seq += 1;
+        let seq = self.load_seq;
+        let base = state.list.approved_base.as_ref().map(|base| base.revision_id.clone());
+        self.apply_load(seq, Ok(state.list), Ok(state.set), None, false, cx);
+        if self.wants_diff() {
+            self.load_diff(seq, base, cx);
+        }
+    }
+
+    /// Only the "what changed" comparison against `base`, for load `seq`
+    /// (the rows and set came with a review's reply).
+    fn load_diff(&mut self, seq: u64, base: Option<String>, cx: &mut Context<Self>) {
+        let host = self.host(cx);
+        let params = CompareDirectiveSetsParams {
+            space_id: self.space_id.clone(),
+            project_item_id: self.project.clone(),
+            base_revision_id: base,
+            target_revision_id: None,
+        };
+        let task = host.actions.call(
+            methods::COMPARE_DIRECTIVE_SETS,
+            with_target(&params, host.target.as_deref()),
+            decode::<DirectiveDiff>,
+        );
+        cx.spawn(async move |this, cx| {
+            let diff = task.await;
+            this.update(cx, |this, cx| {
+                if seq == this.applied_seq
+                    && let Ok(diff) = diff
+                {
+                    this.diff = Some(diff);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The common end of every action: [`Self::settle`], then reload.
     fn finish(
         &mut self,
         surface: SurfaceId,
@@ -821,6 +896,20 @@ impl DirectivesStore {
         result: Result<Option<String>, WorkOutlineError>,
         cx: &mut Context<Self>,
     ) {
+        let ok = self.settle(surface, key, batch, result, cx);
+        self.start_load(ok && record_base, cx);
+    }
+
+    /// Free the key, take the result for the surface that is still open, and
+    /// tell subscribers. Returns whether the action succeeded.
+    fn settle(
+        &mut self,
+        surface: SurfaceId,
+        key: String,
+        batch: Option<usize>,
+        result: Result<Option<String>, WorkOutlineError>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.in_flight.remove(&key);
         let current = self.surface_open(surface);
         let ok = result.is_ok();
@@ -838,7 +927,7 @@ impl DirectivesStore {
             }
         }
         cx.emit(DirectivesEvent::Finished { key, ok, surface });
-        self.start_load(ok && record_base, cx);
+        ok
     }
 
     /// Resolve a "Which holds?" pair: one review, or a note that the choice

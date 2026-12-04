@@ -994,6 +994,24 @@ pub fn text_hash(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
+/// The operation id of the `RecordDirectiveSetRevision` that records an
+/// approved base (D-118 F4: the review writes it; the UI follows up with it on
+/// an older host): the set's hash and the base it was taken against, so a set
+/// that goes H, H2, H writes a new revision the second time instead of
+/// replaying the first.
+pub fn approved_base_op_id(
+    project: Option<&str>,
+    current_hash: &str,
+    base: Option<&ApprovedBase>,
+) -> String {
+    let base_id = base.map_or("none", |base| base.revision_id.as_str());
+    let hash = text_hash(&format!(
+        "approved-base|{}|{current_hash}|{base_id}",
+        project.unwrap_or("")
+    ));
+    format!("approved-base:{}", &hash[..40])
+}
+
 /// Whether `text` contains `excerpt`, comparing whitespace-collapsed forms.
 pub fn contains_excerpt(text: &str, excerpt: &str) -> bool {
     let collapse = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1961,6 +1979,30 @@ pub struct DirectiveSetReply {
     pub current: Vec<DirectiveRevEntry>,
     #[serde(default)]
     pub current_hash: String,
+}
+
+/// The project's directives and set as they stand after a review's commit
+/// (D-118 F3): what the UI's reload would fetch (`listDirectives` with
+/// status `all` and `getDirectiveSet` of the current set), sent with the
+/// review's reply so the card needs no reload after its own click.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewedDirectiveState {
+    pub list: ListDirectivesReply,
+    pub set: DirectiveSetReply,
+}
+
+/// `reviewDirectives`'s reply: the mutation reply (with
+/// `directiveSetRevisionId` when the review recorded the approved base,
+/// D-118 F4), plus the post-review state. A host without the state (older
+/// than D-118 F3) leaves it out and the UI reloads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDirectivesReply {
+    #[serde(flatten)]
+    pub reply: crate::WorkOutlineMutateReply,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<ReviewedDirectiveState>,
 }
 
 /// `compareDirectiveSets`: `base` (none = the project's latest revision, or
