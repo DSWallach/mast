@@ -10,9 +10,13 @@ steps:
   - settle
   - click: "#outline-space-root-entry"
     caption: Open the Space root page.
-  # Models is open by default and sits below the window, so scroll from a section that is on screen.
+  # Models starts collapsed below the window: scroll it into view, open it, then scroll to its rows.
   - scroll: { at: "#detail-section-required-actions", dy: -1200 }
     caption: Scroll the Space root page down to its Models section.
+  - click: "#detail-section-models-toggle"
+    caption: Open Models.
+  - scroll: { at: "#detail-section-models-toggle", dy: -600 }
+    caption: Scroll to the Models rows.
   - expect:
       visible: "#models-worker-window-source"
       timeout_ms: 10000
