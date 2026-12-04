@@ -53,3 +53,14 @@ test("pair failures log only static reasons, never credentials or labels", async
    assert.deepEqual(logs,["wrong-code","invalid-label","used"]);
  } finally {server.closeAllConnections();await new Promise(r=>server.close(r));}
 });
+
+test("the removed /appearance route answers 404 to a paired device", async () => {
+  const server = createBridge({}, fakeTokens(), new PairingChallenge("fixture-code", Date.now()), undefined, fixtureAccess, fixtureAudit);
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const pair = await fetch(base + "/pair", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: "fixture-code", label: "Test device" }) });
+    const { token } = await pair.json();
+    assert.equal((await fetch(base + "/appearance", { headers: { authorization: `Bearer ${token}` } })).status, 404);
+  } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+});
