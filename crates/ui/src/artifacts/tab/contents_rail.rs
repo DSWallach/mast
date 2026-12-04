@@ -128,6 +128,9 @@ impl ArtifactTab {
                 };
                 let selector = format!("artifact-rail-comment-{}", comment.comment.id);
                 let id = comment.comment.id.clone();
+                let quote = Some(comment.comment.anchor.exact.clone())
+                    .filter(|exact| !exact.trim().is_empty())
+                    .unwrap_or_else(|| comment.comment.quote.clone());
                 out.push(
                     row(
                         selector.clone(),
@@ -140,6 +143,7 @@ impl ArtifactTab {
                     .hover(|style| style.text_color(theme.text))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.focus_comment(&id, cx);
+                        this.goto_comment_quote(&quote, cx);
                         this.focus_document(window, cx);
                     }))
                     .into_any_element(),

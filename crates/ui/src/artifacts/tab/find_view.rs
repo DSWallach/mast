@@ -654,6 +654,23 @@ impl ArtifactTab {
         cx.notify();
     }
 
+    /// A rail comment row on the Markdown surface: scroll the block that
+    /// holds the comment's quoted text to the top. The web surface scrolls
+    /// through the frame's focus script instead.
+    pub(super) fn goto_comment_quote(&mut self, quote: &str, cx: &mut Context<Self>) {
+        if self.index_surface() != Some(Surface::Markdown) {
+            return;
+        }
+        let Some(preview) = self.markdown.clone() else {
+            return;
+        };
+        preview.update(cx, |preview, cx| {
+            if let Some(ix) = preview.text_block(quote) {
+                preview.scroll_to_block(ix, cx);
+            }
+        });
+    }
+
     /// A rail question row: scroll its card to the top and focus the
     /// document there.
     pub(super) fn goto_question(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
