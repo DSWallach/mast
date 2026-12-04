@@ -552,7 +552,6 @@ impl Transcript {
                         .toggled_at
                         .is_some_and(|at| at.elapsed() < FOLD_TWEEN_WINDOW);
                 let toggle_key = key.clone();
-                let row_selector = format!("tool-row-{}", tool.part_id);
                 // Edit chips should disclose the actual change in one click.
                 // The replicated row usually carries only stats + a sidecar
                 // ref, so opening the chip starts that diff fetch immediately
@@ -575,7 +574,7 @@ impl Transcript {
                     .child(
                         div()
                             .id(key.clone())
-                            .debug_selector(move || row_selector.clone())
+                            .debug_selector(|| format!("tool-row-{}", tool.part_id))
                             .h(px(if collapses {
                                 CHIP_CARD_HEIGHT
                             } else {
@@ -606,9 +605,8 @@ impl Transcript {
                 // Invocation first (what was asked), then output/diff (what
                 // came back), separated by a small gap.
                 if open || animating {
-                    let output_selector = format!("tool-row-output-{}", tool.part_id);
                     let mut panel = div()
-                        .debug_selector(move || output_selector.clone())
+                        .debug_selector(|| format!("tool-row-output-{}", tool.part_id))
                         .flex_none()
                         .min_w_0()
                         .flex()

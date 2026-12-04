@@ -529,7 +529,6 @@ pub(super) enum SidebarGroupTarget {
     Scheduled { task: Option<String> },
 }
 
-
 fn sidebar_disclosure_header(theme: &Theme, label: SharedString, chevron: AnyElement) -> gpui::Div {
     div()
         .flex()
@@ -664,7 +663,6 @@ impl popover::ScrollRailHost for Shell {
         self.spaces_menu.get().map(|menu| menu.list_scroll.clone())
     }
 }
-
 
 /// The Remove project confirmation's body (the sidebar's and the Outline's
 /// Space-row menu share it): what goes, that it is permanent, and the

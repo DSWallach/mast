@@ -332,6 +332,12 @@ impl Shell {
                         .map(|artifact| (artifact.id.as_str(), artifact.title.as_str()))
                 }),
             ));
+            // Keep only rows that still resolve, so the rendered list, its
+            // group headers and the ↩ target always agree.
+            entries.retain(|entry| {
+                !matches!(entry, Entry::Item { .. } | Entry::Artifact(_))
+                    || self.item_or_artifact_row(entry, cx).is_some()
+            });
         }
         entries
     }
@@ -422,7 +428,7 @@ impl Shell {
                 .py(px(4.0))
                 .on_click(
                     cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                        if event.modifiers().platform {
+                        if event.modifiers().secondary() {
                             this.activate_command_in_pane(entry.clone(), window, cx)
                         } else {
                             this.activate_command(entry.clone(), window, cx)
@@ -712,7 +718,7 @@ impl Shell {
                                 .cloned()
                             {
                                 // ⌘↩ opens the entry in the right pane (R19).
-                                if event.keystroke.modifiers.platform {
+                                if event.keystroke.modifiers.secondary() {
                                     this.activate_command_in_pane(entry, window, cx);
                                 } else {
                                     this.activate_command(entry, window, cx);

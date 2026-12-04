@@ -32,5 +32,7 @@ steps:
       not_visible: "#command-group-Chats"
       text: "Walk me through the design."
       timeout_ms: 8000
+    caption: The palette closes and Design review opens.
+  - expect: { visible: "#overview-chat-panel", timeout_ms: 8000 }
     criterion: palette-open-in-pane
-    caption: The palette closes and Design review opens in the right pane.
+    caption: It opens in the Overview's right-pane chat panel, which plain ↩ never does.

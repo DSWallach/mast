@@ -3789,10 +3789,9 @@ fn chip_header_row(
             .flatten(),
         |row, count| {
             // The folded row's count (R9): one line, name · target · count.
-            let count_selector = format!("tool-row-count-{}", tool.part_id);
             row.child(
                 div()
-                    .debug_selector(move || count_selector.clone())
+                    .debug_selector(|| format!("tool-row-count-{}", tool.part_id))
                     .flex_none()
                     .ml(px(6.0))
                     .h(px(TOOL_LABEL_LINE_HEIGHT))
