@@ -350,6 +350,9 @@ pub fn foreign_instruction_change(
     if method != mast_rpc::methods::WORK_OUTLINE_MUTATE {
         return None;
     }
+    if is_mast_global_write(params) {
+        return Some(Err(MAST_GLOBAL_REFUSAL.to_owned()));
+    }
     let (space_id, item, summary) = instruction_target(workspace, params)?;
     if own_space == Some(space_id.as_str()) {
         return None;
@@ -367,6 +370,18 @@ pub fn foreign_instruction_change(
         },
     };
     Some(Ok(ProposedChange { space_id, work_item_id, summary }))
+}
+
+const MAST_GLOBAL_REFUSAL: &str = "refused: Mast-global instructions are the user's own (D-85); only the user writes them. \
+     Propose one with `instruction_propose` target `mastGlobal`";
+
+/// Whether `params` is a `work_outline_mutate` instruction write scoped to
+/// the Mast-global list, which no Manager makes, whatever its Space.
+fn is_mast_global_write(params: &serde_json::Value) -> bool {
+    matches!(
+        serde_json::from_value::<WorkOutlineMutation>(params.clone()),
+        Ok(WorkOutlineMutation::CreateWorkItemInstruction(p)) if p.scope == mast_proto::InstructionScope::MastGlobal
+    )
 }
 
 /// The Space, item (if the change names one) and summary of an instruction,
@@ -394,7 +409,7 @@ fn instruction_target(workspace: &WorkspaceHost, params: &serde_json::Value) -> 
             let item = match p.scope {
                 mast_proto::InstructionScope::WorkItem { work_item_id } => Some(work_item_id),
                 mast_proto::InstructionScope::SpaceRoot => None,
-                // Not a Space write: the registry refuses it for any agent.
+                // Refused before this (Mast-global) or by the registry (unknown).
                 mast_proto::InstructionScope::MastGlobal | mast_proto::InstructionScope::Unknown => return None,
             };
             let scope = if item.is_some() { "work item" } else { "Space root" };
@@ -554,6 +569,19 @@ mod tests {
         assert!(text.contains("<mast_work_outline_instructions"), "{text}");
         assert!(text.ends_with("\nCarry on"), "{text}");
         assert!(!text.contains("Space's Space Manager"), "{text}");
+    }
+
+    #[test]
+    fn a_mast_global_instruction_write_is_refused_and_a_space_one_is_not() {
+        let write = |scope: serde_json::Value| {
+            serde_json::json!({"op": "createWorkItemInstruction", "operationId": "op-1", "spaceId": "s1", "scope": scope, "text": "x"})
+        };
+        let mast_global = write(serde_json::json!({"type": "mastGlobal"}));
+        assert!(serde_json::from_value::<WorkOutlineMutation>(mast_global.clone()).is_ok(), "the literal must decode");
+        assert!(is_mast_global_write(&mast_global));
+        assert!(!is_mast_global_write(&write(serde_json::json!({"type": "spaceRoot"}))));
+        assert!(!is_mast_global_write(&serde_json::json!({"op": "noSuchOp"})));
+        assert!(MAST_GLOBAL_REFUSAL.starts_with("refused:"));
     }
 
     #[test]
