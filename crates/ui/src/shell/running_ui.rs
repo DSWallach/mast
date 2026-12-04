@@ -1440,7 +1440,7 @@ fn running_group_header(theme: &Theme, label: &'static str) -> gpui::Div {
         .px(px(8.0))
         .pt(px(8.0))
         .pb(px(2.0))
-        .text_size(crate::typography::ui_rems(11.0))
+        .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(theme.text_faint)
         .child(label)

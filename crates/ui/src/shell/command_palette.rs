@@ -445,7 +445,7 @@ impl Shell {
                 .child(
                     div()
                         .flex_none()
-                        .text_size(crate::typography::ui_rems(11.0))
+                        .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                         .text_color(theme.text_faint)
                         .child(detail),
                 )
@@ -818,7 +818,7 @@ fn palette_group_header(theme: &Theme, group: Group, gap: bool) -> gpui::Div {
         .px(px(16.0))
         .when(gap, |el| el.pt(px(10.0)))
         .pb(px(4.0))
-        .text_size(crate::typography::ui_rems(11.0))
+        .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(theme.text_faint)
         .child(group.label())
