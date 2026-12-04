@@ -419,6 +419,32 @@ fn status_of(session: Option<&Session>) -> (String, Option<i64>) {
     (label.into(), Some(age.num_seconds().max(0)))
 }
 
+/// Whether `run_command` will run for this chat, mirroring the engine's
+/// check: read-only chats never run it, and an Ask chat refuses it because
+/// it would have to ask. Managers and Leads have their own refusals, which
+/// the engine reports when called.
+fn run_command_access(config: Option<&mast_proto::ChatConfig>) -> Value {
+    let Some(config) = config else {
+        return Value::Null;
+    };
+    let (available, note) = if config.sandbox == mast_proto::SandboxLevel::ReadOnly {
+        (false, "run_command refuses in a read-only chat.")
+    } else if config.auto_approve || !mast_harness::capabilities(config.harness).approval_prompts {
+        (true, "run_command runs commands without asking.")
+    } else if config.approval_rules {
+        (
+            true,
+            "Rules mode: run_command runs only commands your Mast permission rules or Mast's default read-only rules allow; anything else is refused, so use your harness shell for it.",
+        )
+    } else {
+        (
+            false,
+            "Ask mode: run_command refuses every command here because it would have to ask. Run commands in your harness shell instead.",
+        )
+    };
+    json!({ "available": available, "note": note })
+}
+
 fn summarize_chat(chat: &Chat, spaces: &[Space], sessions: &[Session]) -> Value {
     let space = chat
         .space_id
@@ -767,11 +793,13 @@ impl Tools {
     async fn whoami(&self, origin: Option<&AgentOrigin>) -> anyhow::Result<Value> {
         let local_device = self.mast.local_device_id().await?;
         let engine = self.mast.engine_info().await.unwrap_or(Value::Null);
+        let mut run_command = Value::Null;
         let chat = match origin {
             Some(origin) => match self.mast.resolve_chat(&origin.chat_id).await {
                 Ok(chat) => {
                     let (spaces, sessions) =
                         tokio::try_join!(self.mast.spaces(), self.mast.sessions())?;
+                    run_command = run_command_access(chat.config.as_ref());
                     let summary = summarize_chat(&chat, &spaces, &sessions);
                     self.with_remote_parent(summary, &chat).await
                 }
@@ -781,6 +809,7 @@ impl Tools {
         };
         Ok(json!({
             "chat": chat,
+            "runCommand": run_command,
             "authenticated": origin.is_some(),
             "originDeviceId": origin.map(|o| o.device_id.clone()),
             "runId": origin.map(|o| o.run_id.clone()),

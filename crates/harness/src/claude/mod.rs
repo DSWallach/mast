@@ -284,6 +284,14 @@ impl ClaudeHarness {
         })
     }
 
+    /// Set [`BASH_CWD_ENV`] for a Rules-mode run, unless the user set it.
+    fn apply_bash_working_dir(cmd: &mut Command, request: &RunRequest) {
+        let rules_mode = request.approval_rules && !request.auto_approve;
+        if bash_cwd_for_run(rules_mode, std::env::var_os(BASH_CWD_ENV).as_deref()).set {
+            cmd.env(BASH_CWD_ENV, "1");
+        }
+    }
+
     fn build_command(
         &self,
         exe: &PathBuf,
@@ -299,6 +307,7 @@ impl ClaudeHarness {
         for (name, value) in subagent_limit_env(|name| std::env::var_os(name)) {
             cmd.env(name, value);
         }
+        Self::apply_bash_working_dir(&mut cmd, request);
         cmd.args([
             "--print",
             "--input-format",
@@ -1532,6 +1541,39 @@ fn updated_input_with_answers(
     Value::Object(updated)
 }
 
+/// Whether Claude chats start every Bash call in the run's cwd. On while
+/// Mast's default allows are on (the engine sets it before each run), so a
+/// `cd` can't move a later `git status` away from the directory whose git
+/// config was checked.
+/// Claude's Bash keeps `cd` between calls. With this set every call starts
+/// in the run's cwd, which is where Mast's git defaults read the config.
+pub const BASH_CWD_ENV: &str = "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR";
+
+/// What a Claude run does with [`BASH_CWD_ENV`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BashCwd {
+    /// Mast sets it to `1` at spawn.
+    pub set: bool,
+    /// Every Bash call starts in the run's cwd, whoever set the variable.
+    pub pinned: bool,
+}
+
+/// Mast sets the variable only for a Rules-mode run (the only mode where its
+/// default allows apply) and never over a value the user set: `user` is the
+/// value in Mast's own environment, which the run inherits.
+pub fn bash_cwd_for_run(rules_mode: bool, user: Option<&std::ffi::OsStr>) -> BashCwd {
+    match user {
+        Some(value) => BashCwd {
+            set: false,
+            pinned: matches!(
+                value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ),
+        },
+        None => BashCwd { set: rules_mode, pinned: rules_mode },
+    }
+}
+
 /// Subagents a Claude run may hold at once, unless the engine's own
 /// environment sets `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`.
 pub(crate) const MAX_CONCURRENT_SUBAGENTS: u32 = 2;
@@ -1563,6 +1605,41 @@ mod tests {
     use super::*;
 
     const CORE: &str = "Bash,Read,Edit,Write,Grep,Glob,ToolSearch";
+
+    #[test]
+    fn bash_stays_in_the_run_cwd_only_for_rules_runs() {
+        // Rules mode with no value of the user's: Mast sets it, and the run is pinned.
+        assert_eq!(bash_cwd_for_run(true, None), BashCwd { set: true, pinned: true });
+        // Ask and Auto: untouched, and not pinned.
+        assert_eq!(bash_cwd_for_run(false, None), BashCwd { set: false, pinned: false });
+        // A value the user set is never overridden; it pins only if it's on.
+        let user = |v: &str| bash_cwd_for_run(true, Some(std::ffi::OsStr::new(v)));
+        assert_eq!(user("1"), BashCwd { set: false, pinned: true });
+        assert_eq!(user("TRUE"), BashCwd { set: false, pinned: true });
+        assert_eq!(user("0"), BashCwd { set: false, pinned: false });
+        assert_eq!(user(""), BashCwd { set: false, pinned: false });
+        assert_eq!(bash_cwd_for_run(false, Some(std::ffi::OsStr::new("0"))).set, false);
+
+        // The spawned command, when Mast's own environment doesn't set it.
+        if std::env::var_os(BASH_CWD_ENV).is_some() {
+            return;
+        }
+        let harness = ClaudeHarness::default();
+        let env = |rules: bool, auto: bool| {
+            let mut request = plain_request();
+            request.approval_rules = rules;
+            request.auto_approve = auto;
+            let cmd = harness.build_command(&PathBuf::from("/bin/claude"), &request, vec![], Default::default(), None);
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| *k == BASH_CWD_ENV)
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(env(true, false), Some(Some("1".into())), "Rules");
+        assert_eq!(env(false, false), None, "Ask");
+        assert_eq!(env(true, true), None, "Auto");
+        assert_eq!(env(false, true), None, "Auto");
+    }
 
     #[test]
     fn every_run_caps_subagents_unless_the_engine_environment_does() {
