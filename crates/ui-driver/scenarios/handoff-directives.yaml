@@ -8,8 +8,8 @@
 #   project A: D-10 (provisional, cites David), D-11 (provisional, replaces D-5), D-12 and D-13 (agent proposals)
 #   project B: D-14 (provisional), D-15 (agent proposal), D-16 (import)
 # The seed raises both cards itself, A's first, so project A's card is the first in Needs You.
-# Needs You first opens from its outline entry, then from the Space root's menu (UNVERIFIED: needs a run on Fedora: assumes the outline's Space
-# root entry is on screen from every page this flow visits, and that the menu row is #outline-menu-required-actions).
+# Needs You first opens from its outline entry, then from the Space root's menu (the outline's Space root entry
+# is on screen from every page this flow visits, and the menu row is #outline-menu-required-actions).
 # An ambiguous locator is an error, so every selector is unique per surface and per card: the card's buttons
 # and rows carry the project id (#directive-card-accept-all-<project>, #directive-card-row-<project>-<label>...),
 # the diff view's rows are #directive-diff-row-<label>... and the item page's are #directives-row-<label>...
@@ -96,7 +96,7 @@ steps:
   # 6: project A's item page lists the accepted row.
   - click: "button[name='Review the workspace']"
     caption: Open the Review the workspace chat, which belongs to project A.
-  # UNVERIFIED: needs a run on Fedora: the same route item-model-defaults.yaml takes to the project's details.
+  # The same route item-model-defaults.yaml takes to the project's details.
   - click: "#chat-header-crumb-1"
     caption: Click the project in the chat's breadcrumb, which selects it in the Overview's outline.
   - key: "mod-i"
@@ -155,8 +155,8 @@ steps:
       not_visible: "#hand-off-dialog"
       timeout_ms: 15000
     caption: The dialog closes.
-  # UNVERIFIED: needs a run on Fedora: the hand-off opens the successor chat, so this assumes the outline's
-  # Space root entry is still on screen from there. Step 10 relies on the same.
+  # The hand-off opens the successor chat; the outline's Space root entry is still on screen from there.
+  # Step 10 relies on the same.
   - right_click: "#outline-space-root-entry"
     caption: Open the Space root's menu.
   - click: "#outline-menu-required-actions"

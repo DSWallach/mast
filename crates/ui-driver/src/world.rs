@@ -849,6 +849,10 @@ mod tests {
         assert!(has_message(chat_a, HANDOFF_DIRECTIVES_SLOTS_MESSAGE));
         assert!(has_message(chat_a, HANDOFF_DIRECTIVES_STORE_MESSAGE));
         assert!(has_message(chat_b, HANDOFF_DIRECTIVES_CRASH_MESSAGE));
+        // Chat B is handed off, so its worktree is kept, not deleted as in the small world.
+        let kept: Vec<_> = world.worktrees.iter().filter(|fixture| fixture.path == chat_b.worktree).collect();
+        assert!(!kept.is_empty(), "chat B has a worktree fixture");
+        assert!(kept.iter().all(|fixture| fixture.state == WorktreeState::Clean), "chat B's worktree is kept");
         // Message ids stay unique within a chat.
         for chat in [chat_a, chat_b] {
             let mut ids: Vec<_> = chat.entries.iter().map(|entry| entry["id"].as_str().unwrap()).collect();

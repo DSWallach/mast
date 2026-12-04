@@ -787,10 +787,8 @@ fn a_notice_button_opens_the_directives_section(cx: &mut TestAppContext) {
     );
 }
 
-/// R13: an open card with many rows stops at the layout's cap (340 px,
-/// 232 px in Compact), and its buttons stay pinned inside it.
-#[gpui::test]
-fn a_long_card_stops_at_the_cap_with_open_diff_inside(cx: &mut TestAppContext) {
+/// 24 agent proposals p0..p23 (D-40..D-63), all new: enough rows to pass every layout's cap.
+fn long_card() -> Extra {
     let proposals: Vec<String> = (0..24).map(|ix| format!("p{ix}")).collect();
     let rows: Vec<Value> = proposals
         .iter()
@@ -798,7 +796,7 @@ fn a_long_card_stops_at_the_cap_with_open_diff_inside(cx: &mut TestAppContext) {
         .map(|(ix, id)| row_json(id, &format!("D-{}", 40 + ix), "proposed", 1_000 + ix as i64))
         .collect();
     let added = proposals.clone();
-    let many: Extra = Box::new(move |method, _| match method {
+    Box::new(move |method, _| match method {
         methods::LIST_DIRECTIVES => Some(Ok(json!({
             "directives": rows,
             "approvedBase": {"revisionId": "r7", "generation": 7, "approvedAt": NOW - 30 * HOUR},
@@ -807,7 +805,14 @@ fn a_long_card_stops_at_the_cap_with_open_diff_inside(cx: &mut TestAppContext) {
             "baseRevisionId": "r7", "added": added, "dropped": [], "changed": [], "carried": [],
         }))),
         _ => None,
-    });
+    })
+}
+
+/// R13: an open card with many rows stops at the layout's cap (340 px,
+/// 232 px in Compact), and its buttons stay pinned inside it.
+#[gpui::test]
+fn a_long_card_stops_at_the_cap_with_open_diff_inside(cx: &mut TestAppContext) {
+    let many = long_card();
     let (harness, vcx) = harness(cx, true, many);
     for style in [crate::ui_style::UiStyle::MINIMAL, crate::ui_style::UiStyle::COMPACT, crate::ui_style::UiStyle::GUIDED] {
         vcx.update(|_, cx| cx.set_global(Theme::default().with_ui_style(style)));
@@ -817,15 +822,51 @@ fn a_long_card_stops_at_the_cap_with_open_diff_inside(cx: &mut TestAppContext) {
         let card = vcx.debug_bounds(Box::leak(card_selector().into_boxed_str())).expect("the card is drawn");
         let height = f32::from(card.size.height);
         assert!((height - cap).abs() < 0.5, "{:?}: card {height} px, cap {cap} px", style.layout);
-        for button in ["open-diff", "accept-all", "accept-user", "review-later"] {
+        for button in ["title", "open-diff", "accept-all", "accept-user", "review-later"] {
             let bounds = vcx
                 .debug_bounds(Box::leak(card_sel(button).into_boxed_str()))
                 .unwrap_or_else(|| panic!("{:?}: {button} is drawn", style.layout));
             assert!(
                 bounds.top() >= card.top() && bounds.bottom() <= card.bottom(),
-                "{:?}: {button} sits inside the capped card",
+                "{:?}: {button} stays inside the capped card",
                 style.layout
             );
         }
     }
+}
+
+/// R13 with the real cap: the body scrolls to the last row of a long card, and its Accept sends
+/// the review. Minimal and Compact share this path; only the cap differs.
+#[gpui::test]
+fn the_capped_body_scrolls_to_the_last_row_and_accepts_it(cx: &mut TestAppContext) {
+    let (harness, vcx) = harness(cx, true, long_card());
+    vcx.update(|_, cx| cx.set_global(Theme::default().with_ui_style(crate::ui_style::UiStyle::MINIMAL)));
+    harness.list.update(vcx, |_, cx| cx.notify());
+    draw(vcx);
+    let bounds = |vcx: &mut VisualTestContext, selector: String| {
+        vcx.debug_bounds(Box::leak(selector.into_boxed_str()))
+    };
+    let card = bounds(vcx, card_selector()).expect("the card is drawn");
+    let (last, _) = (40..64)
+        .filter_map(|label| bounds(vcx, row_sel(&format!("D-{label}-approve"))).map(|at| (label, at.top())))
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+        .expect("the rows are drawn");
+    let accept = row_sel(&format!("D-{last}-approve"));
+    assert!(bounds(vcx, accept.clone()).unwrap().top() > card.bottom(), "the last row starts below the cap");
+    let body = bounds(vcx, card_sel("body")).expect("the body is drawn");
+    vcx.simulate_event(gpui::ScrollWheelEvent {
+        position: body.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-10_000.0))),
+        ..Default::default()
+    });
+    vcx.run_until_parked();
+    draw(vcx);
+    let card = bounds(vcx, card_selector()).expect("the card is still drawn");
+    let row = bounds(vcx, accept.clone()).expect("the last row's Accept is drawn");
+    assert!(
+        row.top() >= card.top() && row.bottom() <= card.bottom(),
+        "the body scrolled the last row's Accept into the card"
+    );
+    click(vcx, &accept);
+    assert_eq!(harness.reviewed_ids(0), [format!("p{}", last - 40)], "Accept reviews exactly that row");
 }

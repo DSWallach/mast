@@ -161,6 +161,8 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
 - Living-docs table scroll cue (T12b review 63d6428c): GPUI draws no horizontal scrollbar, so a narrow pane hides columns with no hint. Add a right-edge (and, once scrolled, left-edge) fade on `#living-docs-table-scroll` from its ScrollHandle, and drop Since, Watch and Class by width below the table's minimum width. Include a narrow preview and a unit test for the fade rule.
 - Needs-you origin chat tail, multi-turn (R13, from T7): T7 now shows the origin chat's last message (Chat.last_message_preview through origin_tail, per review f426a94a). Later, fetch the last few turns of origin.chatId for the side card, cached per request and independent of the selected chat (mast-ui keeps only the selected chat's transcript in state.prepared_transcripts).
 - T7 review nits (f426a94a, 7a9cdcb1): the capped rule lags one frame; section_is_open ignores the layout; the docked Items title is about 70 px; native approvals are counted under Asks; add tests for a many-option wizard and the Compact 232 px cap.
+- T10 review nits (da626ef4): directive CardState entries are never removed per project, and the card body's scroll position carries over after Review later; drop a project's entry when its card goes and reset the scroll on reopen.
+- T10 review nit: `RequiredActionsList::directive_cards_open` (required_actions_view.rs:440) is used only by the preview snapshots but is compiled into release builds; gate it behind the snapshot feature.
 
 ## After D-70 is approved
 
@@ -269,7 +271,7 @@ When the Manager lands those branches, the merge is already in, so it lands clea
   - the item's Directives entry.
 - Screens: needs-you-directives, hand-off-directives.
 - Interactive: accept one row; open the diff.
-- **R13 cap applies (2026-12-03):** the directive card renders through RequiredActionsList (Needs You page, item Needs You list, details requests), so after T7 lands it moves into T7's capped card. The title and chips go in the pinned header, and Accept all, Accept mine, Open diff and Review later in the pinned action row. Its first flow run showed a 727 px card with Open diff off-screen; the -400 scroll workaround (bc9253445) is reverted, and a view test checks 340/232 px with Open diff visible.
+- **R13 cap applies (2026-12-03):** the directive card renders through RequiredActionsList (Needs You page, item Needs You list, details requests), so after T7 lands it moves into T7's capped card. The title and chips go in the pinned header, and Accept all, Accept mine, Open diff and Review later in the pinned action row. Its first flow run showed a 727 px card with Open diff off-screen; the -400 scroll workaround (bc9253443) is reverted, and a view test checks 340/232 px with Open diff visible.
 
 ### T11 · Swarm and the verification matrix (item d873acfa; R21, R22)
 - Branch `work/uio-t11-swarm-matrix`. Page: 11-directives-swarm-docs, Swarm section.
