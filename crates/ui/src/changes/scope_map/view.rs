@@ -198,9 +198,12 @@ mod tests {
             let start = std::time::Instant::now();
             changes.scope_map_resize(640.0, 480.0, cx);
             let elapsed = start.elapsed();
+            // Measured ~0.6 ms in a debug build. Enforced only in the budget step of
+            // scripts/run_release_tests.sh (MAST_LATENCY_BUDGETS): on a loaded host the
+            // time measures the host, not the layout.
             assert!(
-                // Measured ~0.6 ms in a debug build; the bound leaves room for a busy machine.
-                elapsed < std::time::Duration::from_millis(25),
+                elapsed < std::time::Duration::from_millis(25)
+                    || std::env::var_os("MAST_LATENCY_BUDGETS").is_none(),
                 "layout took {elapsed:?}"
             );
             let first = changes.scope_map_view.layouts[&(20, 15)].clone();

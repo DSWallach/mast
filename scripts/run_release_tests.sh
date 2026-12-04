@@ -169,6 +169,11 @@ if [ $status = 0 ]; then
     with_time_limit cargo nextest run --profile release -p mast-engine --test engine -E 'test(/^idle_spawn_budget::/)' --no-capture 2>&1 || echo "BUDGET-FAIL engine"
     with_time_limit cargo test -p mast-ui --lib change_request_retries_stay_within_a_budget -- --test-threads=1 2>&1 || echo "BUDGET-FAIL ui change_request"
     with_time_limit cargo test -p mast-ui --lib the_index_is_built_once_per_snapshot -- --test-threads=1 2>&1 || echo "BUDGET-FAIL ui index"
+    # Wall-clock budgets, enforced only here (MAST_LATENCY_BUDGETS), one test at a time: in the
+    # parallel suites they print their times but do not fail on a loaded host.
+    MAST_LATENCY_BUDGETS=1 with_time_limit cargo nextest run --profile release -p mast-engine --test-threads 1 --no-capture \
+      -E '(binary(engine) & test(/^work_outline_rpc::mutations_stay_fast_on_a_large_local_registry$/)) | (kind(lib) & test(/^workspace_files::symbols::tests::checkout_index_budget_and_no_changes$/))' 2>&1 || echo "BUDGET-FAIL engine latency"
+    MAST_LATENCY_BUDGETS=1 with_time_limit cargo test -p mast-ui --lib layout_budget_reuses_revision_and_bucket -- --test-threads=1 2>&1 || echo "BUDGET-FAIL ui layout"
   } | tee "$budget_log"
   if grep -q '^BUDGET-FAIL' "$budget_log"; then status=1; else
     budget_json="$(python3 -I - "$budget_log" <<'PY'

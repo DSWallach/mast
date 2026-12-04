@@ -918,10 +918,15 @@ async fn mutations_stay_fast_on_a_large_local_registry() {
         0,
         "the queue settled"
     );
-    assert!(
-        round_trip < round_trip_budget,
-        "mutation round trip {round_trip:?}"
-    );
-    assert!(frame < frame_budget, "frame latency {frame:?}");
+    // Enforced only in the budget step of scripts/run_release_tests.sh, which runs this test
+    // alone with MAST_LATENCY_BUDGETS set. In the parallel suite another slot's build on the
+    // same host can stretch the medians past any budget that would still catch a regression.
+    if std::env::var_os("MAST_LATENCY_BUDGETS").is_some() {
+        assert!(
+            round_trip < round_trip_budget,
+            "mutation round trip {round_trip:?}"
+        );
+        assert!(frame < frame_budget, "frame latency {frame:?}");
+    }
     core.shutdown().await;
 }
