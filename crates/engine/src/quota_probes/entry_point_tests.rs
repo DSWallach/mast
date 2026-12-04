@@ -2316,9 +2316,21 @@ async fn a_send_to_a_chat_archived_with_a_held_command_revives_it() {
         )
         .unwrap();
     assert!(!chat_archived(&fixture, &held.chat_id), "the send revives the chat");
-    fixture.drain(&held.chat_id).await;
+    // The un-archive watcher, the send's own drain and any other drain race:
+    // each command still starts once, the older first.
+    fixture.core.doc_host.kick_drains();
+    tokio::join!(fixture.drain(&held.chat_id), fixture.drain(&held.chat_id));
     fixture.wait_for_start(prompt).await;
-    assert_eq!(fixture.starts(prompt).len(), 1);
+    fixture.wait_for_start(later).await;
+    fixture.core.doc_host.kick_drains();
+    fixture.drain(&held.chat_id).await;
+    assert_eq!(fixture.starts(prompt).len(), 1, "the paused command starts once");
+    assert_eq!(fixture.starts(later).len(), 1, "the send starts once");
+    let order: Vec<usize> = [prompt, later]
+        .iter()
+        .map(|p| lock(&fixture.submissions.prompts).iter().position(|(_, sent)| sent.contains(p)).unwrap())
+        .collect();
+    assert!(order[0] < order[1], "the paused command runs before the send: {order:?}");
     fixture.core.shutdown().await;
 }
 
