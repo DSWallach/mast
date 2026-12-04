@@ -303,7 +303,7 @@ When the Manager lands those branches, the merge is already in, so it lands clea
 | T10 | 427df61f | 876f132b | work/uio-t10-directives |
 | T11 | 43a7450b | d873acfa | work/uio-t11-swarm-matrix |
 
-T4, T4b, T5, T9a, T8, T6 and T7 are merged (4beac82f9, 970d8bb70, 7800a849b, 652e03eeb, 68159dc66, 097b5bd93, 5b95f8e62). T11 is reviewed CLEAR at 7e15549df and lands last. Merge order (from 2026-12-04, one worker and one reviewer at a time): T7, T12b, TM (main v0.3.13 / Manager-UI merge, in chat 43a7450b), T10 (cap rework), T9b (d5c0279e9, unreviewed; chat 0d7d11c8), T11, the follow-up batch, T13, then T14 and the release.
+T4, T4b, T5, T9a, T8, T6, T7 and T12b are merged (4beac82f9, 970d8bb70, 7800a849b, 652e03eeb, 68159dc66, 097b5bd93, 5b95f8e62, 228ab637c). T11 is reviewed CLEAR at 7e15549df and lands last. Merge order (from 2026-12-04, one worker and one reviewer at a time): T7, T12b, TM (main v0.3.13 / Manager-UI merge, in chat 43a7450b), T10 (cap rework), T9b (d5c0279e9, unreviewed; chat 0d7d11c8), T11, the follow-up batch, T13, then T14 and the release.
 - **Engine data gaps found by the page tickets:**
   - token usage needs per-model prices (`GetPricingStatus`) and a per-model usage split, so T9a can show a cost column;
   - tool calls have no recorded durations (T6);
