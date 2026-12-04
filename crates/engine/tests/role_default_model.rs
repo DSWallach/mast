@@ -602,14 +602,14 @@ async fn a_lead_started_worker_takes_the_projects_worker_model_effort_and_window
 
     set_default(
         &rig, "proj-worker", Some("proj"), "worker",
-        json!({"model": model_value("claude-haiku-5-5"), "effort": {"value": "medium"}, "contextWindow": {"value": 1_000_000}}),
+        json!({"model": model_value("claude-haiku-5-5"), "effort": {"value": "medium"}, "contextWindow": {"value": 500_000}}),
     )
     .await;
     // No model, effort or window.
     let config = lead_launch(&rig, &token, mcp_launch("t1", None, None, None)).await;
     assert_eq!(
         (config.harness, config.model.as_deref(), config.reasoning, window_of(&config)),
-        (HarnessId::ClaudeCode, Some("claude-haiku-5-5"), Some(Medium), Some("1m"))
+        (HarnessId::ClaudeCode, Some("claude-haiku-5-5"), Some(Medium), Some("500k"))
     );
     // Only a window: the model the MCP server checked it against is not a choice.
     let config = lead_launch(&rig, &token, mcp_launch("t7", None, Some("200k"), None)).await;
