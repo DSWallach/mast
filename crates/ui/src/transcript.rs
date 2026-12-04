@@ -1470,6 +1470,9 @@ pub struct Transcript {
     /// One-shot timer rescheduled only while the pointer remains in an edge
     /// zone. Dropping it on mouse-up stops all selection scroll work.
     selection_scroll_task: Option<Task<()>>,
+    /// Ends a held selection gesture when the window deactivates, because
+    /// the left-button mouse-up is then delivered elsewhere or never.
+    selection_activation_sub: Option<Subscription>,
     /// MessageRail width gate (set by the shell from the container width).
     rail_enabled: bool,
     /// Height of the shell's composer/status/terminal stack overlaying the
@@ -1764,6 +1767,7 @@ impl Transcript {
             selection_drag_position: None,
             selection_press: None,
             selection_scroll_task: None,
+            selection_activation_sub: None,
             rail_enabled,
             bottom_clearance: 0.0,
             top_inset: OWN_SEND_TOP_INSET_PX,
@@ -4325,6 +4329,16 @@ impl Render for Transcript {
                 veils = self.veils.len(),
                 "transcript motion state"
             );
+        }
+        if self.selection_activation_sub.is_none() {
+            self.selection_activation_sub = Some(cx.observe_window_activation(
+                window,
+                |this: &mut Transcript, window, cx| {
+                    if !window.is_window_active() {
+                        this.cancel_selection_gesture(cx);
+                    }
+                },
+            ));
         }
         self.render_cache
             .borrow_mut()

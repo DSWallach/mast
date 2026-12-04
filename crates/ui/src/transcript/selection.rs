@@ -89,6 +89,12 @@ impl Transcript {
         self.materialize_scroll_anchor();
     }
 
+    /// End a press or drag whose mouse-up will not arrive (window focus
+    /// loss). Keeps the selected text and resumes following like a release.
+    pub(super) fn cancel_selection_gesture(&mut self, cx: &mut Context<Self>) {
+        self.finish_selection_gesture(cx);
+    }
+
     pub(super) fn finish_selection_gesture(&mut self, cx: &mut Context<Self>) {
         let was_selecting = self.selection_drag_position.is_some();
         if self.selection_press.take().is_none() && !was_selecting {
