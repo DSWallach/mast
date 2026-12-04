@@ -213,7 +213,11 @@ fn serve_command(exe: &std::path::Path, port: u16, password: &str) -> Command {
         .arg("--hostname")
         .arg("127.0.0.1")
         .env("OPENCODE_SERVER_PASSWORD", password)
-        .env("OPENCODE_CLIENT", OPENCODE_CLIENT_ID);
+        .env("OPENCODE_CLIENT", OPENCODE_CLIENT_ID)
+        // D-90: no `~/.claude/CLAUDE.md` or `.claude/skills` fallback. opencode
+        // has no switch for `AGENTS.md`, so it still declares
+        // `reads_native_agent_files`.
+        .env("OPENCODE_DISABLE_CLAUDE_CODE", "1");
     cmd
 }
 
@@ -390,6 +394,12 @@ impl Harness for OpencodeHarness {
     /// The envelope rides the first prompt of a new session as text (see
     /// `first_turn_envelope`). opencode's prompt body has no system-prompt
     /// field that persists across turns.
+    /// `OPENCODE_DISABLE_CLAUDE_CODE=1` stops the `~/.claude` fallback, but
+    /// opencode has no switch for `AGENTS.md`.
+    fn reads_native_agent_files(&self) -> bool {
+        true
+    }
+
     fn instruction_support(&self) -> crate::InstructionSupport {
         if self.installed() {
             crate::InstructionSupport::Supported {

@@ -63,6 +63,42 @@ pub fn declared_replace_strategy(harness: HarnessId) -> Option<InstructionReplac
     }
 }
 
+/// The D-101 warning a Work Outline chat shows on a harness whose model can
+/// still see instruction text Mast does not manage.
+pub const NO_INSTRUCTION_CHANNEL_WARNING: &str = "This harness has no Mast instruction channel";
+
+/// Whether a harness still reads its own agents files (`CLAUDE.md`,
+/// `AGENTS.md`, `GEMINI.md`, `.cursor/rules`, auto-memory) on a Mast run,
+/// because its CLI has no switch that turns them off (D-90). Each adapter's
+/// [`crate::Harness::reads_native_agent_files`] returns this; clients that
+/// have no adapter at hand read it here.
+///
+/// - Claude Code: `false`. Every non-title run passes `--setting-sources ""`
+///   and switches auto-memory off (verified on 2.1.336, F-13).
+/// - Codex: `false`. `project_doc_max_bytes: 0` and `features.memories: false`
+///   ride every run. The account home's `AGENTS.md` has no switch in Codex
+///   0.169; the launch logs it when one is present.
+/// - Antigravity: `true`. `agy` 1.5.23 reads `AGENTS.md` and `GEMINI.md` from
+///   the worktree and has no flag or setting to stop it (canary run, F-13).
+/// - Cursor, OpenCode and the ACP first-turn agents (Devin, Grok, Hermes,
+///   Pi): `true`. None of these has a documented switch for every agents
+///   file. OpenCode still gets `OPENCODE_DISABLE_CLAUDE_CODE=1`, which stops
+///   it reading `~/.claude/CLAUDE.md`.
+pub fn declared_reads_native_agent_files(harness: HarnessId) -> bool {
+    !matches!(
+        harness,
+        HarnessId::ClaudeCode | HarnessId::Codex | HarnessId::Mock
+    )
+}
+
+/// The D-101 warning for a Work Outline chat on `harness`: shown when the
+/// harness has no Mast instruction channel or still reads native agents
+/// files Mast cannot turn off. A warning only; the chat keeps running.
+pub fn native_context_warning(harness: HarnessId) -> Option<&'static str> {
+    (declared_replace_strategy(harness).is_none() || declared_reads_native_agent_files(harness))
+        .then_some(NO_INSTRUCTION_CHANNEL_WARNING)
+}
+
 /// An adapter's declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstructionSupport {
@@ -441,6 +477,50 @@ mod declared_strategy_tests {
             declared_replace_strategy(HarnessId::Cursor),
             Some(InstructionReplaceStrategy::FreshSession)
         );
+    }
+
+    #[test]
+    fn native_agent_files_declarations_and_the_d101_warning() {
+        use HarnessId::*;
+        for harness in [ClaudeCode, Codex] {
+            assert!(!declared_reads_native_agent_files(harness), "{harness:?}");
+            assert_eq!(native_context_warning(harness), None, "{harness:?}");
+        }
+        // The test harness reads no files but has no declared channel either.
+        assert!(!declared_reads_native_agent_files(Mock));
+        assert!(native_context_warning(Mock).is_some());
+        for harness in [Antigravity, Cursor, Devin, Grok, Hermes, Pi, Opencode] {
+            assert!(declared_reads_native_agent_files(harness), "{harness:?}");
+            assert_eq!(
+                native_context_warning(harness),
+                Some("This harness has no Mast instruction channel"),
+                "{harness:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_agent_files_adapter_declarations_match_the_table() {
+        use crate::Harness;
+        let adapters: Vec<Box<dyn Harness>> = vec![
+            Box::new(crate::claude::ClaudeHarness::new()),
+            Box::new(crate::codex::CodexHarness::new()),
+            Box::new(crate::cursor::CursorHarness::new()),
+            Box::new(crate::opencode::OpencodeHarness::new()),
+            Box::new(crate::acp::AcpHarness::antigravity()),
+            Box::new(crate::acp::AcpHarness::devin()),
+            Box::new(crate::acp::AcpHarness::grok()),
+            Box::new(crate::acp::AcpHarness::hermes()),
+            Box::new(crate::acp::AcpHarness::pi()),
+        ];
+        for adapter in adapters {
+            assert_eq!(
+                adapter.reads_native_agent_files(),
+                declared_reads_native_agent_files(adapter.id()),
+                "{:?}",
+                adapter.id()
+            );
+        }
     }
 
     fn bare_request() -> RunRequest {

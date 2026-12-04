@@ -1049,6 +1049,12 @@ impl Harness for AcpHarness {
         Ok(commands)
     }
 
+    /// `agy` 1.5.23 reads `AGENTS.md` and `GEMINI.md` with no switch (F-13);
+    /// the other ACP agents document none either.
+    fn reads_native_agent_files(&self) -> bool {
+        true
+    }
+
     fn instruction_support(&self) -> crate::InstructionSupport {
         if self.spec.id == HarnessId::Antigravity {
             if self.installed() {

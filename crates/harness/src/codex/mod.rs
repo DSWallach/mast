@@ -72,6 +72,7 @@ mod context;
 mod context_profile;
 pub mod instructions;
 mod normalize;
+mod shadow_home;
 mod usage;
 mod subagents;
 
@@ -154,6 +155,8 @@ pub struct CodexHarness {
     instruction_probe: crate::instruction_support::ProbeCache,
     /// Managed account home (`CODEX_HOME`); `None` = the Default login.
     account_home: Option<PathBuf>,
+    /// Where shadow `CODEX_HOME`s live (D-90); `None` = the Mast data dir.
+    shadow_home_root: Option<PathBuf>,
 }
 
 impl Default for CodexHarness {
@@ -166,6 +169,7 @@ impl Default for CodexHarness {
             kill_grace: Duration::from_secs(3),
             instruction_probe: Default::default(),
             account_home: None,
+            shadow_home_root: None,
         }
     }
 }
@@ -185,6 +189,29 @@ impl CodexHarness {
     pub fn with_account_home(mut self, home: impl Into<PathBuf>) -> Self {
         self.account_home = Some(home.into());
         self
+    }
+
+    /// Keep shadow `CODEX_HOME`s under `root` instead of the Mast data dir.
+    pub fn with_shadow_home_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.shadow_home_root = Some(root.into());
+        self
+    }
+
+    /// The `CODEX_HOME` a non-title run uses: a shadow without the home
+    /// agents file when the effective home has one (or already has a shadow),
+    /// else `None` for the unchanged home. Logs when the file would still be
+    /// delivered.
+    fn shadow_codex_home(&self) -> Option<PathBuf> {
+        let real = effective_codex_home(self.account_home.as_deref())?;
+        let shadow = self
+            .shadow_home_root
+            .clone()
+            .or_else(shadow_home::default_root)
+            .and_then(|root| shadow_home::prepare(&real, &root));
+        if shadow.is_none() {
+            log_home_agents_file(&real);
+        }
+        shadow
     }
 
     /// Point a spawn at this harness's account home (no-op for Default).
@@ -659,6 +686,7 @@ impl Harness for CodexHarness {
             interrupt_grace: self.interrupt_grace,
             kill_grace: self.kill_grace,
             account_home: Some(home.to_path_buf()),
+            shadow_home_root: self.shadow_home_root.clone(),
             ..Self::default()
         }))
     }
@@ -698,6 +726,12 @@ impl Harness for CodexHarness {
     // existing, deliberate simplification, unchanged here.
     async fn commands(&self, _cwd: &str) -> Result<Vec<SlashCommand>, HarnessError> {
         self.discover_commands().await
+    }
+
+    /// `project_doc_max_bytes: 0` and `features.memories: false` on every
+    /// run; a home `AGENTS.md` is logged at launch (no Codex switch for it).
+    fn reads_native_agent_files(&self) -> bool {
+        false
     }
 
     /// `Supported` on verified CLI versions (`codex --version`, cached per
@@ -824,6 +858,11 @@ impl CodexHarness {
             requested_sandbox,
             agent_tools.as_ref(),
         );
+        // D-90: hide the home agents file. Set after the scrub, which
+        // re-applies the account home.
+        if let Some(shadow) = (!title_only).then(|| self.shadow_codex_home()).flatten() {
+            cmd.as_std_mut().env("CODEX_HOME", shadow);
+        }
         if !request.cwd.is_empty() {
             cmd.current_dir(&request.cwd);
         }
@@ -1087,8 +1126,19 @@ fn thread_start_params(request: &RunRequest, title_only: bool) -> serde_json::Ma
                 "features.memories": false
             }),
         );
-    } else if let Some(text) = instructions::developer_instructions(request) {
-        p.insert("developerInstructions".into(), text.into());
+    } else {
+        if let Some(text) = instructions::developer_instructions(request) {
+            p.insert("developerInstructions".into(), text.into());
+        }
+        // D-90 / D-103: no project AGENTS.md and no memories on any run; the
+        // envelope is the only instruction source. Resume re-sends these.
+        p.insert(
+            "config".into(),
+            json!({
+                "project_doc_max_bytes": 0,
+                "features.memories": false
+            }),
+        );
     }
     p.insert("cwd".into(), Value::String(request.cwd.clone()));
     p.insert(
@@ -1158,6 +1208,26 @@ fn with_agent_tools(
 fn with_agent_instructions(params: &mut serde_json::Map<String, Value>, text: Option<&str>) {
     if let Some(text) = text {
         params.insert("developerInstructions".into(), text.into());
+    }
+}
+
+/// The `CODEX_HOME` a run uses: the managed account home, else the inherited
+/// `CODEX_HOME`, else `~/.codex`.
+fn effective_codex_home(account_home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    account_home
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map(Into::into))
+        .or_else(|| crate::executable::home_dir().map(|home| home.join(".codex")))
+}
+
+/// Logs a home agents file the run could not hide (no shadow: non-Unix, or
+/// the shadow failed).
+fn log_home_agents_file(codex_home: &std::path::Path) {
+    if let Some(path) = shadow_home::home_agents_file(codex_home) {
+        tracing::warn!(
+            path = %path.display(),
+            "Codex account home has an agents file Mast could not hide; Codex will give it to the model (D-90)"
+        );
     }
 }
 
@@ -2435,6 +2505,52 @@ mod tests {
         assert_eq!(file.permission, None);
     }
 
+    /// The D-90 / D-103 config every non-title thread carries.
+    #[allow(non_snake_case)]
+    fn NATIVE_FLOOR() -> Value {
+        json!({"project_doc_max_bytes": 0, "features.memories": false})
+    }
+
+    #[test]
+    fn native_agent_files_codex_floor_rides_start_and_resume_but_not_title() {
+        let request = instruction_request(None, mast_proto::InstructionTransition::Fresh);
+        let start = thread_start_params(&request, false);
+        assert_eq!(start["config"]["project_doc_max_bytes"], json!(0));
+        assert_eq!(start["config"]["features.memories"], json!(false));
+        let resumed = thread_resume_params(&start, "t");
+        assert_eq!(resumed["config"], NATIVE_FLOOR());
+        // Title runs are unchanged: their own config already has both keys.
+        let title = thread_start_params(&request, true);
+        assert_eq!(title["config"]["project_doc_max_bytes"], json!(0));
+        assert_eq!(title["config"]["web_search"], json!("disabled"));
+        // A profile asking for memories cannot widen the run.
+        let mut start = start;
+        context_profile::apply(
+            &mut start,
+            &mast_proto::context_profile::ContextProfile {
+                memory_index: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(start["config"]["features.memories"], json!(false));
+    }
+
+    #[test]
+    fn native_agent_files_codex_home_agents_file_is_detected() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(shadow_home::home_agents_file(home.path()), None);
+        std::fs::write(home.path().join("AGENTS.md"), "  \n").unwrap();
+        assert_eq!(shadow_home::home_agents_file(home.path()), None, "an empty file is not delivered");
+        std::fs::write(home.path().join("AGENTS.md"), "CANARY-T7-CODEX-HOME").unwrap();
+        assert_eq!(shadow_home::home_agents_file(home.path()), Some(home.path().join("AGENTS.md")));
+        std::fs::write(home.path().join("AGENTS.override.md"), "override").unwrap();
+        assert_eq!(
+            shadow_home::home_agents_file(home.path()),
+            Some(home.path().join("AGENTS.override.md"))
+        );
+        assert_eq!(effective_codex_home(Some(home.path())).as_deref(), Some(home.path()));
+    }
+
     fn instruction_request(
         resume: Option<&str>,
         transition: mast_proto::InstructionTransition,
@@ -2460,7 +2576,7 @@ mod tests {
     #[test]
     fn context_window_is_passed_to_start_and_resume_without_changing_defaults() {
         let mut request = instruction_request(None, mast_proto::InstructionTransition::Fresh);
-        assert!(!thread_start_params(&request, false).contains_key("config"));
+        assert_eq!(thread_start_params(&request, false)["config"], NATIVE_FLOOR());
         request.model_options.insert("contextWindow".into(), json!("872000"));
         let mut start = thread_start_params(&request, false);
         assert_eq!(start["config"]["model_context_window"], json!(872000));
@@ -2479,7 +2595,7 @@ mod tests {
         assert!(thread_start_params(&request, true)["config"].get("model_context_window").is_none());
         for value in ["default", "0", "-1", "invalid"] {
             request.model_options.insert("contextWindow".into(), json!(value));
-            assert!(!thread_start_params(&request, false).contains_key("config"));
+            assert_eq!(thread_start_params(&request, false)["config"], NATIVE_FLOOR());
         }
     }
 
@@ -2495,7 +2611,7 @@ mod tests {
         };
         let mut start = thread_start_params(&request, false);
         with_autocompact(&mut start, &request, Some(&tools), None);
-        assert!(!start.contains_key("config"), "no selected window and no model info keeps the default");
+        assert_eq!(start["config"], NATIVE_FLOOR(), "no selected window and no model info keeps the default");
         request.model_options.insert("contextWindow".into(), json!("200000"));
         let mut start = thread_start_params(&request, false);
         with_autocompact(&mut start, &request, Some(&tools), None);
@@ -2623,7 +2739,7 @@ mod tests {
         request.instructions = None;
         let mut start = thread_start_params(&request, false);
         with_agent_tools(&mut start, None);
-        assert!(start.get("config").is_none());
+        assert_eq!(start["config"], NATIVE_FLOOR());
         with_agent_tools(&mut start, Some(&tools));
         assert_eq!(
             start["config"]["mcp_servers.mast-agent.command"],

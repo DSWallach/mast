@@ -271,6 +271,15 @@ pub trait Harness: Send + Sync {
         InstructionSupport::no_channel()
     }
 
+    /// Whether this adapter's CLI still reads its own agents files
+    /// (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, rules, auto-memory) on a Mast
+    /// run (D-90). Default: what [`declared_reads_native_agent_files`] says
+    /// for [`Self::id`]. An adapter that suppresses them overrides this with
+    /// `false` and must prove it with a `native_agent_files` canary test.
+    fn reads_native_agent_files(&self) -> bool {
+        declared_reads_native_agent_files(self.id())
+    }
+
     /// Run one (persistent) session; the stream ends with `AgentEvent::Done`.
     async fn run(
         &self,
@@ -315,8 +324,10 @@ mod compaction;
 pub use catalog_failure::{CatalogFailure, CatalogFailureCode};
 mod instruction_support;
 pub use instruction_support::{
-    InstructionChannel, InstructionReplaceStrategy, InstructionSupport, declared_replace_strategy,
-    first_turn_envelope, require_instruction_support, with_first_turn_envelope,
+    InstructionChannel, InstructionReplaceStrategy, InstructionSupport,
+    NO_INSTRUCTION_CHANNEL_WARNING, declared_reads_native_agent_files, declared_replace_strategy,
+    first_turn_envelope, native_context_warning, require_instruction_support,
+    with_first_turn_envelope,
 };
 pub mod account_home;
 pub mod claude;

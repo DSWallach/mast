@@ -52,32 +52,20 @@ The execution host reads launch preferences from the Space root's `.mast/context
 [profile.worker]
 capabilities = ["shell", "edit", "search", "mcp:mast-agent"]
 servers = ["mast-agent"]
-settings_sources = ["project", "local"]
-memory_index = "off"
 ```
 
 When both lists are present, a server must appear in `capabilities` as `mcp:<name>` and in `servers` as `mast-agent` or `user:<name>`. An empty list selects none. Unsupported settings log once per harness and setting. Launch preferences control what the adapter exposes. Existing approval rules and sandbox restrictions still apply.
 
 | Harness | Mapping |
 | --- | --- |
-| Claude Code | Built-in tool allowlist, Chrome toggle, settings sources, auto memory and strict MCP configuration for Mast and selected user servers from the active Claude account. |
-| Codex | Shell, cached web search, subagents, browser and memory config. Omitting `edit` from an explicit capability list selects the read-only sandbox. Repository search uses the shell. An explicit allowlist filters configured MCP servers by name and disables Codex Apps and plugins. |
+| Claude Code | Built-in tool allowlist, Chrome toggle and strict MCP configuration for Mast and selected user servers from the active Claude account. |
+| Codex | Shell, cached web search, subagents and browser config. Omitting `edit` from an explicit capability list selects the read-only sandbox. Repository search uses the shell. An explicit allowlist filters configured MCP servers by name and disables Codex Apps and plugins. |
 | Cursor | SDK tool allowlist, project and user settings sources, and selection of the injected Mast server. |
 | ACP | Selection of the injected Mast server. The agent controls its own built-in tools and settings. |
 
-### Claude worker settings and auto memory
+### Claude settings files and auto memory
 
-Autonomous Claude chats with a required report (workers) load only project and local settings and start with auto memory off. Reviewers and interactive chats keep Claude's ordinary defaults, so user agents and plugins stay available to them. To give workers user settings back, put this in the Space root's `.mast/settings.json`:
-
-```json
-{
-  "claude": {
-    "workerSettingSources": ["user", "project", "local"]
-  }
-}
-```
-
-A role's `settings_sources` and `memory_index` in `.mast/context.toml` take precedence over this setting. The usage ledger records the applied values under `diagnostics.category = 'claude_launch_settings'`.
+Every Mast run of Claude Code and Codex loads no settings files, agents files or auto memory (see [What each harness reads](harnesses.md)). `settings_sources` and `memory_index`, and the Space's `claude.workerSettingSources`, can't turn them back on. Mast logs them and ignores them. The usage ledger still records `user=off,memory=off` for workers under `diagnostics.category = 'claude_launch_settings'`.
 
 ## What the chat sees
 

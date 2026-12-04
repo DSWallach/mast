@@ -133,7 +133,11 @@ pub struct ContextProfile {
     pub variant: VariantChoice,
     pub capabilities: Option<Vec<Capability>>,
     pub servers: Option<Vec<String>>,
+    /// Narrowing only. Mast runs Claude Code with no settings files on every
+    /// non-title run (D-90), so a list here is logged and ignored there.
     pub settings_sources: Option<Vec<SettingsSource>>,
+    /// Narrowing only. Auto-memory is off on every Claude Code and Codex run
+    /// (D-103); `true` is logged and ignored.
     pub memory_index: Option<bool>,
     /// Layer order, recorded for the settings panel; the packet order is fixed.
     pub layers: Option<Vec<String>>,
