@@ -114,6 +114,10 @@ fn start_inner(
         // change to what the judgement reads (a role adopted, a worker started
         // or archived, the Space limit) clears it; session heartbeats do not.
         let mut roleless_judged: HashMap<String, String> = HashMap::new();
+        // The turn each chat was told it reported no context window for. The
+        // turn stays unjudged: usage can settle after the turn ends, and the
+        // recheck judges it once usage arrives (the notice is written once).
+        let mut unmeasured: HashMap<String, String> = HashMap::new();
         let mut judged_generation = workspace.coordinator_judgement_generation();
         loop {
             if stopped.is_cancelled() { break; }
@@ -502,6 +506,7 @@ fn start_inner(
                     continue;
                 }
                 if usage.is_none() && !verdict.warn {
+                    if unmeasured.get(&session.chat_id).is_some_and(|noticed| noticed == turn) { continue; }
                     let id = mast_proto::derive_id(&session.chat_id, &format!("{}-context-window-unavailable", role.role.as_str()));
                     let label = match role.role {
                         _ if coordinator => "coordinator",
@@ -519,10 +524,13 @@ fn start_inner(
                         tracing::warn!(chat = %session.chat_id, %error, "could not report missing context window");
                         continue;
                     }
-                    deferred.remove(&session.chat_id);
-                    previous.insert(session.chat_id.clone(), Some(turn.into()));
+                    tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off waits for the turn's context usage");
+                    // Kept deferred and unjudged: a usage report that settles
+                    // after the turn ended is judged on the next recheck.
+                    unmeasured.insert(session.chat_id.clone(), turn.into());
                     continue;
                 }
+                unmeasured.remove(&session.chat_id);
                 // The request was for a context near its limit. Usage is judged
                 // at the session's peak, so only a fresh harness session (which
                 // clears the peak) falls below the threshold; then a newer

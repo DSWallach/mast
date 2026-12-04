@@ -4568,6 +4568,33 @@ async fn manager_unknown_context_window_explains_manual_handoff() {
     rig.core.shutdown().await;
 }
 
+/// Usage can settle after a turn ends. A turn judged before its usage
+/// arrived is judged again once it does, so the hand-off still fires.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_whose_usage_arrives_after_the_turn_ends_is_still_handed_off() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "late-usage-manager", "Start managing")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(source.as_str()), "Manager role").await;
+    settle(&rig, &source).await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "late-usage-status", SPACE, &rig.core.device_id);
+    let sections = mast_proto::MANAGER_STATUS_SECTIONS.iter().map(|section| format!("## {section}\nlate usage evidence\n\n")).collect::<String>();
+    rig.client.call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({ "token": lease.token(), "tool": "artifact_publish", "arguments": {
+        "title": "Manager status", "role": "manager-status", "content": format!("Updated: 2026-01-01 12:00\n\n{sections}"),
+        "note": "checkpoint", "idempotencyKey": "late-usage-status"
+    }})).await.unwrap();
+    rig.client.call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, json!({ "chatId": source, "prompt": { "text": "Usage settles late [hold]" }, "operationId": "late-usage-turn" })).await.unwrap();
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("Usage settles late")), "turn start").await;
+    rig.mock.release();
+    let notice = |rig: &Rig| rig.core.doc_host.open(&source).unwrap().doc().read_entries().unwrap().iter().any(|entry| entry.parts.iter()
+        .any(|part| matches!(part, mast_doc::MessagePart::Text { text, .. } if text.contains("did not report its context window"))));
+    wait_for(|| notice(&rig), "the turn judged without usage").await;
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
+    wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "automatic successor after the late usage").await;
+    rig.core.shutdown().await;
+}
+
 fn chat_count(rig: &Rig) -> usize {
     rig.core.workspace.work_outline_inputs(SPACE).chats.len()
 }
