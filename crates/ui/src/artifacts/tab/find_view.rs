@@ -590,7 +590,10 @@ impl ArtifactTab {
         if !self.index_shown() {
             return false;
         }
-        self.nav.index_open = true;
+        // Open (unfold) the rail in every layout: the toggle flips the
+        // layout's default, and Compact starts folded.
+        let fold_by_default = Theme::of(cx).ui_style.behavior.pane_dock;
+        self.nav.index_open = !fold_by_default;
         if let Some(web) = &mut self.web {
             web.focus_chrome(cx);
         }
@@ -650,6 +653,28 @@ impl ArtifactTab {
             None => return,
         }
         self.nav.pin = Some(ix);
+        cx.notify();
+    }
+
+    /// A rail question row: scroll its card to the top and focus the
+    /// document there.
+    pub(super) fn goto_question(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match self.index_surface() {
+            Some(Surface::Markdown) => {
+                let Some(preview) = self.markdown.clone() else {
+                    return;
+                };
+                preview.update(cx, |preview, cx| {
+                    if let Some(ix) = preview.question_block(id) {
+                        preview.scroll_to_block(ix, cx);
+                    }
+                });
+            }
+            Some(Surface::Web) => self.web_command(&FrameCommand::Question(id), cx),
+            None => return,
+        }
+        self.nav.pin = None;
+        self.focus_document(window, cx);
         cx.notify();
     }
 
@@ -828,7 +853,7 @@ impl ArtifactTab {
         if !self.index_shown() {
             return body;
         }
-        let extras = self.rail_extras(artifact, theme);
+        let extras = self.rail_extras(artifact, theme, cx);
         let rail = self.render_index(extras, theme, window, cx);
         div()
             .size_full()

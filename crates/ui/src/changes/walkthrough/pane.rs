@@ -15,12 +15,26 @@ pub(super) const PANE_WIDTH: f32 = 380.0;
 /// The docked diff's height in Compact (mockup `.main.dock`).
 pub(super) const DOCK_HEIGHT: f32 = 188.0;
 
-/// The pane's own state: whether Close shut it and whether ⌘J expanded the
-/// Compact dock.
-#[derive(Debug, Clone, Copy, Default)]
+/// Below this page width (the review in the right sidebar, about 650 px)
+/// the side pane would leave the diff under 380 px, so the pane stacks above
+/// the diff instead: the pane plus the narrowest useful diff.
+pub(super) const STACK_BELOW: f32 = PANE_WIDTH * 2.0;
+/// The stacked pane's share of the page height.
+const STACKED_PANE_SHARE: f32 = 0.45;
+
+/// Whether a page this wide stacks the pane above the diff (`0.0`: not
+/// measured yet, so the side layout).
+pub(super) fn stacks(width: f32) -> bool {
+    width > 0.0 && width < STACK_BELOW
+}
+
+/// The pane's own state: whether Close shut it, whether ⌘J expanded the
+/// Compact dock, and the page width the last paint measured.
+#[derive(Debug, Clone, Default)]
 pub(super) struct PaneState {
     pub(super) closed: bool,
     pub(super) dock: crate::pane_dock::PaneDock,
+    pub(super) page_width: std::rc::Rc<std::cell::Cell<f32>>,
 }
 
 /// The steps the pane lists: every step, or (Compact) only the current one.
@@ -87,6 +101,12 @@ impl Walkthrough {
             crate::ui_style::current(cx).behavior.pane_dock,
             !self.pane.closed,
         )
+    }
+
+    /// Whether esc closes the pane: it is open, in any layout (its Close
+    /// button shows the esc chip everywhere).
+    pub(crate) fn esc_closes_pane(&self) -> bool {
+        !self.pane.closed
     }
 
     /// ⌘J and the dock header's control.
@@ -220,8 +240,28 @@ impl Walkthrough {
         sections
     }
 
-    /// The page: diff beside the pane, or (Compact) the pane over the
-    /// docked diff.
+    /// An invisible layer that records the page width while it paints and
+    /// repaints when it changes, so a narrow page can stack the pane.
+    fn page_width_probe(&self, cx: &mut Context<Self>) -> AnyElement {
+        let measured = self.pane.page_width.clone();
+        let view = cx.entity_id();
+        gpui::canvas(
+            move |bounds, _, cx| {
+                let width = f32::from(bounds.size.width);
+                if (measured.get() - width).abs() >= 1.0 {
+                    measured.set(width);
+                    cx.notify(view);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+        .into_any_element()
+    }
+
+    /// The page: diff beside the pane, the pane above the diff when the page
+    /// is narrow, or (Compact) the pane over the docked diff.
     pub(super) fn layout(
         &self,
         diff: Option<AnyElement>,
@@ -258,10 +298,36 @@ impl Walkthrough {
                 .into_any_element();
         }
         let split = self.pane.dock.layout(behavior.pane_dock, true);
+        if !split.is_docked() && stacks(self.pane.page_width.get()) {
+            // Narrow (the right sidebar): the pane above the diff, so the
+            // diff keeps the full width.
+            return div()
+                .size_full()
+                .relative()
+                .flex()
+                .flex_col()
+                .child(self.page_width_probe(cx))
+                .child(
+                    div()
+                        .id("review-pane")
+                        .debug_selector(|| "review-pane".into())
+                        .flex_none()
+                        .w_full()
+                        .h(gpui::relative(STACKED_PANE_SHARE))
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .when(behavior.pane_fill, |el| el.bg(theme.pane_bg()))
+                        .child(pane),
+                )
+                .child(div().flex_1().min_h_0().w_full().child(diff))
+                .into_any_element();
+        }
         if !split.is_docked() {
             return div()
                 .size_full()
+                .relative()
                 .flex()
+                .child(self.page_width_probe(cx))
                 .child(div().flex_1().min_w_0().h_full().child(diff))
                 .child(
                     div()
@@ -318,6 +384,14 @@ impl Walkthrough {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_narrow_page_stacks_the_pane_above_the_diff() {
+        assert!(!stacks(0.0), "unmeasured: the side layout");
+        assert!(stacks(650.0), "the right sidebar stacks");
+        assert!(!stacks(STACK_BELOW), "the diff keeps at least the pane's width beside it");
+        assert!(!stacks(1200.0));
+    }
 
     fn step(risk: ReviewRisk) -> ReviewStep {
         serde_json::from_value(serde_json::json!({

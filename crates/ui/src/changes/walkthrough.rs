@@ -1739,6 +1739,68 @@ mod tests {
     }
 
     #[gpui::test]
+    fn esc_closes_the_open_pane_in_minimal_but_cmd_j_stays_compact_only(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let layout = |label: &str| {
+            *crate::ui_style::UiLayout::ALL
+                .iter()
+                .find(|layout| layout.label().eq_ignore_ascii_case(label))
+                .expect("layout")
+        };
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            cx.set_global(Theme::dark());
+            crate::ui_style::init_with_layout(
+                crate::ui_style::UiStyleId::ALL[0],
+                layout("minimal"),
+                cx,
+            );
+        });
+        let (review, files) = fixture();
+        let (view, vcx) = cx.add_window_view(|_, cx| Walkthrough {
+            review: review.into(),
+            scope_map_risks: Arc::default(),
+            scope_map_revision: None,
+            files: Arc::new(files),
+            coverage: None,
+            viewed: BTreeSet::new(),
+            file_progress: None,
+            seen: HashSet::new(),
+            target_selected: true,
+            selected: 0,
+            note_expanded: false,
+            note_height: Rc::new(Cell::new(0.0)),
+            tour: true,
+            stale_head: None,
+            focus: cx.focus_handle(),
+            changes: None,
+            _changes_observer: None,
+            step_input: None,
+            _step_input_events: None,
+            step_panel: None,
+            step_task: None,
+            step_cancelled: None,
+            pane: Default::default(),
+        });
+        let keys = |vcx: &mut gpui::VisualTestContext| {
+            view.read_with(vcx, |view, cx| (view.esc_closes_pane(), view.dock_owns_keys(cx)))
+        };
+        assert_eq!(keys(vcx), (true, false), "Minimal: esc closes the pane; no dock for ⌘J");
+        view.update(vcx, |view, cx| view.close_pane(cx));
+        assert_eq!(keys(vcx), (false, false), "a closed pane lets esc through");
+        view.update(vcx, |view, cx| view.open_pane(cx));
+        vcx.update(|_, cx| {
+            crate::ui_style::init_with_layout(
+                crate::ui_style::UiStyleId::ALL[0],
+                layout("compact"),
+                cx,
+            )
+        });
+        assert_eq!(keys(vcx), (true, true), "Compact: esc and ⌘J both belong to the pane");
+    }
+
+    #[gpui::test]
     fn review_keys_do_not_intercept_the_diff_filter(cx: &mut gpui::TestAppContext) {
         use crate::changes::{
             FileHorizontalState, ParsedDiff, file_list::parse_diff_tree,

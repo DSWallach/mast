@@ -38,6 +38,17 @@ steps:
     caption: Reopen the pane.
   - expect: { visible: "#review-pane" }
     caption: The pane is back beside the diff.
+  - key: "escape"
+    caption: Press esc in Minimal.
+  - expect:
+      visible: "#review-pane-open"
+      not_visible: "#review-pane"
+    criterion: review-dock.esc-closes-minimal
+    caption: esc shuts the pane in Minimal too, as its Close chip says.
+  - click: "#review-pane-open"
+    caption: Reopen the pane.
+  - expect: { visible: "#review-pane" }
+    caption: The pane is back beside the diff.
   - key: "mod-,"
     caption: Open Settings.
   - click: "#settings-nav-Appearance"

@@ -590,6 +590,71 @@ fn rail_arrows_move_the_highlight_and_scroll_without_wrapping(cx: &mut TestAppCo
     assert!(rail_focused(&tab, vcx), "the rail keeps focus");
 }
 
+/// The layout with this label (layouts are looked up by label, not named).
+fn layout(label: &str) -> crate::ui_style::UiLayout {
+    *crate::ui_style::UiLayout::ALL
+        .iter()
+        .find(|layout| layout.label().eq_ignore_ascii_case(label))
+        .expect("layout")
+}
+
+#[gpui::test]
+fn cmd_alt_s_unfolds_and_focuses_the_rail_in_every_layout(cx: &mut TestAppContext) {
+    for label in ["compact", "minimal", "guided"] {
+        let _dir = init_ui(cx);
+        cx.update(|cx| crate::ui_style::set_layout_in_memory(layout(label), cx));
+        let (tab, _probe, vcx) = open(cx, ArtifactKind::Markdown, &long_plan());
+        let folds = label == "compact";
+        assert_eq!(
+            vcx.debug_bounds("artifact-index-row-0").is_none(),
+            folds,
+            "{label}: only Compact starts with the rail folded"
+        );
+        focus_tab(&tab, vcx);
+        for press_ix in 0..2 {
+            press(vcx, &key("mod-alt-s"));
+            assert!(
+                vcx.debug_bounds("artifact-index-row-0").is_some(),
+                "{label}: ⌥⌘S #{press_ix} leaves the rail open"
+            );
+            assert!(rail_focused(&tab, vcx), "{label}: ⌥⌘S #{press_ix} focuses the rail");
+        }
+        press(vcx, "escape");
+        assert!(!rail_focused(&tab, vcx), "{label}: escape leaves the rail");
+    }
+}
+
+#[gpui::test]
+fn a_rail_question_row_scrolls_to_its_card_and_focuses_the_document(cx: &mut TestAppContext) {
+    let _dir = init_ui(cx);
+    let long: String = (0..60).map(|n| format!("Filler paragraph {n}.\n\n")).collect();
+    let plan = format!(
+        "# Plan\n\n{long}## Steps\n\n> [!question] Q-1 · First?\n> status: open\n\n{long}\
+         ## Risks\n\n{long}> [!question] Q-2 · Second?\n> blocking: true\n> status: open\n\n{long}"
+    );
+    let (tab, _probe, vcx) = open(cx, ArtifactKind::Markdown, &plan);
+    let card = |vcx: &mut VisualTestContext, id: &str| {
+        tab.read_with(vcx, |tab, cx| {
+            tab.markdown_for_tests().unwrap().read(cx).question_block(id)
+        })
+        .expect("card")
+    };
+    for id in ["Q-2", "Q-1"] {
+        let row = vcx
+            .debug_bounds(&format!("artifact-rail-question-{id}"))
+            .expect("rail row");
+        vcx.simulate_click(row.center(), gpui::Modifiers::default());
+        settle(vcx);
+        assert_eq!(top_block(&tab, vcx), card(vcx, id), "{id}: its card is at the top");
+        assert!(!rail_focused(&tab, vcx), "{id}: focus moves to the document");
+        let in_preview = vcx.update(|window, cx| {
+            let preview = tab.read(cx).markdown_for_tests().expect("preview");
+            preview.read(cx).focus.is_focused(window)
+        });
+        assert!(in_preview, "{id}: the document has focus");
+    }
+}
+
 #[gpui::test]
 fn clicking_a_rail_row_focuses_the_rail_and_enter_or_escape_leave_it(cx: &mut TestAppContext) {
     let _dir = init_ui(cx);

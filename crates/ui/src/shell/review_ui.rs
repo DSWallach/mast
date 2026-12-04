@@ -53,6 +53,22 @@ impl Shell {
             .cloned()
     }
 
+    /// The Review route with the walkthrough pane open, in any layout: esc
+    /// closes the pane before it reaches the agent (⌘J stays Compact-only).
+    pub(super) fn review_pane_page(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<Entity<crate::changes::walkthrough::Walkthrough>> {
+        if !matches!(self.route, Route::Review) {
+            return None;
+        }
+        let (_, _, host) = self.review_hosts.get(&self.active_chat)?;
+        host.read(cx)
+            .walkthrough()
+            .filter(|view| view.read(cx).esc_closes_pane())
+            .cloned()
+    }
+
     pub(super) fn render_review(&mut self, expanded: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();
         let host = self.review_host(cx);

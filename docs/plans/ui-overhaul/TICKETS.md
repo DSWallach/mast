@@ -163,6 +163,8 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
 - T7 review nits (f426a94a, 7a9cdcb1): the capped rule lags one frame; section_is_open ignores the layout; the docked Items title is about 70 px; native approvals are counted under Asks; add tests for a many-option wizard and the Compact 232 px cap.
 - T10 review nits (da626ef4): directive CardState entries are never removed per project, and the card body's scroll position carries over after Review later; drop a project's entry when its card goes and reset the scroll on reopen.
 - T10 review nit: `RequiredActionsList::directive_cards_open` (required_actions_view.rs:440) is used only by the preview snapshots but is compiled into release builds; gate it behind the snapshot feature.
+- T9b review nits (96990dec): the walkthrough risk chip uses the warning colour at 0 risks (use the muted chip then); the `walkthrough` preview has one step and no diff, so Compact's current-step-only list never shows (give the fixture several steps and a diff); Guided revision rows in the artifact contents rail lack time and author (`rev N · note` only).
+- Base scenarios (from T9b): compact-dock.yaml and scheduled-dock.yaml scroll −600 and probably click #layout-card-Compact off-screen now that TM's Role colours section moves the Layout chooser down; rerun, use −1400 plus an on-screen check like review-dock.
 
 ## After D-70 is approved
 

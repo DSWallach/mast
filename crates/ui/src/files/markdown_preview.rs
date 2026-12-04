@@ -1267,6 +1267,14 @@ impl MarkdownPreview {
         crate::artifacts::outline::markdown_headings(&self.tree)
     }
 
+    /// The top-level block of the question card with this id (`Q-n`).
+    pub(crate) fn question_block(&self, id: &str) -> Option<usize> {
+        self.tree.blocks.iter().position(|top| {
+            matches!(&top.block, Block::Question(card)
+                if card.id.as_deref().is_some_and(|card_id| card_id.eq_ignore_ascii_case(id)))
+        })
+    }
+
     /// Scroll block `ix` to the top of the preview.
     pub(crate) fn scroll_to_block(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.list.scroll_to(ListOffset {

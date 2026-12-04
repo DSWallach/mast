@@ -32,6 +32,7 @@ impl ArtifactTab {
         &mut self,
         artifact: &ArtifactView,
         theme: &Theme,
+        cx: &mut gpui::Context<Self>,
     ) -> Vec<AnyElement> {
         let guided = theme.ui_style.behavior.detail_columns;
         let header = |label: &'static str| {
@@ -66,7 +67,6 @@ impl ArtifactTab {
                 .children(
                     mark.map(|(glyph, color)| div().flex_none().text_color(color).child(glyph)),
                 )
-                .into_any_element()
         };
         let mut out = Vec::new();
         let questions = self.plan_questions(artifact.kind);
@@ -75,12 +75,23 @@ impl ArtifactTab {
             for question in &questions {
                 let open = question.status == PlanQuestionStatus::Open;
                 let mark = (open && question.blocking).then_some(("!", theme.danger));
-                out.push(row(
-                    format!("artifact-rail-question-{}", question.id),
-                    format!("{} {}", question.id, short_line(&question.text, 28)),
-                    mark,
-                    !open,
-                ));
+                let selector = format!("artifact-rail-question-{}", question.id);
+                let id = question.id.clone();
+                out.push(
+                    row(
+                        selector.clone(),
+                        format!("{} {}", question.id, short_line(&question.text, 28)),
+                        mark,
+                        !open,
+                    )
+                    .id(SharedString::from(selector))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(theme.text))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.goto_question(&id, window, cx)
+                    }))
+                    .into_any_element(),
+                );
             }
         }
         let comments = self.comment_rows(artifact);
@@ -92,12 +103,24 @@ impl ArtifactTab {
                     CommentState::Outdated => Some(("outdated", theme.warning)),
                     CommentState::Resolved => Some(("addressed", theme.text_faint)),
                 };
-                out.push(row(
-                    format!("artifact-rail-comment-{}", comment.comment.id),
-                    short_line(&comment.comment.text, 28),
-                    state,
-                    comment.state == CommentState::Resolved,
-                ));
+                let selector = format!("artifact-rail-comment-{}", comment.comment.id);
+                let id = comment.comment.id.clone();
+                out.push(
+                    row(
+                        selector.clone(),
+                        short_line(&comment.comment.text, 28),
+                        state,
+                        comment.state == CommentState::Resolved,
+                    )
+                    .id(SharedString::from(selector))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(theme.text))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus_comment(&id, cx);
+                        this.focus_document(window, cx);
+                    }))
+                    .into_any_element(),
+                );
             }
         }
         if guided {
@@ -110,12 +133,15 @@ impl ArtifactTab {
                     } else {
                         format!("rev {} · {note}", revision.id)
                     };
-                    out.push(row(
-                        format!("artifact-rail-revision-{}", revision.id),
-                        text,
-                        None,
-                        revision.id != artifact.current_revision,
-                    ));
+                    out.push(
+                        row(
+                            format!("artifact-rail-revision-{}", revision.id),
+                            text,
+                            None,
+                            revision.id != artifact.current_revision,
+                        )
+                        .into_any_element(),
+                    );
                 }
             }
             out.push(header("Stored"));
