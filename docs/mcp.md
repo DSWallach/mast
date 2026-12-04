@@ -198,6 +198,59 @@ A worker whose single tool call stays open (a hung wait loop, an ssh that never 
 
 A project Manager can reach chats in its managed project, including archived chats where the action supports them; the grant does not extend to unrelated projects.
 
+### Publishing a review: `review_publish`
+
+`review_publish {target | prUrl + headSha, review}` validates a
+`mast.review/v1` review against the merge-base diff and publishes it as the
+chat's review artifact. Every argument error ends with the complete example
+below, so the first refusal shows every field.
+
+| Field | Shape |
+| --- | --- |
+| `target` | `{kind: "branch", checkoutPath or repo, baseSha or baseRef, headSha}` or `{kind: "pr", repo, number, baseSha, headSha}`. Instead of `target`, pass `prUrl` with `headSha` and `review.pr {repo, number, baseSha, headSha}`. |
+| `review.schema` | `"mast.review/v1"` |
+| `review.summary` | One string of 3 to 8 lines separated by `\n`. An array is refused (`invalid type: sequence, expected a string`). |
+| `review.steps[]` | `{id, title, file, hunks: [{newStart, newEnd}], what, why, risk, riskNote, tags}`, all required; `risk` is `none`, `low`, `med` or `high`; `group` is optional. |
+| `review.highlights[]` | `{kind, severity, text, anchor: {file, side: "left" or "right", startLine, endLine}}`; `kind` is `risk`, `missing-tests`, `behaviour-change`, `security`, `migration`, `perf` or `style`. |
+| `review.questions[]` | Strings, or objects with `question` or `text`. |
+| `review.suggestedComments[]` | `{anchor, body, severity}`, optional `id` and `suggestion`. Never posted by Mast. |
+| `review.verdictHint` | Optional; never posted. |
+
+```json
+{"target": {"kind": "branch", "checkoutPath": "/abs/path/to/worktree", "baseSha": "<full base sha>", "headSha": "<full head sha>"},
+ "review": {"schema": "mast.review/v1",
+  "summary": "Adds range checks to the parser\nTests cover reversed and empty ranges\nOne risk: empty input",
+  "steps": [{"id": "s1", "title": "Validate ranges", "file": "src/lib.rs", "hunks": [{"newStart": 10, "newEnd": 24}],
+             "what": "Rejects reversed ranges", "why": "Reversed ranges panicked", "risk": "low",
+             "riskNote": "Covered by new tests", "tags": ["validation"]}],
+  "highlights": [{"kind": "risk", "severity": "med", "text": "Empty input still overflows",
+                  "anchor": {"file": "src/lib.rs", "side": "right", "startLine": 12, "endLine": 14}}],
+  "questions": ["Is the 4096 limit intended?"],
+  "suggestedComments": [{"anchor": {"file": "src/lib.rs", "side": "right", "startLine": 13, "endLine": 13},
+                         "body": "Use checked_add here", "severity": "low"}]}}
+```
+
+**What refuses a review.** Only structural problems: a missing or mistyped
+field, a schema other than `mast.review/v1`, commits that do not resolve or a
+head that does not match, a step with no hunks, a step hunk that is not a
+right-side hunk of the diff (the error lists the valid hunks per file), and
+duplicate suggested-comment ids. A review with no steps is accepted.
+
+**Anchors outside the diff.** A highlight or suggested-comment anchor never
+refuses the review. One inside a hunk of its file and side is kept. One that
+overlaps a hunk is clamped to it, and one within 3 lines of a hunk (the diff's
+context width) is moved onto that hunk's nearest line. A reversed range is read
+as the lines it names. Any other anchor (another file, no lines on that side,
+or further away) is dropped from the published review. The reply then carries
+`warnings`, one per moved or dropped anchor, such as
+`review.highlights[2]: dropped anchor src/lib.rs:80-82 (right): it is 56 lines
+from the nearest hunk. Valid right hunks in src/lib.rs: 10-24. It was left out
+of the published review; republish with a corrected anchor to restore it.`
+Republish to fix them. `warnings` is absent when every anchor was kept.
+
+Steps do not depend on highlights: a step whose highlights were all dropped is
+published without them, with its own hunks unchanged.
+
 ### Build queue: `build_*`
 
 Six compact tools queue and follow builds on the shared build queue (`build_jobs`), so a chat does not run Cargo itself. Each schema is under 600 bytes. Workers and coordinator chats see all six. A Verifier sees only `build_list`, `build_status` and `build_log`, and cannot start, wait for or cancel a build; what it can read is [limited by how roles are assigned](#role-scoped-catalog-and-quota_status). The queue must be configured on the engine, otherwise every call fails with "build queue is unavailable: <reason>" (not configured, disabled, or what is wrong with the profile).

@@ -749,7 +749,7 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::REVIEW_PUBLISH,
-            description: "Publish a review for a PR or committed branch range. summary is one string of 3–8 lines separated by newlines. Risk: none means no risk, low means limited risk, med means material risk, high means severe risk. Hunks and anchors must match valid merge-base diff hunks; errors list the valid hunks. Verdict hints and suggested comments are never posted. Example: {\"prUrl\":\"https://github.com/a/b/pull/1\",\"headSha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"review\":{\"schema\":\"mast.review/v1\",\"pr\":{\"repo\":\"a/b\",\"number\":1,\"headSha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"baseSha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"summary\":\"Reviewed changes\\nChecked tests\\nNo findings\",\"steps\":[],\"highlights\":[],\"questions\":[],\"suggestedComments\":[]}}",
+            description: intern(format!("Publish a review for a PR or committed branch range. summary is one string of 3–8 lines separated by newlines, never an array. Every step needs id, title, file, hunks [{{newStart, newEnd}}], what, why, risk, riskNote and tags. Risk: none means no risk, low means limited risk, med means material risk, high means severe risk. Step hunks must match valid merge-base diff hunks; errors list the valid hunks. A highlight or suggested-comment anchor outside the diff does not refuse the review: it is moved onto a hunk of the same file and side within {} lines, or dropped, and the reply's warnings name each one with the valid hunks. Verdict hints and suggested comments are never posted. Example: {}", mast_proto::REVIEW_REANCHOR_LINES, mast_proto::agent_tools::REVIEW_PUBLISH_EXAMPLE)),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -792,7 +792,7 @@ fn review_schema() -> Value {
     json!({"type": "object", "properties": {
         "schema": {"type": "string", "enum": ["mast.review/v1"]},
         "pr": {"type": "object", "properties": {"repo": {"type": "string"}, "number": {"type": "integer", "minimum": 0}, "headSha": {"type": "string"}, "baseSha": {"type": "string"}}, "required": ["repo", "number", "headSha", "baseSha"]},
-        "summary": {"type": "string"}, "verdictHint": {"type": "string"},
+        "summary": {"type": "string", "description": "One string of 3–8 lines separated by newlines; an array is refused."}, "verdictHint": {"type": "string"},
         "steps": {"type": "array", "items": {"type": "object", "properties": {
             "id": {"type": "string"}, "title": {"type": "string"}, "file": {"type": "string"},
             "hunks": {"type": "array", "items": {"type": "object", "properties": {"newStart": {"type": "integer", "minimum": 0}, "newEnd": {"type": "integer", "minimum": 0}, "hunkHash": {"type": "string"}}, "required": ["newStart", "newEnd"]}},
@@ -803,6 +803,32 @@ fn review_schema() -> Value {
         "suggestedComments": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string", "description": "Stable identifier across review revisions."}, "anchor": anchor, "body": {"type": "string"}, "severity": {"type": "string"}, "suggestion": {"type": "string"}}, "required": ["anchor", "body", "severity"]}}
     }, "required": ["schema", "summary", "steps", "highlights", "questions", "suggestedComments"],
        "description": "With prUrl, pr is required. With target, Mast supplies pr when omitted."})
+}
+
+/// The compact `review` schema: every field name a step, highlight and
+/// suggested comment needs, typed, without descriptions, hash fields or the
+/// highlight kind list (C29).
+fn compact_review_schema() -> Value {
+    let string = json!({"type": "string"});
+    let line = json!({"type": "integer"});
+    json!({"type": "object", "properties": {
+        "schema": {"type": "string", "enum": ["mast.review/v1"]},
+        "pr": {"type": "object"},
+        "summary": string,
+        "steps": {"type": "array", "items": {"type": "object", "properties": {
+            "id": string, "title": string, "file": string,
+            "hunks": {"type": "array", "items": {"type": "object", "properties": {"newStart": line, "newEnd": line}, "required": ["newStart", "newEnd"]}},
+            "what": string, "why": string, "risk": {"type": "string", "enum": ["none", "low", "med", "high"]},
+            "riskNote": string, "tags": {"type": "array", "items": string}
+        }, "required": ["id", "title", "file", "hunks", "what", "why", "risk", "riskNote", "tags"]}},
+        "highlights": {"type": "array", "items": {"type": "object", "properties": {
+            "kind": string, "severity": string, "text": string,
+            "anchor": {"type": "object", "properties": {"file": string, "side": {"type": "string", "enum": ["left", "right"]}, "startLine": line, "endLine": line}, "required": ["file", "side", "startLine", "endLine"]}
+        }, "required": ["kind", "severity", "text", "anchor"]}},
+        "questions": {"type": "array", "items": string},
+        "suggestedComments": {"type": "array", "items": {"type": "object", "properties": {"anchor": {"type": "object"}, "body": string, "severity": string}, "required": ["anchor", "body", "severity"]}},
+        "verdictHint": string
+    }, "required": ["schema", "summary", "steps", "highlights", "questions", "suggestedComments"]})
 }
 
 /// Chat diff target tools (agent mode only; `m0-contract.md`, "Amendment:
@@ -1019,7 +1045,7 @@ pub(super) fn approved_build_catalog() -> Vec<ToolDef> {
     ]
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) enum ToolCatalogProfile {
     #[default]
     Full,
@@ -1261,21 +1287,8 @@ impl ToolCatalogProfile {
                 tool.description = "Read this chat's published review, or null. Select with prUrl or target (kind pr or branch, headSha, repo, base fields); omit both for the latest.";
             }
             agent_tool_names::REVIEW_PUBLISH => {
-                tool.description = "Publish a mast.review/v1 review with target (or prUrl+headSha+review.pr), 3-8 line summary, steps, highlights, questions and suggestedComments.";
-                tool.input_schema["properties"]["review"] = json!({
-                    "type": "object",
-                    "properties": {
-                        "schema": {"type": "string", "enum": ["mast.review/v1"]},
-                        "pr": {"type": "object"},
-                        "summary": {"type": "string"},
-                        "steps": {"type": "array", "items": {"type": "object"}},
-                        "highlights": {"type": "array", "items": {"type": "object"}},
-                        "questions": {"type": "array", "items": {"type": "string"}},
-                        "suggestedComments": {"type": "array", "items": {"type": "object"}},
-                        "verdictHint": {"type": "string"}
-                    },
-                    "required": ["schema", "summary", "steps", "highlights", "questions", "suggestedComments"]
-                });
+                tool.description = "Publish a mast.review/v1 review for target (or prUrl+headSha+review.pr). summary is one string. Anchors off the diff are moved or dropped with warnings.";
+                tool.input_schema["properties"]["review"] = compact_review_schema();
             }
             mast_proto::mast_management::TOOL => {
                 tool.description = "Personal assistant only: view/manage Mast across all Spaces (schedules, sessions, Spaces, devices, outline, settings). Call with {} for guide.";
