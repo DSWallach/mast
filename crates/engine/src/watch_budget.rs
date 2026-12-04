@@ -61,8 +61,8 @@ impl Watcher {
     }
 }
 
-/// A conservative snapshot of visible inotify consumption for this user. Other
-/// processes may be inaccessible; the kernel's errors remain the final guard.
+/// Engine-local inotify consumption. Other processes also consume the user's
+/// quota; kernel registration errors remain the final guard.
 #[derive(Clone, Copy, Debug)]
 struct InotifyUsage {
     instances: usize,
@@ -80,7 +80,6 @@ impl InotifyUsage {
 
 #[cfg(target_os = "linux")]
 fn sample_inotify_usage() -> Option<InotifyUsage> {
-    use std::os::unix::fs::MetadataExt;
     let read_limit = |name: &str| -> Option<usize> {
         std::fs::read_to_string(format!("/proc/sys/fs/inotify/{name}")).ok()?.trim().parse().ok()
     };
@@ -89,17 +88,11 @@ fn sample_inotify_usage() -> Option<InotifyUsage> {
         max_instances: read_limit("max_user_instances")?,
         max_watches: read_limit("max_user_watches")?,
     };
-    let uid = unsafe { libc::geteuid() };
-    for process in std::fs::read_dir("/proc").ok()?.flatten() {
-        if !process.file_name().to_string_lossy().bytes().all(|c| c.is_ascii_digit()) { continue; }
-        if process.metadata().ok().is_none_or(|meta| meta.uid() != uid) { continue; }
-        let Ok(fds) = std::fs::read_dir(process.path().join("fd")) else { continue };
-        for fd in fds.flatten() {
-            if std::fs::read_link(fd.path()).ok().is_none_or(|p| p != std::path::Path::new("anon_inode:inotify")) { continue; }
-            usage.instances += 1;
-            if let Ok(info) = std::fs::read_to_string(process.path().join("fdinfo").join(fd.file_name())) {
-                usage.watches += info.lines().filter(|line| line.starts_with("inotify wd:")).count();
-            }
+    for fd in std::fs::read_dir("/proc/self/fd").ok()?.flatten() {
+        if std::fs::read_link(fd.path()).ok().is_none_or(|p| p != std::path::Path::new("anon_inode:inotify")) { continue; }
+        usage.instances += 1;
+        if let Ok(info) = std::fs::read_to_string(std::path::Path::new("/proc/self/fdinfo").join(fd.file_name())) {
+            usage.watches += info.lines().filter(|line| line.starts_with("inotify wd:")).count();
         }
     }
     Some(usage)
