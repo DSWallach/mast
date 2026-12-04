@@ -51,9 +51,6 @@ pub fn render_to_png_with_layout<V: Render + 'static>(
         gpui_base::init(cx);
         ui_style::init_with_layout(style, layout, cx);
         Theme::install(appearance, cx);
-        if std::env::var_os("MAST_PREVIEW_ROLE_STRIPES").is_some() {
-            Theme::enable_worker_colour_for_preview(cx);
-        }
     });
     let window = cx.open_window(size, build_view)?;
     cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear())?;

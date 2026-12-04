@@ -1188,6 +1188,12 @@ impl Theme {
     }
 
     fn configured_worker_colour(cx: &App) -> bool {
+        // The role stripe previews run without saved settings and show the
+        // Worker stripe too.
+        #[cfg(feature = "snapshot")]
+        if std::env::var_os("MAST_PREVIEW_ROLE_STRIPES").is_some() {
+            return true;
+        }
         crate::settings::current_ref(cx).is_some_and(|settings| settings.worker_role_colour)
     }
 
@@ -1195,14 +1201,6 @@ impl Theme {
     /// Appearance → Role colours turns it on.
     pub fn worker_colour_enabled(&self) -> bool {
         self.worker_colour
-    }
-
-    /// Turns the Worker colour on in the installed theme, for the role
-    /// stripe previews (`MAST_PREVIEW_ROLE_STRIPES`), which run without
-    /// saved settings.
-    #[cfg(feature = "snapshot")]
-    pub(crate) fn enable_worker_colour_for_preview(cx: &mut App) {
-        cx.global_mut::<Theme>().worker_colour = true;
     }
 
     #[cfg(test)]
