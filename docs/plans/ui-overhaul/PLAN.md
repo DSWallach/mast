@@ -65,8 +65,8 @@ State values: Not started · In progress · In review · Verified · Gap.
 | R14 | Dialogs (05): Start Chat, New item, Hand off with the directives strip (Accept all on by default) | T8 | previews hand-off-directives, start chat ×3 | §Dialogs | I | Verified (T8 merged 68159dc66) |
 | R15 | Settings (06): Token usage ledger, Accounts with caps | T9 | previews token-usage, settings-accounts ×3 | §Settings | T | Verified (T9a merged 652e03eeb) |
 | R16 | Scheduled tasks (07): table with next and last run, definition and run-history pane | T9 | preview scheduled ×3 | §Scheduled | T | Verified (T9a merged 652e03eeb) |
-| R17 | Review (08): viewed state, diff threads and suggestions, walkthrough, checks, submit | T9 | preview walkthrough ×3 | §Review | T | In progress (T9) |
-| R18 | Artifacts (09): plan with questions in place and contents rail; options side by side | T9 | preview artifact ×3 | §Artifacts | T | In progress (T9) |
+| R17 | Review (08): viewed state, diff threads and suggestions, walkthrough, checks, submit | T9 | preview walkthrough ×3 | §Review | T | Verified (T9b merged 9565d901a) |
+| R18 | Artifacts (09): plan with questions in place and contents rail; options side by side | T9 | preview artifact ×3 | §Artifacts | T | Verified (T9b merged 9565d901a) |
 | R19 | Status surfaces (10): command palette, running chats popover with Builds, menu bar item | T6 | previews builds ×3 | §Status | S | Verified (T6 merged 097b5bd93) |
 | R20 | Directive changes reach David by six routes: bell FYI count apart from blocking, header and Manager top-bar chip, Compact status bar and menu bar count, hand-off strip, per-project confirm/lapse notice, item Directives entry. Also the Hand-off contents card and Open diff table | T10 | previews needs-you-directives, hand-off-directives ×3 | §Directives | S | Verified (T10 merged a8edc6de8) |
 | R21 | Swarm: Active Leads table, quota per provider window with burn per Lead and projection, Guided S0–S7 strip | T11 | preview details-swarm ×3 | §Swarm | S | Not started |
