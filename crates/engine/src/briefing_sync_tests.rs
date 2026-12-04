@@ -805,7 +805,6 @@ async fn a_deleted_space_takes_its_briefing_rows_and_bindings_with_it() {
 /// refused.
 #[tokio::test]
 async fn the_briefing_rpc_reads_and_writes_settings_and_bindings() {
-    use mast_proto::briefing::BriefingRequest;
     let (_dir, ws) = host();
     let now = et("09:00");
     ws.create_space("sp", "dev", "/w/sp", None, false).unwrap();

@@ -1461,7 +1461,7 @@ fn sweep_orphans(workspace: &WorkspaceHost, now: i64, report: &mut PassReport) {
         .into_iter()
         .filter_map(|(id, row)| row.ok().map(|s| (id, s)))
         .collect();
-    let mut delete = |kind: &str, id: &str, report: &mut PassReport| {
+    let delete = |kind: &str, id: &str, report: &mut PassReport| {
         if workspace.delete_briefing_row(kind, id) {
             report.deleted += 1;
         }
