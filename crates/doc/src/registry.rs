@@ -445,6 +445,41 @@ struct PersistedState {
     pending: Vec<PendingBatch>,
 }
 
+/// Borrowing twin of [`PersistedState`] for [`RegistryDoc::to_bytes`]: same
+/// fields in the same order, so the bytes are identical.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedStateRef<'a> {
+    v: u32,
+    resync_epoch: u32,
+    device_id: &'a str,
+    server_seq: u64,
+    gc_floor: u64,
+    clock: &'a HlcClock,
+    rows: RowsRef<'a>,
+    pending: &'a [PendingBatch],
+}
+
+struct RowsRef<'a>(&'a HashMap<String, HashMap<String, RegistryRow>>);
+
+impl Serialize for RowsRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.values().flat_map(|by_id| by_id.values()))
+    }
+}
+
+/// See [`RegistryDoc::persist_mark`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistMark {
+    generation: u64,
+    server_seq: u64,
+    gc_floor: u64,
+    clock_ms: i64,
+    clock_counter: u32,
+    pending: usize,
+    batches_written: u64,
+}
+
 /// The local registry replica. Pure data — no I/O, no async; the transport
 /// (`mast_sync::RegistryClient`) and the engine host drive it under a lock.
 pub struct RegistryDoc {
@@ -568,21 +603,36 @@ impl RegistryDoc {
 
     // (see PersistedState::resync_epoch)
 
-    pub fn to_bytes(&self) -> Result<Vec<u8>, DocError> {
-        let rows = self
-            .authoritative
-            .values()
-            .flat_map(|m| m.values().cloned())
-            .collect();
-        let state = PersistedState {
-            v: 1,
-            resync_epoch: CURRENT_RESYNC_EPOCH,
-            device_id: self.device_id.clone(),
+    /// Cheap fingerprint of everything [`Self::to_bytes`] writes. Every row,
+    /// cursor or queue change bumps [`Self::generation`]. The clock and queue
+    /// length are included too, because minting an HLC moves the clock
+    /// without a row write. Equal marks mean equal snapshots, so a host can
+    /// skip re-encoding and rewriting a snapshot that is already on disk.
+    pub fn persist_mark(&self) -> PersistMark {
+        PersistMark {
+            generation: self.generation,
             server_seq: self.server_seq,
             gc_floor: self.gc_floor,
-            clock: self.clock.clone(),
-            rows,
-            pending: self.pending.clone(),
+            clock_ms: self.clock.last_ms,
+            clock_counter: self.clock.counter,
+            pending: self.pending.len(),
+            batches_written: self.batches_written,
+        }
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, DocError> {
+        // Serialized by reference: the registry is tens of MB, and a deep
+        // clone of every row doubled the allocation and the time the caller
+        // holds the registry lock. The bytes match `PersistedState`.
+        let state = PersistedStateRef {
+            v: 1,
+            resync_epoch: CURRENT_RESYNC_EPOCH,
+            device_id: &self.device_id,
+            server_seq: self.server_seq,
+            gc_floor: self.gc_floor,
+            clock: &self.clock,
+            rows: RowsRef(&self.authoritative),
+            pending: &self.pending,
         };
         Ok(serde_json::to_vec(&state)?)
     }
