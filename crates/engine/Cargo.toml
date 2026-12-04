@@ -44,6 +44,7 @@ tracing.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 chrono-tz = "0.10"
+iana-time-zone = "0.1"
 notify.workspace = true
 portable-pty.workspace = true
 base64 = "0.22"
@@ -52,6 +53,7 @@ libc.workspace = true
 gethostname.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 sha2.workspace = true
+pulldown-cmark.workspace = true
 reqwest.workspace = true
 ignore.workspace = true
 grep-matcher = "0.1"

@@ -1624,9 +1624,10 @@ impl AgentToolsService {
         let kind = match arguments.get("kind").and_then(Value::as_str).map(str::trim) {
             None | Some("") | Some("scheduled-results") => crate::briefing::BriefingKind::ScheduledResults,
             Some(mast_proto::MANAGER_STATUS_KIND) => crate::briefing::BriefingKind::ManagerStatus,
+            Some("edition") => return self.briefing_edition(&caller.space_id, arguments),
             Some(other) => {
                 return Err(AgentToolError::invalid(format!(
-                    "kind must be scheduled-results or manager-status, not {other:?}"
+                    "kind must be scheduled-results, manager-status or edition, not {other:?}"
                 )));
             }
         };
@@ -1674,6 +1675,44 @@ impl AgentToolsService {
             "briefings": entries.iter().map(crate::briefing::BriefingEntry::to_json).collect::<Vec<_>>(),
             "needYou": need_you,
         }))
+    }
+
+    /// `briefing_read {kind: "edition"}`: one Daily Briefing edition.
+    /// `briefing` is `global`, `space:<id>` for the caller's own Space, or
+    /// absent for the caller's Space; `date` is `YYYY-MM-DD`, today by
+    /// default. The Global edition is assembled on this device; a Space
+    /// edition is the stored one. An edition is at most 64 KB (D6), well
+    /// under the single-briefing content limit.
+    fn briefing_edition(&self, space_id: &str, arguments: &Value) -> Result<Value, AgentToolError> {
+        let date = match arguments.get("date").and_then(Value::as_str).map(str::trim).filter(|d| !d.is_empty()) {
+            None => None,
+            Some(text) => Some(chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|_| {
+                AgentToolError::invalid(format!("date must be YYYY-MM-DD, not {text:?}"))
+            })?),
+        };
+        let own = format!("space:{space_id}");
+        let briefing = arguments
+            .get("briefing")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .unwrap_or(own.as_str());
+        let now = chrono::Utc::now().timestamp_millis();
+        let edition = if briefing == mast_proto::briefing::GLOBAL_BRIEFING_KEY {
+            Some(crate::briefing_sync::global_edition_for_space(&self.workspace, space_id, date, now))
+        } else if briefing == own {
+            crate::briefing_sync::space_edition(&self.workspace, space_id, date, now)
+                .map_err(AgentToolError::invalid)?
+        } else {
+            return Err(AgentToolError::invalid(format!(
+                "briefing must be \"global\" or {own:?} (the caller's Space), not {briefing:?}"
+            )));
+        };
+        let edition = edition.map(|mut edition| {
+            crate::briefing_sync::fit_edition(&mut edition);
+            edition
+        });
+        Ok(json!({ "briefing": briefing, "edition": edition }))
     }
 
     fn artifact_call(
@@ -4729,7 +4768,6 @@ impl AgentToolsService {
         }
         // The project itself stands for its worker destination, except when a
         // Manager starts that project's own Manager.
-        let mut args = args;
         if args.standing_role == Some(mast_proto::StandingRoleKind::Manager) {
             self.check_manager_launch(&context, &snapshot, &args.work_item_id)?;
         }

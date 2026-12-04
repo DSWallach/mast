@@ -696,7 +696,7 @@ fn spawn_badge(call: &ToolCall) -> Option<serde_json::Value> {
                 .then(|| ((*key).to_owned(), serde_json::Value::from(value)))
         })
         .collect();
-    (!kept.is_empty()).then(|| serde_json::Value::Object(kept))
+    (!kept.is_empty()).then_some(serde_json::Value::Object(kept))
 }
 
 /// Deterministic continuation id: `"{root}#c{n}"`.

@@ -689,13 +689,15 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::BRIEFING_READ,
-            description: "Read-only. The latest results artifact (briefing) of one scheduled task, or of every task in your Space, with run times: {briefings: [{task, taskId, artifactId, title, revision, runAt (epoch ms), runAtLocal (the chat host's time zone), runId, workItemId, content, contentTruncated, contentAvailable}], needYou}. runAt is when the newest genuine revision was published; content is that revision as recorded. needYou counts open Required Actions raised by scheduled tasks: all of them in the Space (failed runs included), or only the named task's. Pass `task` (the task's current or original name, its id, or the results artifact id) for one briefing; omit it for all. Pass `index: true` for run times only, without content. contentAvailable true means content was read; false means it was not read (the file lives on another device, or its recorded content could not be read), so open the artifact in Mast instead. With index true it only says the file is on this device and a later read can still fail. Use this instead of read_chat or Notion to see what a briefing found. Pass `kind: \"manager-status\"` to read your project's Manager status record instead (one entry, content is the status document); it only returns the project the calling chat works in.",
+            description: "Read-only. The latest results artifact (briefing) of one scheduled task, or of every task in your Space, with run times: {briefings: [{task, taskId, artifactId, title, revision, runAt (epoch ms), runAtLocal (the chat host's time zone), runId, workItemId, content, contentTruncated, contentAvailable}], needYou}. runAt is when the newest genuine revision was published; content is that revision as recorded. needYou counts open Required Actions raised by scheduled tasks: all of them in the Space (failed runs included), or only the named task's. Pass `task` (the task's current or original name, its id, or the results artifact id) for one briefing; omit it for all. Pass `index: true` for run times only, without content. contentAvailable true means content was read; false means it was not read (the file lives on another device, or its recorded content could not be read), so open the artifact in Mast instead. With index true it only says the file is on this device and a later read can still fail. Use this instead of read_chat or Notion to see what a briefing found. Pass `kind: \"manager-status\"` to read your project's Manager status record instead (one entry, content is the status document); it only returns the project the calling chat works in. Pass `kind: \"edition\"` for one Daily Briefing edition: {briefing, edition}, where `briefing` is \"global\" or \"space:<your Space id>\" (default: your Space) and `date` is YYYY-MM-DD (default: today); edition is null when there is none.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "task": { "type": "string", "description": "Task name, task id, or results artifact id. Omit for every task in the Space." },
                     "index": { "type": "boolean", "default": false, "description": "Run times only, no content." },
-                    "kind": { "type": "string", "enum": ["scheduled-results", "manager-status"], "default": "scheduled-results", "description": "manager-status reads the project's Manager status record." }
+                    "kind": { "type": "string", "enum": ["scheduled-results", "manager-status", "edition"], "default": "scheduled-results", "description": "manager-status reads the project's Manager status record." },
+                    "briefing": { "type": "string" },
+                    "date": { "type": "string" }
                 }
             }),
         },
@@ -1216,7 +1218,7 @@ impl ToolCatalogProfile {
                 tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions.";
             }
             agent_tool_names::BRIEFING_READ => {
-                tool.description = "Read scheduled-task briefings (or kind=manager-status for project Manager status) and open needYou count. Pass task for one, index:true for run times only.";
+                tool.description = "Scheduled-task briefings, needYou count; kind=manager-status|edition. task: one; index:true: run times.";
             }
             agent_tool_names::ARTIFACT_RENDER_CHECK => {
                 tool.description = "Check by artifactId or path after visual edits. Read warnings and open local screenshot paths. Report renderUnavailable.";

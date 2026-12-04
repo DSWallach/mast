@@ -107,6 +107,32 @@ where
     Box::pin(make())
 }
 
+/// The `Briefing` RPC, off the handler's frame (see the STACK RULE on
+/// `handle`) and off the async workers (registry reads and writes block).
+fn briefing_request(
+    workspace: WorkspaceHost,
+    scheduler: Option<crate::scheduled_tasks::ScheduledTasks>,
+    request: mast_proto::briefing::BriefingRequest,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send>> {
+    Box::pin(async move {
+        tokio::task::spawn_blocking(move || {
+            let now = chrono::Utc::now().timestamp_millis();
+            let tasks = || -> Result<Vec<mast_proto::ScheduledTask>, String> {
+                scheduler.as_ref().ok_or("Scheduled tasks unavailable")?.briefing_tasks().map_err(|e| e.to_string())
+            };
+            let reply = crate::briefing_sync::handle_request(&workspace, &tasks, request, now);
+            if reply.is_ok()
+                && let Some(scheduler) = &scheduler
+            {
+                scheduler.briefing_nudge().notify_one();
+            }
+            reply
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    })
+}
+
 const FILE_SEARCH_RPC_TIMEOUT: Duration = Duration::from_secs(6);
 const FILE_SEARCH_FEATURED_PATHS: usize = 32;
 const MY_OPEN_PRS_INITIAL_WAIT: Duration = Duration::from_secs(5);
@@ -2949,6 +2975,14 @@ impl RpcService for EngineRpc {
                     .is_some_and(|device| device.supports(mast_proto::capabilities::PROJECT_DOCUMENT_INVENTORY_V1));
                 if !supported {
                     return Err(RpcError::Failed("Update Mast on the project owner device to check its documentation inventory.".into()));
+                }
+            }
+            if method == methods::BRIEFING {
+                let supported = self.workspace.read_devices().ok()
+                    .and_then(|devices| devices.into_iter().find(|device| device.id == target))
+                    .is_some_and(|device| device.supports(mast_proto::capabilities::BRIEFING_V1));
+                if !supported {
+                    return Err(RpcError::Failed("Update Mast on that device to change its briefing settings.".into()));
                 }
             }
             if method == methods::PROJECT_RESYNC {
@@ -6605,6 +6639,13 @@ impl RpcService for EngineRpc {
                 let snapshot = tokio::task::spawn_blocking(move || usage.snapshot(&query)).await
                     .map_err(|e| RpcError::Failed(e.to_string()))?.map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&snapshot)
+            }
+            methods::BRIEFING => {
+                let request: mast_proto::briefing::BriefingRequest = parse_params(params)?;
+                let result = briefing_request(self.workspace.clone(), self.scheduled_tasks.clone(), request)
+                    .await
+                    .map_err(RpcError::Failed)?;
+                RpcReply::value(&result)
             }
             methods::SCHEDULED_TASKS => {
                 let output_provided = params.pointer("/draft/output").is_some();

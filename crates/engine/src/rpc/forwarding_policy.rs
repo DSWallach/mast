@@ -118,6 +118,8 @@ pub(super) fn forwardable(method: &str) -> bool {
             | methods::DELETE_WORKTREE
             // Project Actions live in the owning engine's private profile store.
             | methods::SCHEDULED_TASKS
+            // A binding is written by its task's execution device.
+            | methods::BRIEFING
             | methods::LIST_PROJECT_ACTIONS
             | methods::UPSERT_PROJECT_ACTION
             | methods::DELETE_PROJECT_ACTION
