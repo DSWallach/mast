@@ -695,9 +695,9 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
                 "properties": {
                     "task": { "type": "string", "description": "Task name, task id, or results artifact id. Omit for every task in the Space." },
                     "index": { "type": "boolean", "default": false, "description": "Run times only, no content." },
-                    "kind": { "type": "string", "enum": ["scheduled-results", "manager-status", "edition"], "default": "scheduled-results", "description": "manager-status: the project's Manager status record; edition: a Daily Briefing edition." },
-                    "briefing": { "type": "string", "description": "kind=edition: global or space:<id> (default: your Space)" },
-                    "date": { "type": "string", "description": "kind=edition: YYYY-MM-DD (default: today)" }
+                    "kind": { "type": "string", "enum": ["scheduled-results", "manager-status", "edition"], "default": "scheduled-results", "description": "manager-status reads the project's Manager status record." },
+                    "briefing": { "type": "string" },
+                    "date": { "type": "string" }
                 }
             }),
         },
@@ -1212,7 +1212,7 @@ impl ToolCatalogProfile {
                 tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions.";
             }
             agent_tool_names::BRIEFING_READ => {
-                tool.description = "Read scheduled-task briefings (kind=manager-status: Manager status; kind=edition: Daily Briefing edition) and open needYou count. Pass task for one, index:true for run times only.";
+                tool.description = "Read scheduled-task briefings (kind=manager-status or edition for Manager status or Daily Briefing) and open needYou count. Pass task for one, index:true for run times only.";
             }
             agent_tool_names::ARTIFACT_RENDER_CHECK => {
                 tool.description = "Check by artifactId or path after visual edits. Read warnings and open local screenshot paths. Report renderUnavailable.";
