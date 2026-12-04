@@ -65,6 +65,9 @@ Cargo keeps every superseded build of a workspace crate. On macOS each debug bui
 - Every liveness check compares the pid with the process start time recorded in `/tmp/<name>.start` (field 22 of `/proc/<pid>/stat` where there is a `/proc`, else the `ps` start time), so a pid the host reuses after a runner dies without a marker reads as `died` (exit 125 from `wait`) instead of a job that never finishes, and `stop` leaves that process alone.
 - A start that cannot confirm its runner within five seconds claims the name as abandoned in `/tmp/<name>.claim`, so a runner that wakes up late exits without running. The name stays used; pick a new one.
 - The command after `--` must be `cargo`, or `scripts/run_release_tests.sh` (exactly that relative path, run from the slot's checkout) for release-gate runs. An approval rule can only match the text of the call, so the script checks the program. That limits the text of the call, not what cargo itself runs (`cargo run`, build scripts and aliases still execute other code).
+- Jobs run with `TMPDIR` set to `<CARGO_TARGET_DIR>/rc-tmp` (only when the target exists; a missing target is never created), so test fixtures land on the slot's build disk instead of the host's small `/tmp` (whose inodes a full run once used up). The directory is kept between jobs, because an sccache server a job starts keeps that `TMPDIR` after the job ends; entries older than a day are removed at the next start, and a `cargo clean` that empties the target gets it made again. When the slot's `RUSTC_WRAPPER` is sccache, the job first runs `sccache --start-server` with `TMPDIR=~/.cache/sccache-tmp`: the server outlives the job and serves every job on its port, so it must not inherit a job's `TMPDIR` (if one is already running, nothing changes).
+- The receipt's `passed`, `failed`, `skipped` and `timed_out` counts come from the last nextest `Summary` line only (or the `test result:` lines of a plain `cargo test`), so a run that prints earlier summaries or repeats its failures is not counted twice.
+- The script is POSIX `sh`. Started from bash 3.2 (the macOS `/bin/bash`), it re-runs itself under a bash 4+ from `REMOTE_CARGO_BASH`, `/opt/homebrew/bin/bash` or `/usr/local/bin/bash`, or stops with a message saying which to install.
 
 From a worker chat, start the job with a plain `start` call (it returns at once) and run the wait through `run_command` (`scripts/remote-cargo.sh wait <host> <name> 40`) instead of blocking in the harness shell: Mast tracks the wait, the chat ends its turn, and the wake carries the trimmed result with a note for exit 124 (still running, wait again under a new key), 125 and 255. `run_command` works from Cursor chats too. See [docs/mcp.md](../mcp.md).
 
@@ -79,6 +82,10 @@ wrapper launches and Cargo processes, so they are reported as infrastructure
 and excluded from model outcomes, including for older numeric markers.
 
 `sh scripts/tests/test-remote-cargo.sh` tests the script on one machine with a fake `ssh`, `df`, `flock`, `setsid` and `cargo` (the device-lock, `--admit` and `--quiet-window` tests use the real `flock` and lock paths of their own; `RC_SH=bash` or `RC_SH=dash` runs the remote script under that shell); it needs `perl`.
+
+## Commit message hook
+
+Mast commits carry no agent attribution. `.githooks/commit-msg` refuses a message with a `Co-Authored-By` or `Signed-off-by` naming a coding agent or bot, or a "Generated with" footer; turn it on in a clone with `git config core.hooksPath .githooks` (it never installs itself; note that a set `core.hooksPath` makes Mast's Rules mode ask before git commands, see [permissions](../guide/permissions.md)). `sh scripts/tests/test-commit-msg-hook.sh` tests it.
 
 ## Agent process lifetime
 

@@ -713,6 +713,70 @@ fn review_schema_matches_serde_types() {
     }
 }
 
+#[test]
+fn review_publish_names_step_fields_in_both_profiles() {
+    use tool_catalog::ToolCatalogProfile;
+    // The compact profile names the step fields in its description; its
+    // schema stays small to fit the per-tool budget.
+    let mut compact = artifact_catalog()
+        .into_iter()
+        .find(|def| def.name == agent_tool_names::REVIEW_PUBLISH)
+        .unwrap();
+    ToolCatalogProfile::Compact.shape(&mut compact);
+    assert_eq!(compact.input_schema["properties"]["review"]["properties"]["summary"]["type"], "string");
+    for field in ["summary", "id", "title", "file", "hunks", "newStart", "newEnd", "what", "why", "risk", "riskNote", "tags", "warnings"] {
+        assert!(compact.description.contains(field), "compact lacks {field}: {}", compact.description);
+    }
+    {
+        let profile = ToolCatalogProfile::Full;
+        let mut def = artifact_catalog()
+            .into_iter()
+            .find(|def| def.name == agent_tool_names::REVIEW_PUBLISH)
+            .unwrap();
+        profile.shape(&mut def);
+        let review = &def.input_schema["properties"]["review"];
+        assert_eq!(review["properties"]["summary"]["type"], "string", "{profile:?}");
+        let step = &review["properties"]["steps"]["items"];
+        assert_eq!(step["type"], "object", "{profile:?}");
+        for field in ["id", "title", "file", "hunks", "what", "why", "risk", "riskNote", "tags"] {
+            assert!(step["properties"].get(field).is_some(), "{profile:?} step lacks {field}");
+            assert!(step["required"].as_array().unwrap().contains(&json!(field)), "{profile:?} {field}");
+        }
+        assert_eq!(
+            step["properties"]["hunks"]["items"]["required"],
+            json!(["newStart", "newEnd"]),
+            "{profile:?}"
+        );
+        let highlight = &review["properties"]["highlights"]["items"];
+        assert_eq!(highlight["required"], json!(["kind", "severity", "text", "anchor"]), "{profile:?}");
+        assert_eq!(
+            highlight["properties"]["anchor"]["required"],
+            json!(["file", "side", "startLine", "endLine"]),
+            "{profile:?}"
+        );
+        let comment = &review["properties"]["suggestedComments"]["items"];
+        assert_eq!(comment["required"], json!(["anchor", "body", "severity"]), "{profile:?}");
+        assert!(def.description.contains("warnings"), "{profile:?}: {}", def.description);
+    }
+    // The full description ends with the complete example, which decodes.
+    let full = artifact_catalog()
+        .into_iter()
+        .find(|def| def.name == agent_tool_names::REVIEW_PUBLISH)
+        .unwrap();
+    let example: Value =
+        serde_json::from_str(full.description.split_once("Example: ").unwrap().1).unwrap();
+    assert_eq!(
+        example,
+        serde_json::from_str::<Value>(mast_proto::agent_tools::REVIEW_PUBLISH_EXAMPLE).unwrap()
+    );
+    serde_json::from_value::<mast_proto::ReviewSidecar>({
+        let mut review = example["review"].clone();
+        review["pr"] = json!({"repo": "a/b", "number": 0, "baseSha": "b", "headSha": "a"});
+        review
+    })
+    .expect("the example review decodes");
+}
+
 #[tokio::test]
 async fn review_publish_forwards_review_to_engine() {
     let def = artifact_catalog()
@@ -3299,6 +3363,28 @@ async fn whoami_reports_the_engine_authenticated_origin() {
     assert_eq!(me["authenticated"], false);
 }
 
+/// C31: whoami lists only tools the caller's role catalog has, and a Worker or
+/// Verifier note does not offer create_chat or mast_manage.
+#[tokio::test]
+async fn whoami_lists_only_the_roles_tools() {
+    let verifier = tools(sibling_world(Some("verifier")), Some(BETA_TOKEN));
+    let me = verifier.call("whoami", json!({})).await.unwrap();
+    let outline = me["workOutlineTools"].as_array().unwrap();
+    assert!(outline.contains(&json!(agent_tool_names::READ_CURRENT)), "{outline:?}");
+    assert!(!outline.contains(&json!(agent_tool_names::CREATE_USER_ACTION_REQUEST)), "{outline:?}");
+    assert!(!me["artifactTools"].as_array().unwrap().contains(&json!(agent_tool_names::ARTIFACT_PUBLISH)));
+    let note = me["note"].as_str().unwrap();
+    assert!(!note.contains("create_chat") && !note.contains("mast_manage"), "{note}");
+    let worker = tools(sibling_world(Some("worker")), Some(BETA_TOKEN));
+    let me = worker.call("whoami", json!({})).await.unwrap();
+    assert!(me["workOutlineTools"].as_array().unwrap().contains(&json!(agent_tool_names::CREATE_USER_ACTION_REQUEST)));
+    assert!(!me["workOutlineTools"].as_array().unwrap().contains(&json!(agent_tool_names::READ_SUBTREE)));
+    let manager = tools(sibling_world(Some("manager")), Some(BETA_TOKEN));
+    let me = manager.call("whoami", json!({})).await.unwrap();
+    assert!(me["workOutlineTools"].as_array().unwrap().contains(&json!(agent_tool_names::READ_SUBTREE)));
+    assert!(me["note"].as_str().unwrap().contains("create_chat"));
+}
+
 /// F18: whoami keeps `personalAssistant` and adds `mastManager`.
 #[tokio::test]
 async fn whoami_reports_mast_manager() {
@@ -3693,4 +3779,21 @@ fn context_window_shorthand_means_the_same_on_every_harness() {
             assert_eq!(resolve_context_window(asked, &choices), None, "{asked} on {harness}");
         }
     }
+}
+
+#[tokio::test]
+async fn whoami_names_the_callers_own_chat() {
+    let worker = tools(sibling_world(Some("worker")), Some(BETA_TOKEN));
+    for key in ["whoami", " WhoAmI "] {
+        let own = worker.call("read_chat", json!({ "chat": key })).await.unwrap();
+        assert_eq!(own["chatId"], "chat-beta-2", "{key}");
+        let chat = worker.call("get_chat", json!({ "chat": key })).await.unwrap();
+        assert_eq!(chat["id"], "chat-beta-2", "{key}: {chat}");
+    }
+    // A tool that never targets the caller says so instead of "no chat matches".
+    let error = worker
+        .call("send_message", json!({ "chat": "whoami", "text": "hi" }))
+        .await
+        .unwrap_err();
+    assert!(error.contains("your own chat (chat-beta-2)"), "{error}");
 }

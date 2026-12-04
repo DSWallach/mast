@@ -62,6 +62,19 @@ Admin (user-granted only): `work_outline_admin` batches Space-wide outline \
 changes; bulk ones need the user's approval first.";
 
 const WORKER_INSTRUCTIONS: &str = mast_proto::context_slice::WORKER_ROLE_PROMPT;
+const VERIFIER_INSTRUCTIONS: &str = mast_proto::context_slice::VERIFIER_ROLE_PROMPT;
+
+/// The server instructions for a role: Workers and Verifiers get a text that
+/// names only tools in their catalog.
+fn instructions_for(role: Option<mast_proto::AgentRoleProfile>) -> &'static str {
+    if worker_catalog(role) {
+        WORKER_INSTRUCTIONS
+    } else if role == Some(mast_proto::AgentRoleProfile::Verifier) {
+        VERIFIER_INSTRUCTIONS
+    } else {
+        INSTRUCTIONS
+    }
+}
 
 fn profile_from_env() -> ToolCatalogProfile {
     match std::env::var("MAST_MCP_CATALOG").as_deref() {
@@ -205,7 +218,7 @@ async fn handle_request_with_catalog(
                         "name": "mast",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": if worker_catalog(role) { WORKER_INSTRUCTIONS } else { INSTRUCTIONS },
+                    "instructions": instructions_for(role),
                 }),
             )
         }
@@ -314,7 +327,7 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
 
 #[cfg(test)]
 mod instructions_tests {
-    use super::{INSTRUCTIONS, WORKER_INSTRUCTIONS};
+    use super::{INSTRUCTIONS, VERIFIER_INSTRUCTIONS, WORKER_INSTRUCTIONS, instructions_for};
 
     /// Claude Code cuts MCP instructions at about 2000 characters.
     const BUDGET: usize = 1900;
@@ -322,11 +335,21 @@ mod instructions_tests {
     #[test]
     fn instructions_fit_the_truncation_budget() {
         assert!(WORKER_INSTRUCTIONS.chars().count() <= BUDGET);
+        assert!(VERIFIER_INSTRUCTIONS.chars().count() <= BUDGET);
         let chars = INSTRUCTIONS.chars().count();
         assert!(
             chars <= BUDGET,
             "INSTRUCTIONS is {chars} characters; budget {BUDGET}"
         );
+    }
+
+    #[test]
+    fn verifiers_and_workers_get_their_own_instructions() {
+        use mast_proto::AgentRoleProfile;
+        assert_eq!(instructions_for(Some(AgentRoleProfile::Verifier)), VERIFIER_INSTRUCTIONS);
+        assert_eq!(instructions_for(Some(AgentRoleProfile::Worker)), WORKER_INSTRUCTIONS);
+        assert_eq!(instructions_for(Some(AgentRoleProfile::Manager)), INSTRUCTIONS);
+        assert_eq!(instructions_for(None), INSTRUCTIONS);
     }
 
     #[test]
@@ -529,6 +552,38 @@ mod catalog_tests {
         *engine.role.lock().unwrap() = Some(AgentRoleProfile::Worker);
         let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/list", json!({})).await;
         assert!(has_peer(&reply["result"]["tools"], "get_chat"));
+    }
+
+    /// Item orchestration comes with the Coordinator role, not the Worker
+    /// list: a Coordinator runs its items' chats (and reads and moves branches
+    /// on a paired device) through its own `mast-agent` server, while a Worker
+    /// (whatever its item holds) keeps the lean list.
+    #[tokio::test]
+    async fn only_the_coordinator_catalog_carries_item_orchestration() {
+        let engine = Arc::new(CatalogEngine::default());
+        let tools = agent_tools(engine.clone());
+        let orchestration = ["create_chat", "archive_chat", "list_chats", "interrupt_chat", "wait_for_turn",
+            "work_outline_read_subtree", "list_friction", "peer_fetch_branch", "peer_push_branch"];
+        for (role, granted) in [(AgentRoleProfile::Worker, false), (AgentRoleProfile::Coordinator, true)] {
+            *engine.role.lock().unwrap() = Some(role);
+            let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/list", json!({})).await;
+            let listed = reply["result"]["tools"].as_array().unwrap();
+            let find = |name: &str| listed.iter().find(|tool| tool["name"] == name);
+            for name in orchestration {
+                assert_eq!(find(name).is_some(), granted, "{name} for {role:?}");
+            }
+            // Peer reads go through the `peer` argument for both.
+            assert!(find("read_chat").unwrap()["inputSchema"]["properties"].get("peer").is_some(), "{role:?}");
+            if granted {
+                assert!(find("list_chats").unwrap()["inputSchema"]["properties"].get("peer").is_some());
+            }
+            // Nobody below a Manager gets the Space-wide admin tools.
+            assert!(find("work_outline_admin").is_none() && find("mast_manage").is_none(), "{role:?}");
+            let call = json!({"name": "work_outline_read_subtree", "arguments": {}});
+            let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/call", call).await;
+            let unknown = reply["error"]["message"].as_str().is_some_and(|m| m.contains("unknown tool"));
+            assert_eq!(unknown, !granted, "{role:?}: {reply}");
+        }
     }
 
     #[tokio::test]
