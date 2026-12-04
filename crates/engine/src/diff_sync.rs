@@ -191,7 +191,7 @@ struct CheckoutEntry {
     /// asynchronously — watcher setup (budget walk + FSEvents registration) can
     /// block for seconds, so [`add_entry`] does it off the runtime and attaches
     /// the result here once ready.
-    watchers: Mutex<Vec<crate::watch_budget::Watcher>>,
+    watchers: Mutex<Vec<WatchSubscription>>,
     /// Fingerprint of the last cheap repair probe (see [`repair_probe`]).
     probe: Mutex<Option<u64>>,
     /// Set by the repair tick: the next sync may be skipped when the probe
@@ -1575,55 +1575,127 @@ fn add_entry(inner: &Arc<DiffSyncInner>, identity: CheckoutIdentity, chats: Vec<
 /// dir — HEAD/index churn and file edits both land here. Failures are fine:
 /// the initial + repair sync still keep the snapshot correct. Blocking — call
 /// from the blocking pool.
-fn build_watchers(
-    identity: &CheckoutIdentity,
-    kick_tx: &Kicker,
-) -> (Vec<crate::watch_budget::Watcher>, bool) {
-    let mut watchers = Vec::new();
-    let targets = watch_targets(identity);
-    let target_count = targets.len();
-    // Fully watched: the working tree root itself has a live watcher.
-    let mut root_watched = false;
-    for target in targets {
-        let is_root = target == identity.root;
-        let tx = kick_tx.clone();
-        let git_dir = identity.git_dir.clone();
-        let start = tracing::enabled!(target: "diff_sync::attach", tracing::Level::DEBUG)
-            .then(std::time::Instant::now);
-        let watcher =
-            crate::watch_budget::Watcher::new(move |event: Result<notify::Event, notify::Error>| {
-                if event.as_ref().is_ok_and(|event| {
-                    is_checkout_change(event) && kick_relevant(&event.paths, &git_dir)
-                }) {
-                    tx.send();
+// One native watcher owns all watches for a common Git directory. Its callback
+// holds only the routing table, so it never needs the registry lock.
+struct WatchRoute {
+    root: PathBuf,
+    git_dir: PathBuf,
+    kick: Kicker,
+}
+struct SharedWatch {
+    watcher: crate::watch_budget::Watcher,
+    routes: Arc<Mutex<HashMap<u64, WatchRoute>>>,
+    paths: HashMap<PathBuf, usize>,
+    next_id: u64,
+}
+struct WatchSubscription {
+    shared: Arc<Mutex<SharedWatch>>,
+    id: u64,
+    paths: Vec<PathBuf>,
+}
+impl Drop for WatchSubscription {
+    fn drop(&mut self) {
+        let mut shared = lock(&self.shared);
+        lock(&shared.routes).remove(&self.id);
+        for path in &self.paths {
+            if let Some(count) = shared.paths.get_mut(path) {
+                *count -= 1;
+                if *count == 0 {
+                    shared.paths.remove(path);
+                    let _ = shared.watcher.unwatch(path);
                 }
-            });
-        if let Some(start) = start {
-            tracing::debug!(target: "diff_sync::attach", checkout = %identity.root.display(), path = %target.display(), stage = "watcher_new", elapsed_us = start.elapsed().as_micros() as u64, success = watcher.is_some());
+            }
         }
-        match watcher {
-            Some(mut watcher) => {
-                let start = tracing::enabled!(target: "diff_sync::attach", tracing::Level::DEBUG)
-                    .then(std::time::Instant::now);
-                let result = watcher.watch(&target, notify::RecursiveMode::Recursive);
-                if let Some(start) = start {
-                    tracing::debug!(target: "diff_sync::attach", checkout = %identity.root.display(), path = %target.display(), stage = "watch", elapsed_us = start.elapsed().as_micros() as u64, success = result.is_ok());
-                }
-                match result {
-                    Ok(()) => {
-                        root_watched |= is_root;
-                        watchers.push(watcher)
-                    }
-                    Err(err) => {
-                        tracing::debug!(path = %target.display(), error = %err, "diff-sync: watch failed")
+    }
+}
+fn shared_watch(common: &Path) -> Option<Arc<Mutex<SharedWatch>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<SharedWatch>>>>> = OnceLock::new();
+    let mut registry = lock(REGISTRY.get_or_init(|| Mutex::new(HashMap::new())));
+    registry.retain(|_, value| value.strong_count() > 0);
+    if let Some(existing) = registry.get(common).and_then(Weak::upgrade) {
+        return Some(existing);
+    }
+    let routes: Arc<Mutex<HashMap<u64, WatchRoute>>> = Arc::new(Mutex::new(HashMap::new()));
+    let callback_routes = Arc::clone(&routes);
+    let common_path = common.to_path_buf();
+    let watcher =
+        crate::watch_budget::Watcher::new(move |event: Result<notify::Event, notify::Error>| {
+            if let Ok(event) = event
+                && is_checkout_change(&event)
+            {
+                for route in lock(&callback_routes).values() {
+                    if event.paths.is_empty()
+                        || event.paths.iter().any(|path| {
+                            // Shared references can affect any checkout. Private gitdir
+                            // and working tree events belong only to that checkout.
+                            path.starts_with(common_path.join("refs"))
+                                || path == &common_path.join("packed-refs")
+                                || ((path.starts_with(&route.root)
+                                    || path.starts_with(&route.git_dir))
+                                    && kick_relevant(std::slice::from_ref(path), &route.git_dir))
+                        })
+                    {
+                        route.kick.send();
                     }
                 }
             }
-            None => tracing::debug!("diff-sync: watcher unavailable; using repair polling"),
+        })?;
+    let shared = Arc::new(Mutex::new(SharedWatch {
+        watcher,
+        routes,
+        paths: HashMap::new(),
+        next_id: 0,
+    }));
+    registry.insert(common.to_path_buf(), Arc::downgrade(&shared));
+    Some(shared)
+}
+fn build_watchers(identity: &CheckoutIdentity, kick_tx: &Kicker) -> (Vec<WatchSubscription>, bool) {
+    let common = common_dir_of(&identity.git_dir);
+    let Some(shared) = shared_watch(&common) else {
+        tracing::warn!("diff-sync: native watcher unavailable; using repair polling");
+        return (Vec::new(), false);
+    };
+    let targets = watch_targets(identity);
+    let mut paths = Vec::new();
+    let mut root_watched = false;
+    {
+        let mut state = lock(&shared);
+        let id = state.next_id;
+        state.next_id += 1;
+        lock(&state.routes).insert(
+            id,
+            WatchRoute {
+                root: identity.root.clone(),
+                git_dir: identity.git_dir.clone(),
+                kick: kick_tx.clone(),
+            },
+        );
+        // Watching refs separately avoids recursively watching all worktrees and objects.
+        let mut requested = targets;
+        let refs = common.join("refs");
+        if refs.is_dir() {
+            requested.push(refs);
         }
+        for target in requested {
+            if state.paths.contains_key(&target) {
+                *state.paths.get_mut(&target).unwrap() += 1;
+                root_watched |= target == identity.root;
+                paths.push(target);
+            } else if state
+                .watcher
+                .watch(&target, notify::RecursiveMode::Recursive)
+                .is_ok()
+            {
+                state.paths.insert(target.clone(), 1);
+                root_watched |= target == identity.root;
+                paths.push(target);
+            } else {
+                tracing::warn!(path = %target.display(), "diff-sync: watch failed; using repair polling");
+            }
+        }
+        drop(state);
+        return (vec![WatchSubscription { shared, id, paths }], root_watched);
     }
-    tracing::debug!(target: "diff_sync::attach", checkout = %identity.root.display(), stage = "coverage", successful = watchers.len(), failed = target_count - watchers.len(), root_watched);
-    (watchers, root_watched)
 }
 
 /// Whether a watch event can change this checkout's diff. A superproject's
@@ -4344,4 +4416,23 @@ mod repository_ref_budget_tests {
         core.diff_sync.shutdown().await;
     }
 
+}
+
+#[cfg(test)]
+mod shared_watcher_tests {
+    use super::*;
+
+    #[test]
+    fn subscriptions_share_and_release_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path();
+        let first = shared_watch(common).unwrap();
+        for _ in 0..200 {
+            let other = shared_watch(common).unwrap();
+            assert!(Arc::ptr_eq(&first, &other));
+        }
+        let weak = Arc::downgrade(&first);
+        drop(first);
+        assert!(weak.upgrade().is_none());
+    }
 }

@@ -48,6 +48,10 @@ impl Watcher {
         })
     }
 
+    pub(crate) fn unwatch(&mut self, path: &std::path::Path) -> notify::Result<()> {
+        notify::Watcher::unwatch(&mut self.watcher, path)
+    }
+
     pub(crate) fn watch(
         &mut self,
         path: &std::path::Path,
