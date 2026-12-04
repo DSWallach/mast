@@ -697,7 +697,8 @@ impl AgentToolsService {
             .map(|s| s.permission_rules())
             .ok_or_else(|| forbidden("permission rules are unavailable"))?;
         let request = PermissionRequest::Command { command: Value::String(command.to_owned()) };
-        let decision = rules.decide(&request);
+        // The git defaults read the config of the repository the command runs in.
+        let decision = rules.decide_in(&request, cwd.or(chat.cwd.as_deref()).map(std::path::Path::new));
         // The ledger row is keyed by the tool call's operation id, so a retried
         // call writes it once. Written before the command can start.
         let deny = |reason: String, harness, decider, rule: Option<String>| {

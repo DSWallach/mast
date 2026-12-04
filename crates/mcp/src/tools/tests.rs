@@ -3197,6 +3197,29 @@ async fn whoami_reports_mast_manager() {
     assert_eq!(me["mastManager"], Value::Null);
 }
 
+#[test]
+fn whoami_says_when_run_command_will_refuse() {
+    let config = |auto_approve: bool, approval_rules: bool, sandbox: mast_proto::SandboxLevel| mast_proto::ChatConfig {
+        harness: mast_proto::HarnessId::ClaudeCode,
+        model: None,
+        reasoning: None,
+        model_options: Default::default(),
+        sandbox,
+        auto_approve,
+        approval_rules,
+    };
+    use mast_proto::SandboxLevel::{ReadOnly, WorkspaceWrite};
+    let ask = run_command_access(Some(&config(false, false, WorkspaceWrite)));
+    assert_eq!(ask["available"], false);
+    assert!(ask["note"].as_str().unwrap().contains("harness shell"), "{ask}");
+    let rules = run_command_access(Some(&config(false, true, WorkspaceWrite)));
+    assert_eq!(rules["available"], true);
+    assert!(rules["note"].as_str().unwrap().contains("Rules mode"), "{rules}");
+    assert_eq!(run_command_access(Some(&config(true, false, WorkspaceWrite)))["available"], true);
+    assert_eq!(run_command_access(Some(&config(true, false, ReadOnly)))["available"], false);
+    assert_eq!(run_command_access(None), Value::Null);
+}
+
 #[tokio::test]
 async fn wait_on_an_idle_chat_returns_immediately() {
     let world = Arc::new(World::default());
