@@ -319,6 +319,13 @@ struct DocHostInner {
     /// Tracks every spawned worker so `shutdown_workers` can await them.
     tasks: TaskTracker,
     handles: Mutex<HashMap<String, Arc<ChatDocHandle>>>,
+    /// Handles the LRU took out of `handles` whose final snapshot save is
+    /// still running: queue peeks read them, not the older snapshot.
+    evicting: Mutex<HashMap<String, Arc<ChatDocHandle>>>,
+    /// Whether each closed doc's send queue holds anything, against the
+    /// stamp of the snapshot it was read from (bug daf1a2fd): wake checks
+    /// read this instead of decoding the whole snapshot every time.
+    queue_hints: Mutex<HashMap<String, (mast_sync::SnapshotStamp, bool)>>,
     /// Absorbed side-chat rows still in a main chat's queue, by side chat.
     side_absorbs: Mutex<HashMap<String, crate::side_chat::PendingAbsorb>>,
     /// Serialize cold opens without blocking access to already-live handles.
@@ -1368,6 +1375,8 @@ impl DocHost {
                 edge_disconnected: AtomicBool::new(false),
                 tasks: TaskTracker::new(),
                 handles: Mutex::new(HashMap::new()),
+                evicting: Mutex::new(HashMap::new()),
+                queue_hints: Mutex::new(HashMap::new()),
                 side_absorbs: Mutex::new(HashMap::new()),
                 opening: Mutex::new(()),
                 seeding: Mutex::new(HashSet::new()),
@@ -1439,6 +1448,11 @@ impl DocHost {
     /// The chat's handle if its doc is already open (never opens one).
     pub(crate) fn loaded(&self, chat_id: &str) -> Option<Arc<ChatDocHandle>> {
         lock(&self.inner.handles).get(chat_id).cloned()
+    }
+
+    /// Whether this host holds an open handle for the chat's doc.
+    pub fn is_open(&self, chat_id: &str) -> bool {
+        lock(&self.inner.handles).contains_key(chat_id)
     }
 
     pub(crate) fn sessions(&self) -> Option<SessionsEngine> {
@@ -1909,14 +1923,45 @@ impl DocHost {
         SessionDoc::from_doc(raw).read_entries().ok()
     }
 
-    /// Whether the chat's send queue holds anything, read like
-    /// [`Self::peek_entries`]: from the open handle when there is one, else
-    /// from the persisted snapshot, without caching a handle. A missing or
-    /// unreadable doc reads as empty, as a failed open did before.
+    /// Whether the chat's send queue holds anything, without caching a
+    /// handle: from the open (or evicting) handle when there is one, else
+    /// from the cached bit for the current snapshot, else by decoding the
+    /// snapshot once and caching the bit against its stamp. A missing or
+    /// unreadable doc reads as empty, as a failed open did before. May
+    /// decode, so call it off the async executor and outside other locks.
     pub fn peek_queue_nonempty(&self, chat_id: &str) -> bool {
-        if let Some(handle) = self.loaded(chat_id) {
-            return handle.doc().read_queue().is_ok_and(|queue| !queue.is_empty());
+        if let Some(cached) = self.cached_queue_nonempty(chat_id) {
+            return cached;
         }
+        let Ok(Some(stamp)) = self.inner.store.snapshot_stamp(chat_id) else {
+            lock(&self.inner.queue_hints).remove(chat_id);
+            return false;
+        };
+        let nonempty = self.decode_queue_nonempty(chat_id);
+        lock(&self.inner.queue_hints).insert(chat_id.to_owned(), (stamp, nonempty));
+        nonempty
+    }
+
+    /// [`Self::peek_queue_nonempty`] without the decode: `None` when the
+    /// doc is closed and its snapshot changed since the bit was cached. Costs
+    /// a map lookup and, for a closed doc, one small row read.
+    pub fn cached_queue_nonempty(&self, chat_id: &str) -> Option<bool> {
+        let open = self.loaded(chat_id).or_else(|| lock(&self.inner.evicting).get(chat_id).cloned());
+        if let Some(handle) = open {
+            return Some(handle.doc().read_queue().is_ok_and(|queue| !queue.is_empty()));
+        }
+        let stamp = match self.inner.store.snapshot_stamp(chat_id) {
+            Ok(Some(stamp)) => stamp,
+            Ok(None) => return Some(false),
+            Err(_) => return None,
+        };
+        match lock(&self.inner.queue_hints).get(chat_id) {
+            Some((cached, nonempty)) if *cached == stamp => Some(*nonempty),
+            _ => None,
+        }
+    }
+
+    fn decode_queue_nonempty(&self, chat_id: &str) -> bool {
         let Ok(Some((bytes, _cursor, _epoch))) = self.inner.store.load_snapshot_with_cursor(chat_id) else {
             return false;
         };
@@ -1925,6 +1970,20 @@ impl DocHost {
             return false;
         }
         SessionDoc::from_doc(raw).read_queue().is_ok_and(|queue| !queue.is_empty())
+    }
+
+    /// Cache the queue bit of a handle just saved and closed, so the next
+    /// peek of its snapshot needs no decode.
+    fn remember_queue_hint(&self, handle: &ChatDocHandle) {
+        let nonempty = handle.doc().read_queue().is_ok_and(|queue| !queue.is_empty());
+        match self.inner.store.snapshot_stamp(&handle.chat_id) {
+            Ok(Some(stamp)) => {
+                lock(&self.inner.queue_hints).insert(handle.chat_id.clone(), (stamp, nonempty));
+            }
+            _ => {
+                lock(&self.inner.queue_hints).remove(&handle.chat_id);
+            }
+        }
     }
 
     /// Open (or return) the chat's doc handle: load the local snapshot (or init fresh),
@@ -3003,7 +3062,15 @@ impl DocHost {
             let evicted = {
                 let mut handles = lock(&self.inner.handles);
                 match handles.get(&chat_id) {
-                    Some(handle) if !self.pinned(handle) => handles.remove(&chat_id),
+                    Some(handle) if !self.pinned(handle) => {
+                        let handle = handles.remove(&chat_id);
+                        // Until the final save lands, queue peeks read this
+                        // handle rather than the older snapshot on disk.
+                        if let Some(handle) = &handle {
+                            lock(&self.inner.evicting).insert(chat_id.clone(), handle.clone());
+                        }
+                        handle
+                    }
                     _ => None,
                 }
             };
@@ -3011,6 +3078,12 @@ impl DocHost {
                 // Final flush outside the map lock; ≤1s of changes could be
                 // pending in the snapshot debounce.
                 self.save_snapshot(&handle);
+                self.remember_queue_hint(&handle);
+                let mut evicting = lock(&self.inner.evicting);
+                if evicting.get(&chat_id).is_some_and(|held| Arc::ptr_eq(held, &handle)) {
+                    evicting.remove(&chat_id);
+                }
+                drop(evicting);
                 tracing::debug!(chat = %handle.chat_id, "doc evicted (LRU)");
             }
         }
@@ -10162,6 +10235,126 @@ mod resident_doc_tests {
         assert!(!second.peek_queue_nonempty("missing"));
         assert!(lock(&second.inner.handles).is_empty(), "a peek must not cache a doc");
         second.shutdown_workers().await;
+    }
+
+    /// The first peek of a closed doc decodes its snapshot and caches the bit; later peeks
+    /// read the bit until the snapshot changes, then decode again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_queue_bit_is_cached_until_the_snapshot_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = host(dir.path());
+        let queued = first.open("chat").unwrap();
+        queued.doc.push_queued(&QueuedMessage::new("row", "hello", "writer")).unwrap();
+        first.save_snapshot(&queued);
+        first.shutdown_workers().await;
+        drop((queued, first));
+
+        let host = host(dir.path());
+        assert_eq!(host.cached_queue_nonempty("chat"), None, "nothing cached before the first peek");
+        assert!(host.peek_queue_nonempty("chat"));
+        assert_eq!(host.cached_queue_nonempty("chat"), Some(true), "the bit is cached");
+
+        // Another writer replaces the snapshot with one whose queue is empty.
+        let replacement = SessionDoc::init("chat").unwrap();
+        replacement.push_queued(&QueuedMessage::new("other", "hi", "writer")).unwrap();
+        replacement.remove_queued("other").unwrap();
+        host.inner.store.save_snapshot("chat", &replacement.export_snapshot().unwrap()).unwrap();
+        assert_eq!(host.cached_queue_nonempty("chat"), None, "a changed snapshot drops the bit");
+        assert!(!host.peek_queue_nonempty("chat"));
+        assert_eq!(host.cached_queue_nonempty("chat"), Some(false));
+        assert!(lock(&host.inner.handles).is_empty(), "peeks never open the doc");
+        host.shutdown_workers().await;
+    }
+
+    /// Eviction takes the handle out of the map before its final save. A peek in that gap
+    /// reads the evicting handle, not the older snapshot, and the save leaves the bit cached.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peek_during_eviction_reads_the_evicting_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host(dir.path());
+        let handle = host.open("chat").unwrap();
+        host.save_snapshot(&handle);
+        handle.doc.push_queued(&QueuedMessage::new("row", "hello", "writer")).unwrap();
+
+        // The state between `evict_over_budget` removing the handle and saving it.
+        let taken = lock(&host.inner.handles).remove("chat").unwrap();
+        lock(&host.inner.evicting).insert("chat".into(), taken.clone());
+        assert!(host.peek_queue_nonempty("chat"), "the unsaved queued row is seen");
+        lock(&host.inner.evicting).remove("chat");
+        assert!(!host.peek_queue_nonempty("chat"), "without it the old snapshot reads empty");
+        lock(&host.inner.handles).insert("chat".into(), taken);
+        drop(handle);
+
+        // A real eviction saves, caches the bit and clears its in-flight entry.
+        for i in 0..WARM_DOC_CAP {
+            host.open(&format!("other-{i}")).unwrap();
+        }
+        for handle in lock(&host.inner.handles).values() {
+            handle.last_access.store(now_ms() - 2 * EVICT_MIN_IDLE_MS, Ordering::Relaxed);
+        }
+        lock(&host.inner.handles)["chat"].last_access.store(now_ms() - 3 * EVICT_MIN_IDLE_MS, Ordering::Relaxed);
+        host.evict_over_budget();
+        assert!(!host.is_open("chat"), "the oldest doc is evicted");
+        assert!(lock(&host.inner.evicting).is_empty());
+        assert_eq!(host.cached_queue_nonempty("chat"), Some(true), "eviction caches the saved bit");
+        host.shutdown_workers().await;
+    }
+
+    /// Cost of one wake check per chat on a copy of a real profile (bug daf1a2fd review):
+    /// `MAST_QUEUE_PEEK_BENCH_DIR` names a data dir holding a copied `docs.sqlite3`.
+    /// Times v0.3.7's `open`, a full snapshot decode (the first fix, on every check) and the
+    /// cached bit (this fix, after the first check). Ignored: it needs the copy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn queue_check_cost_on_a_profile_copy() {
+        let Some(dir) = std::env::var_os("MAST_QUEUE_PEEK_BENCH_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let ids: Vec<String> = {
+            let conn = rusqlite::Connection::open(dir.join("docs.sqlite3")).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT doc_id FROM snapshots WHERE length(doc_id) = 32 AND doc_id NOT GLOB '*[^0-9a-f]*'")
+                .unwrap();
+            stmt.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        let host = host(&dir);
+        let time = |label: &str, ids: &[String], f: &dyn Fn(&str)| {
+            let mut each: Vec<u128> = ids
+                .iter()
+                .map(|id| {
+                    let start = std::time::Instant::now();
+                    f(id);
+                    start.elapsed().as_micros()
+                })
+                .collect();
+            each.sort_unstable();
+            let pick = |q: f64| each[((each.len() - 1) as f64 * q) as usize];
+            eprintln!(
+                "{label}: {} chats, total {} ms, p50 {} us, p99 {} us, max {} us",
+                each.len(),
+                each.iter().sum::<u128>() / 1000,
+                pick(0.5),
+                pick(0.99),
+                each.last().unwrap()
+            );
+        };
+        time("decode every check (8544855eb)", &ids, &|id| {
+            host.decode_queue_nonempty(id);
+        });
+        time("first check, decode and cache", &ids, &|id| {
+            host.peek_queue_nonempty(id);
+        });
+        time("later checks, cached bit", &ids, &|id| {
+            assert!(host.cached_queue_nonempty(id).is_some());
+        });
+        // Opening caches every doc; a few hundred are enough to time it.
+        let some = &ids[..ids.len().min(300)];
+        time("v0.3.7 open, first check", some, &|id| {
+            let _ = host.open(id);
+        });
+        time("v0.3.7 open, later checks", some, &|id| {
+            let _ = host.open(id);
+        });
+        host.shutdown_workers().await;
     }
 
     /// Docs opened in a burst and then left alone are evicted by the idle sweep, without

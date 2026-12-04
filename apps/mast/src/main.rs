@@ -144,18 +144,19 @@ fn workos_client_id_from_env() -> Option<String> {
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// The build id scanned out of an installed binary by a running Mast (see
-/// `mast_ui::build_watch`). `#[used]` keeps it in the image.
 /// glibc, Linux: by default every thread that contends gets its own arena (up
 /// to 8 per core), and memory freed in an arena stays there. The engine's
 /// allocation churn spread over its many threads then kept 2+ GiB resident
 /// (bug daf1a2fd). Two arenas cut peak RSS on a copy of a real profile from
 /// 912 MB to 375 MB and RSS after five minutes from 517 MB (still rising) to
-/// 259 MB. Runs before any thread starts. `MALLOC_ARENA_MAX`, when set, wins.
+/// 259 MB. Runs before any thread starts. `MALLOC_ARENA_MAX`, or
+/// `glibc.malloc.arena_max` in `GLIBC_TUNABLES`, wins when set.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn limit_malloc_arenas() {
     const ENGINE_MALLOC_ARENAS: libc::c_int = 2;
-    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+    let tuned = std::env::var_os("GLIBC_TUNABLES")
+        .is_some_and(|tunables| tunables.to_string_lossy().contains("glibc.malloc.arena_max"));
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() && !tuned {
         // SAFETY: mallopt only adjusts allocator parameters.
         unsafe { libc::mallopt(libc::M_ARENA_MAX, ENGINE_MALLOC_ARENAS) };
     }
@@ -175,6 +176,8 @@ fn spawn_malloc_trim() {
     });
 }
 
+/// The build id scanned out of an installed binary by a running Mast (see
+/// `mast_ui::build_watch`). `#[used]` keeps it in the image.
 #[used]
 static BUILD_MARKER: &str = concat!(
     "MAST-BUILD-ID:",
