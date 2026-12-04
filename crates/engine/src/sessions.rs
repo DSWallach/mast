@@ -4958,7 +4958,7 @@ fn cursor_agent_missing(message: &str, resumed: Option<&str>) -> bool {
 /// session `resumed`.
 fn resume_rejected_by(harness: HarnessId, message: &str, resumed: Option<&str>) -> bool {
     session_resume_rejected(message)
-        || (harness == HarnessId::Cursor && cursor_agent_missing(message, resumed))
+        || resume_rejection_retries_automatically(harness, message, resumed)
 }
 
 /// A resume the harness reports as gone for good starts a fresh session on the
@@ -4970,7 +4970,12 @@ fn resume_rejection_retries_automatically(
     message: &str,
     resumed: Option<&str>,
 ) -> bool {
-    harness == HarnessId::Cursor && cursor_agent_missing(message, resumed)
+    match harness {
+        HarnessId::Cursor => cursor_agent_missing(message, resumed),
+        HarnessId::Antigravity => resumed.is_some_and(|id| !id.is_empty())
+            && message.to_ascii_lowercase().contains("trajectory not found"),
+        _ => false,
+    }
 }
 
 /// What the chat shows when Cursor's agent was replaced.
@@ -4995,8 +5000,13 @@ fn spawn_fresh_retry(
 ) {
     inner.retire_run(chat_id, run_id, None);
     if notify {
-        tracing::info!(chat = %chat_id, run = %run_id, "Cursor no longer has the resumed agent; starting a fresh one");
-        let id = mast_proto::derive_id(user_message_id, "cursor-agent-reset");
+        tracing::info!(chat = %chat_id, run = %run_id, ?harness_id, "saved session is gone; starting a fresh one");
+        let (key, notice) = if harness_id == HarnessId::Cursor {
+            ("cursor-agent-reset", CURSOR_AGENT_RESET_NOTICE)
+        } else {
+            ("antigravity-trajectory-reset", "[Mast system message: Antigravity could not find the saved trajectory, so Mast started a fresh session for this message.]")
+        };
+        let id = mast_proto::derive_id(user_message_id, key);
         let written = doc.read_entries().and_then(|entries| {
             if entries.iter().any(|entry| entry.id == id) {
                 return Ok(());
@@ -5004,7 +5014,7 @@ fn spawn_fresh_retry(
             doc.push_message(&SessionMessageEntry {
                 id,
                 role: MessageRole::System,
-                parts: vec![MessagePart::Text { id: "t0".into(), text: CURSOR_AGENT_RESET_NOTICE.to_owned() }],
+                parts: vec![MessagePart::Text { id: "t0".into(), text: notice.to_owned() }],
                 created_at: now_ms(),
                 device_id: device_id.to_owned(),
                 status: Some(MessageStatus::Complete),
@@ -6190,7 +6200,7 @@ async fn drive_run(
             _ => false,
         };
         let rejected_resume = rejected_by(&|message: &str| resume_rejected_by(harness_id, message, resumed_session.as_deref()));
-        // Cursor no longer has the agent: continue in a fresh one at once.
+        // An explicitly missing agent or trajectory can restart immediately.
         let resume_gone = rejected_by(&|message: &str| resume_rejection_retries_automatically(harness_id, message, resumed_session.as_deref()));
         if resume_state.resume_injected && ((resume_state.user_retry && rejected_resume) || resume_gone)
             && !saw_session_started
@@ -7150,6 +7160,17 @@ mod tests {
             !journal.graceful_restart_marked("chat"),
             "an explicit Stop must never survive as restart work"
         );
+    }
+
+    #[test]
+    fn antigravity_missing_trajectory_retries_only_a_saved_antigravity_session() {
+        use super::resume_rejection_retries_automatically as auto;
+        for message in ["trajectory not found", "not_found: Trajectory not found"] {
+            assert!(auto(HarnessId::Antigravity, message, Some("saved")));
+            assert!(!auto(HarnessId::Antigravity, message, None));
+            assert!(!auto(HarnessId::Codex, message, Some("saved")));
+        }
+        assert!(!auto(HarnessId::Antigravity, "trajectory access denied", Some("saved")));
     }
 
     #[test]
