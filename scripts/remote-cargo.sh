@@ -51,7 +51,15 @@ lacks disk. f, g and h are retired. The script does not classify jobs.
 --admit: concurrent slots. Only the slots in REMOTE_CARGO_SLOTS (default a b c d e; f, g, h are retired), each in ~/Work/mast-wt-build-<slot> with CARGO_TARGET_DIR
 ~/Work/mast-target-<slot>, and CARGO_INCREMENTAL from the slot env (--checkout <0|1>; 0 when the env is missing or leaves it unset, outside slot a), and CARGO_BUILD_JOBS, NEXTEST_TEST_THREADS and RUST_TEST_THREADS default to 6 (a-d: 4 slots x 6 = 24 cores) when the slot env sets none. Refuses when REMOTE_CARGO_MAX_JOBS (6)
 jobs already run, when free disk on the filesystem of the slot's CARGO_TARGET_DIR (symlinks followed, not $HOME) after reserving 10 GiB per running job whose target is on that same filesystem is under 15 GiB, or when
-MemAvailable less 1 GiB per running job (D-112; was 2 GiB) is under 4 GiB. It shares the device lock, so it excludes
+MemAvailable less 1 GiB per running job (D-112; was 2 GiB) is under 4 GiB. Below the 50 GiB planning target an
+--admit start first prunes its own idle slot under the slot and dir locks (desktop-auto-prune.py --slot --admit:
+incremental caches and stale profiles, debug/ only below the floor; REMOTE_CARGO_PRUNE, default
+~/.local/libexec/mast/desktop-auto-prune.py), then measures again; it refuses only below the floor and warns below
+the target. When an --admit or --quiet-window job ends, after its exit marker, the runner runs the same script
+with --slot --job-end, which prunes the slot's incremental caches and stale profiles when its volume is under the
+prune trigger. Every job gets SCCACHE_CACHE_SIZE=20G unless its slot env sets one. A cargo clean in a slot whose
+target is a symlink runs against the resolved directory, and the runner restores the link (and the emptied
+directory) if the job removed it. It shares the device lock, so it excludes
 --device-serial jobs, and it holds the quiet-window lock shared. --quiet-window: same slot policy; needs an
 idle host and takes both locks exclusively. Every start, with or without an option, holds the quiet-window
 lock shared, so no start runs during a window. The options cannot be combined.
@@ -333,11 +341,13 @@ if ! flock $qopt -w "${REMOTE_CARGO_QUIET_WAIT:-10}" 6; then
     if [ "$mode" = quiet ]; then fail "refused: quiet window needs an idle host: running jobs hold $quietlock"; fi
     fail "refused: a quiet window is open ($(holder "$quietlock.holder")): $quietlock is held exclusively"
 fi
-if [ "$mode" != - ]; then
-    # Admission is serialized so two launchers cannot both count a free place; it is released
-    # once this job's slot file is written.
-    exec 7> "$admitlock"
-    if ! flock -w 10 7; then fail "admission lock timeout"; fi
+# admission <may prune>: count the running jobs, measure the slot target's filesystem and memory,
+# and refuse what does not fit. Projected free is the filesystem's free space less a reservation for
+# every running job whose target is on it. With <may prune> = 1 (an --admit start, first look) a
+# projection below the 50 GiB planning target is not refused or warned about yet: need_prune is set,
+# and once the start holds the slot and dir locks it prunes the slot's own build output and calls
+# this again with 0, which refuses below the 15 GiB floor and warns below the planning target.
+admission() {
     read -r fsdev avail fsmnt <<EOF_FS
 $(fsinfo "$slot")
 EOF_FS
@@ -363,16 +373,28 @@ EOF_FS
     fi
     case $avail in ('' | *[!0-9]*) fail "refused: cannot resolve or measure the filesystem of the slot $slot target ~/Work/mast-target-$slot (dangling link, unmounted disk or df failure)" ;; esac
     proj=$((avail - samefs * reserve))
-    if [ "$proj" -lt 15728640 ]; then
-        fail "refused: $((avail / 1048576)) GiB free on $fsmnt (slot $slot target), $((proj / 1048576)) GiB after reserving for $samefs running job(s) on it, below the 15 GiB floor"
+    need_prune=0
+    if [ "$1" = 1 ] && [ "$proj" -lt 52428800 ]; then
+        need_prune=1
+    elif [ "$proj" -lt 15728640 ]; then
+        fail "refused: $((avail / 1048576)) GiB free on $fsmnt (slot $slot target), $((proj / 1048576)) GiB after reserving for $samefs running job(s) on it, below the 15 GiB floor${pruned:+ (after pruning slot $slot's own build output)}"
+    elif [ "$proj" -lt 52428800 ]; then
+        echo "warning: $((proj / 1048576)) GiB projected free on $fsmnt (slot $slot target), below the 50 GiB planning target"
     fi
-    if [ "$proj" -lt 52428800 ]; then echo "warning: $((proj / 1048576)) GiB projected free on $fsmnt (slot $slot target), below the 50 GiB planning target"; fi
     mem=$(awk '/^MemAvailable:/ { print $2 }' "${REMOTE_CARGO_MEMINFO:-/proc/meminfo}" 2>/dev/null || true)
     case $mem in ('' | *[!0-9]*) echo "warning: cannot read MemAvailable; the memory check was skipped" ;; (*)
         if [ $((mem - running * jobmem)) -lt "$minmem" ]; then
             fail "refused: MemAvailable $((mem / 1024)) MiB, less $((running * jobmem / 1024)) MiB reserved for $running running job(s), is below the floor"
         fi ;;
     esac
+}
+need_prune=0 pruned=
+if [ "$mode" != - ]; then
+    # Admission is serialized so two launchers cannot both count a free place; it is released
+    # once this job's slot file is written (or while this start prunes its own slot, see below).
+    exec 7> "$admitlock"
+    if ! flock -w 10 7; then fail "admission lock timeout"; fi
+    if [ "$mode" = admit ]; then admission 1; else admission 0; fi
 fi
 exec 9> "${pfx}$slot.lock"
 if ! flock -w 10 9; then echo "slot $slot lock timeout"; rm -f "$f.pid"; exit 1; fi
@@ -383,6 +405,27 @@ if busy "$old"; then echo "slot $slot busy: $old"; rm -f "$f.pid"; exit 1; fi
 if ! dir_lock "$dir"; then echo "slot $slot lock timeout: another slot name is starting in $dir"; rm -f "$f.pid"; exit 1; fi
 # A fence that arrived while this launcher waited: do not touch the slot.
 [ ! -e "$f.claim" ] || fail "refused: the start of $name was fenced off"
+if [ "$need_prune" = 1 ]; then
+    # Below the planning target: the slot is idle and its slot and dir locks are held, so prune its
+    # own build output (desktop-auto-prune.py --admit: incremental caches and stale profiles toward
+    # the planning target, debug/ too only below the floor), then measure everything again. The
+    # admission lock is let go meanwhile so other starts are not held up; the second look counts
+    # whatever they started.
+    exec 7>&-
+    pr=${REMOTE_CARGO_PRUNE:-$HOME/.local/libexec/mast/desktop-auto-prune.py}
+    echo "note: $((proj / 1048576)) GiB projected free on $fsmnt (slot $slot target), below the 50 GiB planning target: pruning slot $slot's own build output first"
+    if [ -f "$pr" ] && command -v python3 >/dev/null 2>&1; then
+        (exec 6>&- 8>&-; python3 "$pr" --slot "$slot" --admit \
+            --goal-kib $((52428800 + samefs * reserve)) --floor-kib $((15728640 + samefs * reserve))) > /dev/null 2>&1 \
+            || echo "note: the admission prune of slot $slot failed (see desktop-auto-prune.log)"
+        pruned=1
+    else
+        echo "note: no prune script at $pr; measuring again without pruning"
+    fi
+    exec 7> "$admitlock"
+    if ! flock -w 30 7; then fail "admission lock timeout"; fi
+    admission 0
+fi
 if [ "$sha" != - ]; then
     # The slot is idle and its lock (descriptor 9) is held from the check above until this job's
     # name is in the slot file, so nothing can move the checkout under a job.
@@ -551,8 +594,26 @@ run_logged() {
             : "${CARGO_BUILD_JOBS:=6}" "${NEXTEST_TEST_THREADS:=6}" "${RUST_TEST_THREADS:=6}"
             export CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS
         fi
+        # sccache evicts least recently used entries down to this size. Every slot shares one cache
+        # dir on the build volume, and a server reads the size when it starts, so a job that starts
+        # a server starts it capped. A slot env that sets its own size keeps it.
+        : "${SCCACHE_CACHE_SIZE:=20G}"
+        export SCCACHE_CACHE_SIZE
         setup=cwd
         cd "$dir" || exit 1
+        # A symlinked slot target (mast-target-a..c point at /mnt/rust-builds): record the link so
+        # the runner can put it back if the job removes it, and run a cargo clean against the
+        # directory it resolves to, so the build output goes and the link stays (cargo clean
+        # through a link deletes the link and leaves the output).
+        if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -L "$CARGO_TARGET_DIR" ]; then
+            treal=$(readlink -f "$CARGO_TARGET_DIR") || treal=
+            printf "%s\n%s\n%s\n" "$CARGO_TARGET_DIR" "$(readlink "$CARGO_TARGET_DIR")" "$treal" > "$f.tlink"
+            if [ -n "$treal" ] && is_clean "$@"; then
+                echo "remote-cargo: cargo clean runs against $treal, the directory the slot target link $CARGO_TARGET_DIR points at"
+                CARGO_TARGET_DIR=$treal
+                export CARGO_TARGET_DIR
+            fi
+        fi
         if [ -z "${MAST_USAGE_BUILD_REVISION:-}" ] && [ -f scripts/build-revision.sh ]; then
             MAST_USAGE_BUILD_REVISION=$(sh scripts/build-revision.sh) || MAST_USAGE_BUILD_REVISION=
             [ -n "$MAST_USAGE_BUILD_REVISION" ] && export MAST_USAGE_BUILD_REVISION
@@ -563,12 +624,52 @@ run_logged() {
         exec "$@"
     ) 8>&- 6>&- >&5 2>&1 5>&-
     rc=$?
+    relink
     # Keep numeric process markers readable by earlier wrappers.
     [ -e "$f.exit" ] || save_result "$rc"
     return 0
 }
+# is_clean cargo <args>: whether the cargo subcommand is clean (after a +toolchain and global options).
+is_clean() {
+    shift
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+        (+* | -*=*) ;;
+        (--color | --config | -Z | -C) [ "$#" -ge 2 ] && shift ;;
+        (-*) ;;
+        (*) [ "$1" = clean ]; return ;;
+        esac
+        shift
+    done
+    return 1
+}
+# relink: put back a slot target link the job removed, pointing where it did at the start, and make
+# its directory again when a cargo clean removed it (mkdir without -p: never into a bare mount point).
+relink() {
+    [ -s "$f.tlink" ] || return 0
+    { read -r tlnk; read -r tdest; read -r treal; } < "$f.tlink"
+    rm -f "$f.tlink"
+    if [ -n "$treal" ] && [ ! -e "$treal" ] && mkdir "$treal" 2>/dev/null; then
+        echo "remote-cargo: made $treal again (emptied by the job)" >> "$f.log"
+    fi
+    if [ -n "$tlnk" ] && [ -n "$tdest" ] && [ ! -L "$tlnk" ] && [ ! -e "$tlnk" ] && ln -s "$tdest" "$tlnk" 2>/dev/null; then
+        echo "remote-cargo: restored the slot target link $tlnk -> $tdest (the job removed it)" >> "$f.log"
+    fi
+}
 if ! run_logged "$@" 5>"$f.log"; then
     save_result "infrastructure log"
+fi
+# The result is out (exit marker written). For a slot job, prune the slot while it is free: when
+# its volume is under the prune trigger, desktop-auto-prune.py --job-end deletes the slot'"'"'s
+# incremental caches and stale profiles under the slot lock (it takes it itself, without waiting:
+# a start that already holds it prunes on admission instead). The quiet-window and device locks are
+# let go first, so the job holds them no longer than before.
+if [ "$mode" != - ]; then
+    exec 6>&- 8>&-
+    pr=${REMOTE_CARGO_PRUNE:-$HOME/.local/libexec/mast/desktop-auto-prune.py}
+    if [ -f "$pr" ] && command -v python3 >/dev/null 2>&1; then
+        python3 "$pr" --slot "$slot" --job-end "$name" > /dev/null 2>&1 < /dev/null || :
+    fi
 fi
 ' sh "$name" "$slot" "$dir" "$mode" "$guardf" "$want" "$@" 4>&- > /dev/null 2>&1 < /dev/null &
 i=0

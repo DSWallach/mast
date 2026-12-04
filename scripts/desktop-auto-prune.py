@@ -44,6 +44,18 @@ Every run appends to /mnt/rust-builds/desktop-auto-prune.log, rotated to .log.1 
 into the bare mount point), refuses the /mnt pass, still runs the /home pass, and exits 1. The unit
 therefore does not require the /mnt mount.
 
+Single-slot passes, for remote-cargo.sh (no run lock, so they never wait on or block the timer):
+  --slot <s> --job-end <name>: right after job <name>'s exit marker. When the slot's volume is under
+    its trigger, delete the slot's incremental caches and stale profiles (never debug/) toward the
+    volume's goal. It takes the slot lock itself without waiting, skips a slot that moved on to another
+    job, and does not count output written before the job's exit marker as recent.
+  --slot <s> --admit --goal-kib <n> --floor-kib <n>: while a start holds the slot and dir locks (it
+    found the slot idle under them), so no slot lock and no quiet window. Delete incremental caches and
+    stale profiles until <goal> KiB are free, and debug/ only while less than <floor> KiB are free.
+  Every other check above still applies. These passes log to the same file, tagged, and only when
+  they act.
+A slot whose target resolves to the other volume (d and e in the /mnt pass) is noted, not skipped.
+
 Install on the desktop (from the laptop, through `ssh -o BatchMode=yes desktop` only): copy this file
 and prune-cargo-target.py to ~/.local/libexec/mast/, the two units in scripts/systemd/ to
 ~/.config/systemd/user/, then `systemctl --user daemon-reload` and
