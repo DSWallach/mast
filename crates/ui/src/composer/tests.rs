@@ -3497,8 +3497,15 @@ fn hand_off_of_a_chat_that_is_not_open_moves_its_parked_draft(cx: &mut gpui::Tes
     });
 }
 
-/// A manual hand-off opens the successor (`hand_off_from` only, no standing
-/// role): the draft follows it too.
+/// The predecessor archived: `hand_off_from` only, no standing role.
+fn archived_hand_off(predecessor: &str, successor: &str) -> Vec<mast_proto::Chat> {
+    let mut old = hand_off_chat(predecessor, None);
+    old.archived = true;
+    vec![old, hand_off_chat(successor, Some(predecessor))]
+}
+
+/// A manual hand-off whose frame archives the old chat before the successor
+/// opens: the draft follows.
 #[gpui::test]
 fn manual_hand_off_successor_receives_the_draft(cx: &mut gpui::TestAppContext) {
     let state = cx.new(|_| AppState::new());
@@ -3510,7 +3517,7 @@ fn manual_hand_off_successor_receives_the_draft(cx: &mut gpui::TestAppContext) {
     composer.update(cx, |composer, cx| {
         composer.input.update(cx, |input, cx| input.set_text("keep me", cx));
         composer.state.update(cx, |state, cx| {
-            state.apply_chats(vec![hand_off_chat("old", None), hand_off_chat("new", Some("old"))]);
+            state.apply_chats(archived_hand_off("old", "new"));
             state.select_chat(Some("new".into()), cx);
         });
         composer.on_state_changed(cx);
@@ -3519,10 +3526,128 @@ fn manual_hand_off_successor_receives_the_draft(cx: &mut gpui::TestAppContext) {
     });
 }
 
+/// Review finding 1: a hand-off that leaves the old chat live (Archive
+/// unchecked) is not the end of that chat; opening its successor is plain
+/// navigation, and the draft stays with the old chat.
+#[gpui::test]
+fn opening_the_successor_of_a_live_chat_leaves_its_draft_in_place(
+    cx: &mut gpui::TestAppContext,
+) {
+    let state = cx.new(|_| AppState::new());
+    state.update(cx, |state, _| {
+        state.apply_chats(vec![hand_off_chat("old", None), hand_off_chat("new", Some("old"))]);
+        state.selected_chat = Some("old".into());
+    });
+    let composer = cx.new(|cx| Composer::new(state, cx));
+    composer.update(cx, |composer, cx| {
+        composer.input.update(cx, |input, cx| input.set_text("still mine", cx));
+        composer.attachments.insert(
+            "old".into(),
+            vec![attachments::stage_png_bytes("image.png".into(), vec![1, 2, 3])],
+        );
+        composer.skills.insert("old".into(), vec!["review".into()]);
+        composer.state.update(cx, |state, cx| state.select_chat(Some("new".into()), cx));
+        composer.on_state_changed(cx);
+        assert!(composer.input.read(cx).text().is_empty());
+        assert!(composer.staged().is_empty());
+        assert!(composer.staged_skills().is_empty());
+        assert_eq!(composer.drafts.get("old").map(String::as_str), Some("still mine"));
+        assert_eq!(composer.attachments.get("old").map(Vec::len), Some(1));
+        composer.state.update(cx, |state, cx| state.select_chat(Some("old".into()), cx));
+        composer.on_state_changed(cx);
+        assert_eq!(composer.input.read(cx).text(), "still mine");
+        assert_eq!(composer.staged().len(), 1);
+    });
+}
+
+/// Review findings 2 and 3: `finish_hand_off` opens the successor before the
+/// frame archiving the old chat arrives. The draft parks on the still-live
+/// chat, the user types in the successor, and the late frame moves the parked
+/// draft and material into the open composer after what they typed, with the
+/// cursor where it was.
+#[gpui::test]
+fn a_late_archive_frame_appends_the_parked_draft_to_the_open_successor(
+    cx: &mut gpui::TestAppContext,
+) {
+    let state = cx.new(|_| AppState::new());
+    state.update(cx, |state, _| {
+        state.apply_chats(vec![hand_off_chat("old", None)]);
+        state.selected_chat = Some("old".into());
+    });
+    let composer = cx.new(|cx| Composer::new(state, cx));
+    composer.update(cx, |composer, cx| {
+        composer.input.update(cx, |input, cx| input.set_text("parked text", cx));
+        composer
+            .appshots
+            .insert("old".into(), vec![crate::appshots::tests::shot()]);
+        composer.state.update(cx, |state, cx| {
+            state.apply_chats(vec![hand_off_chat("old", None), hand_off_chat("new", Some("old"))]);
+            state.select_chat(Some("new".into()), cx);
+        });
+        composer.on_state_changed(cx);
+        assert!(composer.input.read(cx).text().is_empty());
+        // Typing in the successor between the two frames.
+        composer.input.update(cx, |input, cx| {
+            input.set_text("typed here", cx);
+            input.selected_range = 0..5;
+        });
+        composer.state.update(cx, |state, cx| {
+            state.apply_chats_frame(archived_hand_off("old", "new"), cx);
+        });
+        composer.on_state_changed(cx);
+        assert_eq!(composer.current_key, "new");
+        assert_eq!(composer.input.read(cx).text(), "typed here\n\nparked text");
+        assert_eq!(composer.input.read(cx).selected_range, 0..5);
+        assert_eq!(composer.staged_appshots().len(), 1);
+        assert!(!composer.drafts.contains_key("old"));
+        assert!(!composer.appshots.contains_key("old"));
+        // A repeat of the same frame moves nothing twice.
+        composer.on_state_changed(cx);
+        assert_eq!(composer.input.read(cx).text(), "typed here\n\nparked text");
+    });
+}
+
+/// Review nit 4b: undoing the user's typing after landing on a successor
+/// with a waiting draft keeps that draft.
+#[gpui::test]
+fn undo_after_a_hand_off_keeps_the_successor_draft(cx: &mut gpui::TestAppContext) {
+    let (_dir, handle) = composer_focus_window(cx);
+    handle
+        .update(cx, |composer, window, cx| {
+            composer.state.update(cx, |state, cx| {
+                state.apply_chats(vec![hand_off_chat("old", None), hand_off_chat("other", None)]);
+                state.select_chat(Some("old".into()), cx);
+            });
+            composer.on_state_changed(cx);
+            composer.drafts.insert("new".into(), "waiting".into());
+            composer.input.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "ab", window, cx);
+            });
+            composer.state.update(cx, |state, cx| {
+                state.apply_chats_frame(hand_off_frame("old", "new"), cx);
+            });
+            composer.on_state_changed(cx);
+            assert_eq!(composer.input.read(cx).text(), "waiting\n\nab");
+            composer
+                .input
+                .update(cx, |input, cx| input.undo(&Undo, window, cx));
+            assert_eq!(composer.input.read(cx).text(), "waiting\n\n");
+            composer
+                .input
+                .update(cx, |input, cx| input.redo(&Redo, window, cx));
+            assert_eq!(composer.input.read(cx).text(), "waiting\n\nab");
+        })
+        .unwrap();
+}
+
 #[test]
 fn hand_off_successor_needs_a_recorded_link() {
     let chats = hand_off_frame("old", "new");
     assert!(is_hand_off_successor(&chats, "old", "new"));
+    // A live predecessor has not handed off yet.
+    let live = vec![hand_off_chat("old", None), hand_off_chat("new", Some("old"))];
+    assert!(!is_hand_off_successor(&live, "old", "new"));
+    assert!(is_hand_off_successor(&archived_hand_off("old", "new"), "old", "new"));
     assert!(!is_hand_off_successor(&chats, "new", "old"));
     assert!(!is_hand_off_successor(&chats, "old", "other"));
     assert!(!is_hand_off_successor(&chats, "", "new"));

@@ -513,32 +513,50 @@ impl ComposerInput {
     }
 
     /// Insert `prefix` ahead of the text without moving what the user is
-    /// doing: the cursor and selection shift by its length, and the undo
-    /// history stays (the insertion itself is one undoable step).
+    /// doing: the cursor, selection and IME range shift by its length.
     pub(crate) fn prepend_text(&mut self, prefix: &str, cx: &mut Context<Self>) {
-        if prefix.is_empty() {
+        self.insert_keeping_cursor(true, prefix, cx);
+    }
+
+    /// Add `suffix` after the text, leaving the cursor and selection where
+    /// they are.
+    pub(crate) fn append_text(&mut self, suffix: &str, cx: &mut Context<Self>) {
+        self.insert_keeping_cursor(false, suffix, cx);
+    }
+
+    /// Text arriving from elsewhere (a hand-off's carried draft) joins the
+    /// document as if it had always been there: every undo and redo snapshot
+    /// gets the same text, so undoing the user's typing never removes it.
+    fn insert_keeping_cursor(&mut self, at_start: bool, text: &str, cx: &mut Context<Self>) {
+        if text.is_empty() {
             return;
         }
-        self.invalidate_mention_tooltip();
-        self.undo_stack.push(self.snapshot());
-        if self.undo_stack.len() > UNDO_LIMIT {
-            self.undo_stack.remove(0);
-        }
-        self.redo_stack.clear();
-        self.last_edit = None;
-        let prefix = if self.single_line {
-            prefix.replace(['\r', '\n'], " ")
+        let text = if self.single_line {
+            text.replace(['\r', '\n'], " ")
         } else {
-            prefix.to_owned()
+            text.to_owned()
         };
-        let shift = prefix.len();
-        self.content.insert_str(0, &prefix);
+        self.invalidate_mention_tooltip();
+        let shift = if at_start { text.len() } else { 0 };
+        let moved = |range: &Range<usize>| range.start + shift..range.end + shift;
+        for snapshot in self.undo_stack.iter_mut().chain(self.redo_stack.iter_mut()) {
+            if at_start {
+                snapshot.content.insert_str(0, &text);
+            } else {
+                snapshot.content.push_str(&text);
+            }
+            snapshot.selected_range = moved(&snapshot.selected_range);
+        }
+        if at_start {
+            self.content.insert_str(0, &text);
+        } else {
+            self.content.push_str(&text);
+        }
         self.refresh_projection();
-        self.selected_range = self.selected_range.start + shift..self.selected_range.end + shift;
-        self.marked_range = self
-            .marked_range
-            .take()
-            .map(|range| range.start + shift..range.end + shift);
+        self.selected_range = moved(&self.selected_range);
+        self.marked_range = self.marked_range.as_ref().map(moved);
+        // A typing run must not merge across the insertion.
+        self.last_edit = None;
         self.follow_cursor = true;
         self.reset_blink();
         self.needs_measure = true;

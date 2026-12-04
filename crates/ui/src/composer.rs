@@ -699,6 +699,9 @@ pub struct Composer {
     /// they never show at once (mutually exclusive by token shape).
     popup_bar: crate::popover::MenuScrollbarState,
     pub(crate) current_key: String,
+    /// `AppState::board_status_revision` the hand-off carry last looked at;
+    /// it moves with every change to the chat list.
+    hand_off_seen_revision: Option<u64>,
     sending: bool,
     /// Armed immediately before a blank-canvas send selects its minted chat.
     /// The state observer consumes it to distinguish that handoff from normal
@@ -932,6 +935,7 @@ impl Composer {
             mention_scroll: gpui::ScrollHandle::new(),
             popup_bar: crate::popover::MenuScrollbarState::default(),
             current_key,
+            hand_off_seen_revision: None,
             sending: false,
             launching_new_chat: false,
             failure: None,
@@ -1341,24 +1345,50 @@ impl Composer {
         }
     }
 
-    /// Material parked on chats that are not open moves when those chats are
-    /// handed off, so it is waiting in the successor when the user opens it.
-    /// The open chat is left to the navigation swap, which owns the input.
-    fn carry_parked_hand_offs(&mut self, chats: &[mast_proto::Chat]) {
-        let parked: std::collections::BTreeSet<String> = self
-            .drafts
-            .keys()
-            .chain(self.attachments.keys())
-            .chain(self.appshots.keys())
-            .chain(self.skills.keys())
-            .filter(|key| !key.is_empty() && **key != self.current_key)
-            .cloned()
-            .collect();
-        for from in parked {
-            if let Some(to) = parked_hand_off_target(chats, &from)
-                && to != self.current_key
-            {
+    /// Material parked on archived chats moves to their hand-off successor,
+    /// so it is waiting there when the user opens it. When that successor is
+    /// the open chat (it was opened before the old chat was archived), the
+    /// parked text is appended to the live input, leaving the cursor where it
+    /// is. The open chat's own material is left to the navigation swap.
+    fn carry_parked_hand_offs(&mut self, cx: &mut Context<Self>) {
+        let parked: Vec<String> = {
+            let mut keys: Vec<&String> = self
+                .drafts
+                .keys()
+                .chain(self.attachments.keys())
+                .chain(self.appshots.keys())
+                .chain(self.skills.keys())
+                .filter(|key| !key.is_empty() && **key != self.current_key)
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            keys.into_iter().cloned().collect()
+        };
+        let moves: Vec<(String, String)> = {
+            let chats = &self.state.read(cx).chats;
+            parked
+                .into_iter()
+                .filter_map(|from| parked_hand_off_target(chats, &from).map(|to| (from, to)))
+                .collect()
+        };
+        for (from, to) in moves {
+            if to != self.current_key {
                 self.carry_hand_off_material(&from, &to);
+                continue;
+            }
+            let stashed = self.drafts.remove(&from).unwrap_or_default();
+            self.carry_hand_off_material(&from, &to);
+            if stashed.is_empty() {
+                continue;
+            }
+            if self.wizard.is_some() {
+                // The input holds an answer; the chat's draft is stashed.
+                let draft = self.wizard_draft.take().unwrap_or_default();
+                self.wizard_draft = Some(join_drafts(draft, stashed));
+            } else {
+                let separator = if self.input.read(cx).text().is_empty() { "" } else { "\n\n" };
+                let tail = format!("{separator}{stashed}");
+                self.input.update(cx, |input, cx| input.append_text(&tail, cx));
             }
         }
     }
@@ -1380,10 +1410,13 @@ impl Composer {
             .retain(|chat_id, _| self.interrupting.contains(chat_id));
 
         let editing_id = self.editing_queued.clone();
-        let (key, pending, edited_row_exists, handed_off) = {
+        let (key, pending, edited_row_exists, handed_off, chats_changed) = {
             let s = self.state.read(cx);
             let key = s.selected_chat.clone().unwrap_or_default();
-            let handed_off = is_hand_off_successor(&s.chats, &self.current_key, &key);
+            let handed_off =
+                key != self.current_key && is_hand_off_successor(&s.chats, &self.current_key, &key);
+            let chats_changed = self.hand_off_seen_revision != Some(s.board_status_revision);
+            self.hand_off_seen_revision = Some(s.board_status_revision);
             (
                 key,
                 pending_input_request(&s.transcript),
@@ -1391,6 +1424,7 @@ impl Composer {
                     .as_ref()
                     .is_none_or(|id| s.queue.iter().any(|item| item.id == *id)),
                 handed_off,
+                chats_changed,
             )
         };
 
@@ -1425,9 +1459,9 @@ impl Composer {
             self.clear_queue_edit(cx);
         }
 
-        {
-            let state = self.state.clone();
-            self.carry_parked_hand_offs(&state.read(cx).chats);
+        // Only a new chats frame or a chat switch can start a hand-off move.
+        if chats_changed || key != self.current_key {
+            self.carry_parked_hand_offs(cx);
         }
 
         // Draft swap on chat navigation — the input entity itself survives.
@@ -2780,11 +2814,15 @@ impl Render for Composer {
     }
 }
 
-/// True when `to` took over from chat `from` by a hand-off: `to` records
-/// `from` as its hand-off source, or `to` is where `from`'s standing role now
-/// lives. The composer then moves the draft instead of parking it.
+/// True when `to` took over from chat `from` by a finished hand-off: `from`
+/// is archived, and `to` records `from` as its hand-off source or is where
+/// `from`'s standing role now lives. A live `from` keeps its draft: the user
+/// may still be working there.
 fn is_hand_off_successor(chats: &[mast_proto::Chat], from: &str, to: &str) -> bool {
     if from.is_empty() || to.is_empty() || from == to {
+        return false;
+    }
+    if !chats.iter().any(|chat| chat.id == from && chat.archived) {
         return false;
     }
     chats
