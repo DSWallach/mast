@@ -579,6 +579,24 @@ impl Fixture {
         .unwrap_or_else(|_| panic!("fewer than {count} fake harness submissions for {prompt:?}"));
     }
 
+    /// Read the current windows and wake held work until `prompt` starts. The
+    /// fixture's own poll skips a source a background poll is still reading
+    /// (perhaps from before the windows changed), and on the frozen clock a
+    /// source that poll just read is not due again, so nothing else would wake.
+    async fn poll_until_start(&self, prompt: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while self.starts(prompt).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no fake harness submission for {prompt:?} once every window had room"
+            );
+            self.broker.set_orchestration_active(true);
+            self.broker.poll_source_now(Provider::ClaudeCode, &Source::Default);
+            self._quota.notify_fresh_headroom(&self.broker, vec![(Provider::ClaudeCode, Source::Default)]);
+            let _ = tokio::time::timeout(Duration::from_millis(200), self.submissions.changed.notified()).await;
+        }
+    }
+
     async fn wait_for_first_completion(&self, chat: &str) {
         let mut sessions = self.core.sessions.watch_sessions();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -974,9 +992,6 @@ async fn active_worker_keeps_queued_continuation_until_every_window_has_headroom
         "the other limiting window still holds"
     );
 
-    // The reading first, then the clock: a background poll that the advance
-    // makes due must read the new windows, since the fixture's own poll skips
-    // a source that is already being polled.
     fixture.windows(
         Provider::ClaudeCode,
         &[
@@ -985,8 +1000,7 @@ async fn active_worker_keeps_queued_continuation_until_every_window_has_headroom
         ],
     );
     fixture.clock.advance(Duration::from_secs(90));
-    fixture.poll();
-    fixture.wait_for_start(prompt).await;
+    fixture.poll_until_start(prompt).await;
     fixture
         .client
         .call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, followup)
