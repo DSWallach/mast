@@ -8228,7 +8228,11 @@ async fn dismiss_friction_is_cheap_on_a_large_registry() {
         if i == REPORTS / 2 { target = Some(row.id); }
     }
     let target = target.unwrap();
-    let foreign = (0..200).map(|i| seed(OTHER_SPACE, i)).last().unwrap();
+    let mut foreign = None;
+    for i in 0..200 {
+        foreign = Some(seed(OTHER_SPACE, i));
+    }
+    let foreign = foreign.unwrap();
     for i in 0..CHATS {
         workspace.create_chat(&format!("large-chat-{i}"), Some(SPACE), None, None, None).unwrap();
     }
