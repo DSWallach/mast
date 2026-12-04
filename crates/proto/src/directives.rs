@@ -1264,6 +1264,36 @@ pub fn resolve_directives(
     views
 }
 
+/// The span of time around `now_ms` over which [`resolve_directives`] of
+/// `records` (with any copies and completed items) gives the same views:
+/// `[from, until)`. The resolver reads the clock only at these instants: a
+/// legacy cited row's 24-hour confirmation, a legacy proposal's 7-day expiry,
+/// an `At` lapse (as [`effective_expiry`] reads it) and the clock-skew margin
+/// after it that copies wait out. A resolved ledger cached at `now_ms` holds
+/// for any time inside the window (D-118 F5).
+pub fn resolution_window(records: &[DirectiveRecord], now_ms: i64) -> (i64, i64) {
+    let mut from = i64::MIN;
+    let mut until = i64::MAX;
+    let mut note = |instant: i64| {
+        if instant <= now_ms {
+            from = from.max(instant);
+        } else {
+            until = until.min(instant);
+        }
+    };
+    for record in records {
+        if !record.is_v2() && record.approval.is_none() && record.rejection.is_none() {
+            note(record.created_at.saturating_add(limits::AUTO_CONFIRM_MS));
+            note(record.created_at.saturating_add(limits::UNREVIEWED_EXPIRY_MS));
+        }
+        if let Some(DirectiveExpiry::At { at }) = effective_expiry(record) {
+            note(at);
+            note(at.saturating_add(limits::EXPIRY_MARGIN_MS));
+        }
+    }
+    (from, until)
+}
+
 /// The in-force overrides that outrank the instructions they name (approved,
 /// with a target and an `at` lapse that has not passed).
 pub fn effective_overrides(views: &[DirectiveView]) -> Vec<&DirectiveView> {

@@ -102,7 +102,7 @@ Find the chip in the diff view or the section and match it. The device that owns
 
 The notice reads "The directive list is too long to show in full. Consolidate it." with the cause in its detail, for example "N preferences were collapsed into a count", "N proposals were not shown", "the rules and decisions alone pass the limits" or "The set has N entries, over the 60 a revision can record, so none was recorded". There is one per project (`directives-overflow:<projectItemId>`); a repeat with other counts is ignored.
 
-A block shows at most 40 entries and 6,000 characters: the oldest in-force preferences collapse into a count, then proposals are cut with a count, and Retired is capped at ten lines. Rules and decisions are never dropped.
+A block shows at most 40 entries and 6,000 characters: proposals and then unapproved rows are cut first, each with its own count, then the oldest decisions and preferences collapse into a count, and Retired is capped at ten lines. Overrides, focus, tasks and rules are never dropped.
 
 What it means: successors still see every rule and decision, but not the whole list. A directive set over 60 entries cannot be recorded as a revision at all, so the successor's prompt tells it to call `directive_list`.
 

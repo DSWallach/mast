@@ -14031,6 +14031,45 @@ async fn a_forged_or_unverifiable_source_is_recorded_as_the_agents_own_proposal(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_message_relayed_via_the_manager_and_cited_yields_an_unapproved_directive() {
+    // D-96: a relayed message stays the agent's, even when it quotes the user.
+    let a = answer_rig().await;
+    let at = now_ms();
+    let relayed = "[Message from Mast chat Manager (92a090d1) (the project's manager chat; this is not the user's own message). Reply to it with the Mast `report_to_parent` tool.]\n\nDavid, via the manager: run builds on slot d today";
+    assert!(matches!(
+        mast_proto::message_source::classify(relayed).0,
+        mast_proto::message_source::MessageSource::OtherChat { .. }
+    ));
+    push_message(&a.rig, CHAT, "m-via-manager", mast_doc::MessageRole::User, relayed, at);
+    let reply = tool(
+        &a.rig,
+        &a.orchestrator,
+        "directive_propose",
+        json!({ "text": "Run builds on slot d today.", "sourceMessageId": "m-via-manager",
+                "coexists": true, "idempotencyKey": "via-manager" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!((reply["approved"].as_bool(), reply["weight"].as_str()), (Some(false), Some("unapproved")), "{reply}");
+    assert!(reply["sourceRejected"].as_str().unwrap().contains("relayed"), "{reply}");
+    let view = directive(&a.rig, reply["directiveId"].as_str().unwrap());
+    assert!(view.unapproved(), "{view:?}");
+    assert_eq!(view.source, mast_proto::directives::DirectiveSource::Agent { chat_id: CHAT.into() });
+    // The block lists it as Unapproved, never under In force.
+    let views = a.rig.core.workspace.directive_views(SPACE, now_ms());
+    let block = mast_proto::directives_render::render_directive_block(
+        &views,
+        None,
+        &mast_proto::directives_render::BlockOptions { project_title: "p", ..Default::default() },
+    )
+    .unwrap()
+    .text;
+    let unapproved = block.find(mast_proto::directives_render::UNAPPROVED_HEADING).expect("an Unapproved section");
+    assert!(!block[..unapproved].contains("Run builds on slot d today."), "{block}");
+    assert!(block[unapproved..].contains("Run builds on slot d today."), "{block}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_matcher_finds_pm_007_against_the_space_root_slot_rule() {
     let a = answer_rig().await;
     a.rig

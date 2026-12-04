@@ -405,7 +405,7 @@ impl RegistryDoc {
         let Some(work_item_id) = self.chat_work_item(chat_id) else {
             return DirectiveRefresh::NotNeeded;
         };
-        let current = self.directives_section(&space_id, &work_item_id, now_ms).map(|s| s.delivery_key);
+        let current = self.directives_section(&space_id, &work_item_id, now_ms, &[]).map(|s| s.delivery_key);
         let selected = revision.body.directives.as_ref().map(|s| s.delivery_key.clone());
         if current == selected && !mast_global_changed {
             return DirectiveRefresh::NotNeeded;
@@ -460,7 +460,7 @@ impl RegistryDoc {
         DirectiveRefresh::Needed {
             mast_global_changed: true,
             mast_global_key: Some(mast_proto::mast_global_content_key(&mast_global_entries_of(&rows))),
-            to_delivery_key: self.directives_section(&space_id, &work_item_id, now_ms).map(|s| s.delivery_key),
+            to_delivery_key: self.directives_section(&space_id, &work_item_id, now_ms, &[]).map(|s| s.delivery_key),
             from_delivery_key: None,
             work_item_id,
             base_revision_id: String::new(),
@@ -1070,12 +1070,15 @@ impl RegistryDoc {
 
     /// The directive section of an envelope version 2 revision for the
     /// project at or above `work_item_id`, or `None` when its set has nothing
-    /// to show (the revision then stays version 1).
+    /// to show (the revision then stays version 1). `instructions` are the
+    /// ones in effect, so an override line quotes the instruction it names;
+    /// the delivery key does not depend on them.
     fn directives_section(
         &self,
         space_id: &str,
         work_item_id: &str,
         now_ms: i64,
+        instructions: &[mast_proto::directives_render::NamedInstruction<'_>],
     ) -> Option<DirectivesSection> {
         let project = self.project_of_item(space_id, work_item_id);
         let title = project
@@ -1087,7 +1090,7 @@ impl RegistryDoc {
         let block = render_directive_block(
             &views,
             project.as_deref(),
-            &BlockOptions { project_title: &title, ..BlockOptions::default() },
+            &BlockOptions { project_title: &title, instructions, ..BlockOptions::default() },
         )?;
         Some(DirectivesSection {
             block: block.text,
@@ -1142,9 +1145,14 @@ impl RegistryDoc {
             let role = self.standing_role(mast_proto::StandingRoleKind::Manager, &p.work_item_id);
             entries = mast_proto::stack_manager_role_entry(entries, role.as_ref());
         }
+        let named: Vec<mast_proto::directives_render::NamedInstruction<'_>> = effective
+            .entries
+            .iter()
+            .map(|e| mast_proto::directives_render::NamedInstruction { id: &e.instruction_id, text: &e.text })
+            .collect();
         let directives = p
             .directives
-            .then(|| self.directives_section(&item.space_id, &p.work_item_id, now_ms))
+            .then(|| self.directives_section(&item.space_id, &p.work_item_id, now_ms, &named))
             .flatten();
         // The resolver already clamped the Mast-global list; its warning
         // rides on the body.

@@ -26,7 +26,9 @@
 //! rewritten by an approval, Renew or a user-set time) so older peers agree
 //! on the date. `expiresWhen` is otherwise written once.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mast_proto::directives::{
     CopyRetirement, DirectiveAcceptScope, DirectiveCopy, DirectiveCopyKind,
@@ -37,7 +39,7 @@ use mast_proto::directives::{
     RecordDirectiveCopyParams, RecordDirectiveSetRevisionParams, RetireDirectiveCopyParams,
     LEDGER_VERSION_2, RetirementOutcome, ReviewDirectivesParams, current_entries, default_lapse, effective_expiry,
     in_project_set, label_for, renewed_lapse,
-    limits as dlimits, resolve_directives, retire_target, roles as droles, set_hash,
+    limits as dlimits, resolution_window, resolve_directives, retire_target, roles as droles, set_hash,
     supersedes_cycle,
 };
 use mast_proto::work_outline::{SetDirectiveAutoAcceptParams, WorkItemStatus, WorkOutlineActorKind};
@@ -54,6 +56,51 @@ pub const KIND_DIRECTIVE_SET_REVISIONS: &str = "directiveSetRevisions";
 /// Work-items row field holding the recent `setDirectiveAutoAccept` operation ids.
 const AUTO_ACCEPT_OPS_FIELD: &str = "directiveAutoAcceptOps";
 const KEEP_AUTO_ACCEPT_OPS: usize = 16;
+
+/// The resolved directive ledger of each Space (D-118 F5). Kept on the
+/// registry replica; every read path shares one resolve per change.
+#[derive(Default)]
+pub struct DirectiveLedgerCache {
+    spaces: std::sync::Mutex<HashMap<String, ResolvedLedger>>,
+    resolves: AtomicU64,
+}
+
+/// What [`RegistryDoc::directive_ledger_inputs`] copied out of the registry.
+#[derive(Debug, Clone)]
+pub struct DirectiveLedgerInputs {
+    ledger_generation: u64,
+    items_generation: u64,
+    completed: BTreeSet<String>,
+    copies: Vec<DirectiveCopy>,
+    records: Vec<DirectiveRecord>,
+}
+
+impl DirectiveLedgerInputs {
+    /// Resolve at `now_ms`; needs no registry access.
+    pub fn resolve(self, now_ms: i64) -> ResolvedLedger {
+        let views = resolve_directives(&self.records, &self.copies, &self.completed, now_ms);
+        let (from, until) = resolution_window(&self.records, now_ms);
+        ResolvedLedger {
+            ledger_generation: self.ledger_generation,
+            items_generation: self.items_generation,
+            completed: self.completed,
+            from,
+            until,
+            views: Arc::new(views),
+        }
+    }
+}
+
+/// One Space's resolved views and what they were resolved from.
+#[derive(Debug, Clone)]
+pub struct ResolvedLedger {
+    ledger_generation: u64,
+    items_generation: u64,
+    completed: BTreeSet<String>,
+    from: i64,
+    until: i64,
+    pub views: Arc<Vec<DirectiveView>>,
+}
 
 fn unauthorized(message: impl Into<String>) -> WorkOutlineError {
     WorkOutlineError::unauthorized(message)
@@ -229,12 +276,88 @@ impl RegistryDoc {
 
     /// `space_id`'s directives resolved at `now_ms`.
     pub fn directive_views(&self, space_id: &str, now_ms: i64) -> Vec<DirectiveView> {
-        resolve_directives(
-            &self.directive_records(space_id),
-            &self.directive_copies(space_id),
-            &self.completed_work_items(space_id),
-            now_ms,
+        self.directive_views_shared(space_id, now_ms).as_ref().clone()
+    }
+
+    /// [`Self::directive_views`] without the copy: the cached resolve when it
+    /// still holds, else one resolve here, cached for the next read.
+    pub fn directive_views_shared(&self, space_id: &str, now_ms: i64) -> Arc<Vec<DirectiveView>> {
+        if let Some(views) = self.cached_directive_views(space_id, now_ms) {
+            return views;
+        }
+        let resolved = self.directive_ledger_inputs(space_id).resolve(now_ms);
+        let views = resolved.views.clone();
+        self.store_resolved_ledger(space_id, resolved);
+        views
+    }
+
+    /// The generations a resolved ledger depends on: the directive and copy
+    /// rows, and the work items (for completed items).
+    fn directive_ledger_generations(&self) -> (u64, u64) {
+        (
+            self.kinds_generation(&[KIND_DIRECTIVES, KIND_DIRECTIVE_COPIES]),
+            self.kinds_generation(&[KIND_WORK_ITEMS]),
         )
+    }
+
+    /// The cached resolve of `space_id` when it holds at `now_ms`: no
+    /// directive or copy row changed since, the completed items are the same,
+    /// and `now_ms` is inside its resolver window.
+    pub fn cached_directive_views(&self, space_id: &str, now_ms: i64) -> Option<Arc<Vec<DirectiveView>>> {
+        let (ledger, items) = self.directive_ledger_generations();
+        let mut spaces = self.directive_cache.spaces.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = spaces.get_mut(space_id)?;
+        if entry.ledger_generation != ledger || now_ms < entry.from || now_ms >= entry.until {
+            return None;
+        }
+        if entry.items_generation != items {
+            // Work items changed: the resolve still holds when no item
+            // completed or reopened.
+            if self.completed_work_items(space_id) != entry.completed {
+                return None;
+            }
+            entry.items_generation = items;
+        }
+        Some(entry.views.clone())
+    }
+
+    /// Everything resolving `space_id`'s ledger reads, copied out so the
+    /// caller can resolve without holding the registry (D-118 F7).
+    pub fn directive_ledger_inputs(&self, space_id: &str) -> DirectiveLedgerInputs {
+        let (ledger_generation, items_generation) = self.directive_ledger_generations();
+        let records = self.directive_records(space_id);
+        let ids: BTreeSet<&str> = records.iter().map(|r| r.id.as_str()).collect();
+        let copies = self
+            .overlay_rows(KIND_DIRECTIVE_COPIES)
+            .iter()
+            .filter_map(decode_copy)
+            .filter(|c| ids.contains(c.directive_id.as_str()))
+            .collect();
+        DirectiveLedgerInputs {
+            ledger_generation,
+            items_generation,
+            completed: self.completed_work_items(space_id),
+            copies,
+            records,
+        }
+    }
+
+    /// Keep `resolved` as `space_id`'s cached ledger, unless a row it read
+    /// changed while it was resolved elsewhere (then it is dropped).
+    pub fn store_resolved_ledger(&self, space_id: &str, resolved: ResolvedLedger) {
+        self.directive_cache.resolves.fetch_add(1, Ordering::Relaxed);
+        let (ledger, _) = self.directive_ledger_generations();
+        if resolved.ledger_generation != ledger {
+            return;
+        }
+        let mut spaces = self.directive_cache.spaces.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        spaces.insert(space_id.to_owned(), resolved);
+    }
+
+    /// How many times a ledger was resolved into the cache (a test hook for
+    /// the D-118 budget: at most one resolve per change).
+    pub fn directive_resolve_count(&self) -> u64 {
+        self.directive_cache.resolves.load(Ordering::Relaxed)
     }
 
     /// The nearest project (an `isProject` item) at or above `work_item_id`.
@@ -692,7 +815,9 @@ impl RegistryDoc {
             return Err(err(WorkOutlineErrorCode::CrossSpace, "The project belongs to another Space"));
         }
         let records = self.directive_records(&p.space_id);
-        let views = resolve_directives(&records, &[], &self.completed_work_items(&p.space_id), now_ms);
+        // The shared resolve (D-118 F5): warm from the card's own reads, so
+        // a review never resolves the whole ledger under the registry lock.
+        let views = self.directive_views_shared(&p.space_id, now_ms);
         let record_of = |id: &str| records.iter().find(|r| r.id == id);
         let view_of = |id: &str| views.iter().find(|v| v.id == id);
         let by = actor_row_value(actor);
@@ -869,7 +994,7 @@ impl RegistryDoc {
             None => {}
             Some(DirectiveAcceptScope::Unknown) => return Err(invalid("Unknown acceptAll scope")),
             Some(scope) => {
-                for view in &views {
+                for view in views.iter() {
                     let in_set = match &p.project_item_id {
                         Some(project) => in_project_set(view, Some(project)),
                         None => true,
@@ -958,7 +1083,7 @@ impl RegistryDoc {
         if let Some(id) = self.created_replay(KIND_DIRECTIVE_SET_REVISIONS, &id, &hash, "directive set revision")? {
             return Ok(id);
         }
-        let entries = current_entries(&self.directive_views(&p.space_id, now_ms), p.project_item_id.as_deref());
+        let entries = current_entries(&self.directive_views_shared(&p.space_id, now_ms), p.project_item_id.as_deref());
         if entries.len() > dlimits::MAX_REVISION_ENTRIES {
             return Err(err(
                 WorkOutlineErrorCode::LimitExceeded,
@@ -1077,7 +1202,7 @@ impl RegistryDoc {
             check_text("The retirement reason", reason, dlimits::MAX_REASON_CHARS, true)?;
         }
         let directive = self.live_directive(&copy.directive_id)?;
-        let views = self.directive_views(&directive.space_id, now_ms);
+        let views = self.directive_views_shared(&directive.space_id, now_ms);
         let view = views
             .iter()
             .find(|v| v.id == directive.id)

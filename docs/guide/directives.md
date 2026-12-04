@@ -87,7 +87,7 @@ A project's **Directives** section has a switch, **Skip review for changes citin
 
 ## What happens at a hand-off
 
-When the project's ledger has something to show, every successor chat gets the project's current directive list in its first prompt, whatever kind of hand-off it is: the dialog, `hand_off_orchestrator`, an automatic Manager or coordinator hand-off, a credit-limit continuation or a context swap. The list has In force, Proposed (not in force) and Retired parts. A predecessor's summary and status are labelled history. In an automatic Manager or coordinator hand-off, and only while the project has a directive in force, the Decisions and Standing preferences of the status seed are replaced by a pointer to the list. A hand-off never waits for your review.
+When the project's ledger has something to show, every successor chat gets the project's current directive list in its first prompt, whatever kind of hand-off it is: the dialog, `hand_off_orchestrator`, an automatic Manager or coordinator hand-off, a credit-limit continuation or a context swap. The list has In force (grouped into overrides, focus, tasks and decisions), Unapproved, Proposed (not in force) and Retired parts. A predecessor's summary and status are labelled history. In an automatic Manager or coordinator hand-off, and only while the project has a directive in force, the Decisions and Standing preferences of the status seed are replaced by a pointer to the list. A hand-off never waits for your review.
 
 In the **Hand off to new chat…** dialog, the changes since your last approved set show above the summary with **Open diff** and an **Accept all** checkbox, checked by default. Confirming first approves what the dialog showed, then hands off, so the successor sees those rows in force. If that review fails the hand-off still goes ahead and says how many changes still need review. Unchecked, nothing is reviewed: your own cited rows stay in force as provisional, and agent proposals reach the successor as proposed. Cancel writes nothing. Details: [Hand off to a new chat](orchestrating.md#hand-off-to-a-new-chat).
 
@@ -110,4 +110,18 @@ Each directive row shows the state of its copies: **retired**, **pending on** a 
 
 ## When the list is too long
 
-A hand-off shows at most 40 entries and 6,000 characters. Rules and decisions are always shown, the oldest preferences collapse into a count, and proposals are cut first. When anything is left out, Mast adds a note to the prompt and raises a notice in Needs you, "The directive list is too long to show in full. Consolidate it." Retire or merge directives until it fits. A set of more than 60 entries is not recorded as a revision at all.
+A hand-off groups the list by kind: overrides in force (each naming the instruction it overrides and when it lapses), focus, tasks and decisions, then unapproved rows, proposals and retired wording. Unapproved rows are never listed under In force. A hand-off shows at most 40 entries and 6,000 characters. Overrides, focus and tasks are always shown; proposals and then unapproved rows are cut first, each with its own count, and then the oldest decisions collapse into a count. When anything is left out, Mast adds a note to the prompt and raises a notice in Needs you, "The directive list is too long to show in full. Consolidate it." Retire or merge directives until it fits. A set of more than 60 entries is not recorded as a revision at all.
+
+## Which wins
+
+When sources disagree, every chat is told this order, highest first:
+
+1. Runtime safety.
+2. Your latest message in that chat (that chat only).
+3. An approved override, for the instruction it names, until it lapses.
+4. Mast-global instructions.
+5. Space instructions.
+6. Work-item instructions (the more specific item wins).
+7. Approved focus, task and decision directives.
+8. Unapproved directives.
+9. History (summaries, status docs, notes, plans), for facts only.
