@@ -80,8 +80,9 @@ incomplete and loses no data; losers are removed by a later put.
 **Put records.** Each put also writes a `userSkillFiles` row with id
 `derive_id("{skillId}/{operationId}", "userSkillPut")` and fields `putOf`,
 `skillId`, `revision`, `writer` and `inputsHash` (plus provenance). A put
-whose record exists, live or tombstoned, writes nothing (different inputs
-are an `operationConflict`), so a retried replacement can never overwrite
+whose record exists, live or tombstoned, writes nothing (while the record is
+live, different inputs are an `operationConflict`; a tombstone keeps no
+fields, so after that any reuse of the operation id is a no-op), so a retried replacement can never overwrite
 newer content. Records are separate rows, so concurrent puts never race on a
 shared list. Only a retry after the record's tombstone was garbage collected
 (30 days) could write that operation's revision again.

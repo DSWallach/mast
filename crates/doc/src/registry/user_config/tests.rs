@@ -1151,6 +1151,17 @@ fn user_config_replacement_replay_after_concurrent_puts_is_a_no_op() {
     }
     assert_eq!(a.user_skills()[0], winner);
 
+    // While its record is live, different inputs under a used operation id
+    // conflict.
+    let mut changed = pa.clone();
+    changed.name = "renamed".into();
+    assert_eq!(
+        a.put_user_skill(&changed, &user("dev-a"), 60)
+            .unwrap_err()
+            .code,
+        WorkOutlineErrorCode::OperationConflict
+    );
+
     // A later put supersedes both; the retries still write nothing.
     let mut pc = skill("op-c", vec![file("c.md", "newest".into())]);
     pc.id = Some(id.clone());
@@ -1163,13 +1174,10 @@ fn user_config_replacement_replay_after_concurrent_puts_is_a_no_op() {
         let s = &doc.user_skills()[0];
         assert_eq!(s.files[0].content.as_deref(), Some("newest"));
     }
-    // Different inputs under a used operation id conflict.
+    // Once its record is superseded (a tombstone keeps no fields) a reused
+    // operation id is still a no-op, whatever its inputs.
     let mut changed = pa.clone();
     changed.name = "renamed".into();
-    assert_eq!(
-        a.put_user_skill(&changed, &user("dev-a"), 60)
-            .unwrap_err()
-            .code,
-        WorkOutlineErrorCode::OperationConflict
-    );
+    assert_eq!(a.put_user_skill(&changed, &user("dev-a"), 60).unwrap(), id);
+    assert_eq!(a.pending_len(), 0);
 }
