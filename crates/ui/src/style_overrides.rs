@@ -324,6 +324,10 @@ pub struct StyleOverrides {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Overrides {
     pub version: &'static str,
+    /// Mast has one style, so only the [`STYLE_KEY`] entry is read or written.
+    /// The map stays for compatibility with the v1 file format: older builds
+    /// expect `styles.default`, and entries for the removed Industrial and
+    /// Horizon styles are ignored on load.
     pub styles: BTreeMap<String, StyleOverrides>,
 }
 
