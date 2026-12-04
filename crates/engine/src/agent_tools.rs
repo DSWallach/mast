@@ -3959,7 +3959,48 @@ impl AgentToolsService {
             "chatIds": chat_ids,
             "handoffSourceChatIds": handoff_sources,
             "managerChatIds": self.manager_scope_chats(context),
+            "enclosingManagerChatIds": self.enclosing_manager_chats(context),
         })
+    }
+
+    /// The chats a project Manager may message and read above its own
+    /// project: the current holder of the Manager role of every project that
+    /// strictly encloses it, the Space's enabled Space Manager, and its own
+    /// parent chat. Read live from the role registry, so a hand-off successor
+    /// is in and a superseded holder is out. Empty for anyone but a Manager.
+    /// Only message and read reach use it; archive and control reach never do.
+    fn enclosing_manager_chats(&self, context: &CallContext) -> Vec<String> {
+        let Some(root) = context.manager_scope.as_deref() else {
+            return Vec::new();
+        };
+        let space = &context.grant.space_id;
+        let snapshot = self.work_outline.snapshot(space);
+        let mut chats: Vec<String> = self
+            .workspace
+            .standing_roles()
+            .into_iter()
+            .filter(|role| match role.role {
+                mast_proto::StandingRoleKind::Manager => {
+                    role.scope_item_id != root && snapshot.is_within(&role.scope_item_id, root)
+                }
+                mast_proto::StandingRoleKind::SpaceManager => {
+                    role.is_enabled_space_manager() && role.scope_item_id == *space
+                }
+                _ => false,
+            })
+            .filter_map(|role| role.current_chat_id)
+            .collect();
+        chats.extend(
+            self.workspace
+                .chat(&context.grant.chat_id)
+                .ok()
+                .flatten()
+                .and_then(|chat| chat.parent_chat_id),
+        );
+        chats.retain(|id| *id != context.grant.chat_id);
+        chats.sort();
+        chats.dedup();
+        chats
     }
 
     /// Every chat assigned inside the caller's managed project, or that held a

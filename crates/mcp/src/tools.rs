@@ -2402,22 +2402,38 @@ impl Tools {
                 .collect();
             return resolve_chat_in(&chats, key);
         }
-        // A project manager reaches only the chats of its own project (and
-        // itself where the reach allows it), never a child, parent or
-        // project route that points elsewhere. Archived ones only where that
-        // is the point (reading, listing, archiving and un-archiving).
+        // A project manager reaches the chats of its own project (and itself
+        // where the reach allows it), never a child or project route that
+        // points elsewhere. Archived ones only where that is the point
+        // (reading, listing, archiving and un-archiving). To message and read
+        // only, it also reaches the live Managers of the projects enclosing
+        // its own and its parent chat (never to archive, interrupt or
+        // respond), so manager-to-manager contact goes up the outline.
         if origin.manager_scope_item_id.is_some() {
-            let managed = self.manager_chat_ids(origin).await;
+            let up = matches!(reach, Reach::MessageScope | Reach::ReadScope);
+            let (managed, enclosing) = self.manager_reach(origin, up).await;
             let archived_ok = matches!(reach, Reach::ReadScope | Reach::SelfOrChild | Reach::ArchiveScope);
             let chats: Vec<Chat> = all
                 .into_iter()
                 .filter(|c| {
                     (allow_self && c.id == origin.chat_id)
                         || (managed.contains(&c.id) && (archived_ok || !c.archived))
+                        || (up
+                            && !c.archived
+                            && c.id != origin.chat_id
+                            && c.space_id.as_deref() == Some(origin.space_id.as_str())
+                            && enclosing.contains(&c.id))
                 })
                 .collect();
             return resolve_chat_in(&chats, key).map_err(|_| {
-                anyhow::anyhow!("no chat matches {key:?}: a project manager reaches only the chats of its own project")
+                if up {
+                    anyhow::anyhow!(
+                        "no chat matches {key:?}: a project manager reaches only the chats of its own project, \
+                         the Managers of the projects that enclose it, and its parent"
+                    )
+                } else {
+                    anyhow::anyhow!("no chat matches {key:?}: a project manager reaches only the chats of its own project")
+                }
             });
         }
         let parent = (reach == Reach::MessageScope)
@@ -2498,6 +2514,21 @@ impl Tools {
             .await
             .and_then(|v| serde_json::from_value(v["managerChatIds"].clone()).ok())
             .unwrap_or_default()
+    }
+
+    /// [`Self::manager_chat_ids`] and, when `up`, the enclosing Managers and
+    /// parent a manager may message and read (`enclosingManagerChatIds`), from
+    /// one engine call.
+    async fn manager_reach(&self, origin: &AgentOrigin, up: bool) -> (Vec<String>, Vec<String>) {
+        if origin.manager_scope_item_id.is_none() {
+            return (Vec::new(), Vec::new());
+        }
+        let Some(scope) = self.project_scope().await else {
+            return (Vec::new(), Vec::new());
+        };
+        let ids = |field: &str| -> Vec<String> { serde_json::from_value(scope[field].clone()).unwrap_or_default() };
+        let enclosing = if up { ids("enclosingManagerChatIds") } else { Vec::new() };
+        (ids("managerChatIds"), enclosing)
     }
 
     /// The engine's project-scope reply, one call (`chatIds`,
