@@ -11037,6 +11037,9 @@ async fn replaying_a_hand_off_returns_the_same_successor_and_still_ends_the_pred
     let again = hand_off_by_tool(&rig, lease.token(), "Continue replay", "replay-key").await;
     assert_eq!(again, successor);
     assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats, "no second successor");
+    // The successor's first turn may start late under load: wait for it, then
+    // give a second one time to show up.
+    wait_for(|| mock_turns_with(&rig.mock, "Continue replay") >= 1, "the successor's first turn").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(mock_turns_with(&rig.mock, "Continue replay"), 1, "no second first turn");
     assert!(!rig.core.sessions.turn_in_flight(&source));
