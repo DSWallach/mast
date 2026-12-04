@@ -1228,25 +1228,29 @@ impl ToolCatalogProfile {
             agent_tool_names::WORKFLOW_PACK_UNDO => {
                 tool.description = "Admin only: undo a workflow pack import by receiptId if untouched since apply.";
             }
+            "list_projects" => {
+                tool.description = "Spaces (device folders; project field). Yours lists workItems.";
+            }
             agent_tool_names::ARTIFACT_PUBLISH => {
-                tool.description = "Publish a file (path) or inline text (content) as an artifact; link mast-artifact:<id>. pinAsPlan pins; addressedComments resolves comments.";
+                tool.description = "Publish a file (path) or text (content) as an artifact; link mast-artifact:<id>. pinAsPlan pins; addressedComments resolves.";
             }
             agent_tool_names::ARTIFACT_GET_PLAN => {
                 tool.description = "Read your item's pinned plan (else nearest ancestor's), answers, comments, picked options, livingDocs. Call at chat start.";
             }
             agent_tool_names::ARTIFACT_READ => {
-                tool.description = "Read any artifact of your Space by id, prefix or mast-artifact: URL; long text in slices (offset: nextOffset).";
-                // The compact catalog is size-bound: the property names say enough.
+                tool.description = "Read a Space artifact by artifactId (id/prefix/URL); more: offset=nextOffset.";
+                // Size-bound: the default slice size and the engine's range checks suffice.
                 if let Some(properties) = tool.input_schema["properties"].as_object_mut() {
+                    properties.remove("maxTokens");
                     for property in properties.values_mut() {
                         if let Some(object) = property.as_object_mut() {
-                            object.remove("description");
+                            object.remove("minimum");
                         }
                     }
                 }
             }
             agent_tool_names::ARTIFACT_GET_DECISIONS => {
-                tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions.";
+                tool.description = "Read sent decisions of a decision sheet (artifactId).";
             }
             agent_tool_names::BRIEFING_READ => {
                 tool.description = "Scheduled-task briefings, needYou count; kind=manager-status|edition. task: one; index:true: run times.";
