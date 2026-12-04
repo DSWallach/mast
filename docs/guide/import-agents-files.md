@@ -21,10 +21,10 @@ A Space's own skills (`.claude/skills/*`) and hooks (`.claude/settings.json`) ar
 
 ## How it runs
 
-1. Choose a Space on this device and run **Import Agents Files**. Mast splits every file into clauses: one per top-level list item or paragraph. Headings, frontmatter and comments are left out, and a code block stays with the clause before it. A memory note is one clause. A skill folder is one clause. Each command hook is one clause, even when several share one event and matcher.
+1. Choose a Space on this device and run **Import Agents Files**. Mast splits every file into clauses: one per top-level list item or paragraph. Headings (including a title underlined with `===` or `---`), frontmatter and comments are left out, and a code block stays with the clause before it. A memory note is one clause: its text without its frontmatter. A skill folder is one clause. Each command hook is one clause, even when several share one event and matcher.
 2. If any clause is new, Mast adds an "Import agents files" item to that Space and starts a worker chat on it. The worker condenses each clause into a short, standing rule and proposes it. It cites the file, the line range and the clause's content hash. Its only Mast tool is the one that proposes. When every clause is proposed, Mast completes the item and the worker stops.
 
-Clicking **Import Agents Files** twice, or retrying it, starts one item and one worker, not two.
+   One run is live per device at a time. Clicking **Import Agents Files** twice, retrying it, or running it from another Space while a run is going returns that run, not a second item and worker; the result counts the clauses that run was given, and any new clauses it does not cover as queued for the next run. Once the run's chat has ended (finished, failed or archived, or never started a turn within 10 minutes), the next click closes that run and starts a new one.
 3. You review the proposals:
    - Instruction proposals appear under **Proposed instructions**.
    - Directive proposals appear on the Space's **Directive changes** card. Each is a focus, task or decision; the worker picks decision when unsure. It never proposes an override.

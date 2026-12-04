@@ -59,7 +59,7 @@ pub const LEDGER_FILE: &str = "agents-import.json";
 /// `enabled` and `harnesses` (and a hook's `devices`) edits and updates only
 /// the content; `false` resets them to the defaults of a fresh import.
 ///
-/// PENDING DAVID'S CONFIRMATION (T9): flipping this constant is the whole
+/// PENDING CONFIRMATION (T9): flipping this constant is the whole
 /// change. See `docs/internal/user-config.md` § Import.
 pub const REIMPORT_KEEPS_USER_SETTINGS: bool = true;
 
@@ -72,7 +72,7 @@ pub fn reimport_setting<T>(kept: T, fresh: T) -> T {
 /// Whether a Space's own `.claude/skills/*` and `.claude/settings.json`
 /// hooks are proposed. They would become user-wide `userSkills`/`userHooks`
 /// rows (those have no Space scope, so a repository's hook would run in every
-/// Space's chats), so until David decides they are skipped with a note.
+/// Space's chats), so until that is decided they are skipped with a note.
 pub const IMPORT_PROJECT_SKILLS_AND_HOOKS: bool = false;
 
 /// Why approving one more Space-root directive would overflow a set: the
@@ -260,12 +260,88 @@ pub struct Scan {
 
 // ── discovery ───────────────────────────────────────────────────────────────
 
+/// One source to read: its path (a skill's folder), kind and Space.
+type Source = (PathBuf, AgentsFileKind, Option<String>);
+
 /// Every agents file this device reads, deduplicated by path (the first
 /// claim wins: user level, then Spaces by id), in a fixed order.
 pub fn scan(home: &Path, spaces: &[ImportSpace]) -> Scan {
     mast_proto::env::assert_test_home_isolated(home);
+    let (files, skipped) = discover(home, spaces);
+    read_sources(files, skipped)
+}
+
+/// [`scan`] limited to the clauses cited at `paths` (clause paths: a skill
+/// is cited at its `SKILL.md`): only those sources are read. A path that is
+/// not one [`scan`] would read (relative, with `..`, outside every source
+/// location, or claimed by an earlier source kind) has no clauses.
+pub fn scan_paths(home: &Path, spaces: &[ImportSpace], paths: &BTreeSet<String>) -> Scan {
+    mast_proto::env::assert_test_home_isolated(home);
+    let mut spaces: Vec<&ImportSpace> = spaces.iter().collect();
+    spaces.sort_by(|a, b| a.space_id.cmp(&b.space_id));
+    let files = paths.iter().filter_map(|path| classify(home, &spaces, Path::new(path))).collect();
+    read_sources(files, Vec::new())
+}
+
+/// The source `path` is in a full scan, found the way [`discover`] claims
+/// it (same order, so the same kind and Space), without listing the rest.
+fn classify(home: &Path, spaces: &[&ImportSpace], path: &Path) -> Option<Source> {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    let parent = path.parent()?;
+    let entry_is_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    let markdown = entry_is_file && path.extension().is_some_and(|x| x == "md");
+    // A skill is cited at its SKILL.md and read as its folder.
+    let skill_in = |skills: &Path| {
+        (name == "SKILL.md"
+            && parent.parent() == Some(skills)
+            && std::fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir())
+            && path.is_file())
+        .then(|| parent.to_path_buf())
+    };
+    for (dir, file) in [(".claude", "CLAUDE.md"), (".codex", "AGENTS.md"), (".gemini", "GEMINI.md")] {
+        if path == home.join(dir).join(file) && path.is_file() {
+            return Some((path.to_path_buf(), AgentsFileKind::UserInstructions, None));
+        }
+    }
+    if let Some(dir) = skill_in(&home.join(".claude").join("skills")) {
+        return Some((dir, AgentsFileKind::Skill, None));
+    }
+    if path == home.join(".claude").join("settings.json") && path.is_file() {
+        return Some((path.to_path_buf(), AgentsFileKind::Hook, None));
+    }
+    for space in spaces {
+        let id = Some(space.space_id.clone());
+        if matches!(name, "CLAUDE.md" | "AGENTS.md")
+            && path.starts_with(&space.folder)
+            && repo_instruction_files(&space.folder).iter().any(|p| p == path)
+        {
+            return Some((path.to_path_buf(), AgentsFileKind::RepoInstructions, id));
+        }
+        if markdown && parent == space.folder.join(".claude").join("rules") {
+            return Some((path.to_path_buf(), AgentsFileKind::Rule, id));
+        }
+        if markdown && name != "MEMORY.md" && space.memory_roots.iter().any(|root| root == parent) {
+            return Some((path.to_path_buf(), AgentsFileKind::MemoryNote, id));
+        }
+        if IMPORT_PROJECT_SKILLS_AND_HOOKS {
+            if let Some(dir) = skill_in(&space.folder.join(".claude").join("skills")) {
+                return Some((dir, AgentsFileKind::Skill, id));
+            }
+            if path == space.folder.join(".claude").join("settings.json") && path.is_file() {
+                return Some((path.to_path_buf(), AgentsFileKind::Hook, id));
+            }
+        }
+    }
+    None
+}
+
+/// The sources a full scan reads, and the ones it leaves out with why.
+fn discover(home: &Path, spaces: &[ImportSpace]) -> (Vec<Source>, Vec<SkippedSource>) {
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut files: Vec<(PathBuf, AgentsFileKind, Option<String>)> = Vec::new();
+    let mut files: Vec<Source> = Vec::new();
     let mut claim = |path: PathBuf, kind: AgentsFileKind, space: Option<&str>, files: &mut Vec<_>| {
         if seen.insert(path.clone()) {
             files.push((path, kind, space.map(str::to_owned)));
@@ -323,7 +399,11 @@ pub fn scan(home: &Path, spaces: &[ImportSpace]) -> Scan {
             }
         }
     }
+    (files, skipped)
+}
 
+/// Read `files` into clauses (deduplicated, capped at [`MAX_CLAUSES`]).
+fn read_sources(files: Vec<Source>, skipped: Vec<SkippedSource>) -> Scan {
     let mut scan = Scan { skipped, ..Default::default() };
     let mut keys = BTreeSet::new();
     'files: for (path, kind, space_id) in files {
@@ -483,9 +563,11 @@ pub fn markdown_clauses(path: &Path, text: &str, kind: AgentsFileKind, space_id:
         .collect()
 }
 
+/// A memory note is one clause: its body, without the frontmatter.
 fn whole_file_clause(path: &Path, text: &str, kind: AgentsFileKind, space_id: Option<&str>) -> Option<Clause> {
     let lines: Vec<&str> = text.lines().collect();
-    let first = lines.iter().position(|l| !l.trim().is_empty())?;
+    let body = frontmatter_end(&lines);
+    let first = body + lines[body..].iter().position(|l| !l.trim().is_empty())?;
     let last = lines.iter().rposition(|l| !l.trim().is_empty())?;
     Some(clause_from_lines(path, &lines, (first, last), kind, space_id))
 }
@@ -528,14 +610,28 @@ fn fence_marker(trimmed: &str) -> Option<&'static str> {
     }
 }
 
-/// 0-based inclusive line spans of the clauses of a markdown file.
-fn markdown_spans(lines: &[&str]) -> Vec<(usize, usize)> {
-    let mut i = 0;
+/// The index of the first line after a leading `---` frontmatter block (0
+/// when there is none).
+fn frontmatter_end(lines: &[&str]) -> usize {
     if lines.first().map(|l| l.trim_end()) == Some("---")
         && let Some(end) = lines.iter().skip(1).position(|l| matches!(l.trim_end(), "---" | "..."))
     {
-        i = end + 2;
+        end + 2
+    } else {
+        0
     }
+}
+
+/// Whether `trimmed` (a line with under four spaces of indent) is a setext
+/// heading underline: only `=` or only `-`.
+fn is_setext_underline(trimmed: &str) -> bool {
+    let underline = trimmed.trim_end();
+    !underline.is_empty() && (underline.chars().all(|c| c == '=') || underline.chars().all(|c| c == '-'))
+}
+
+/// 0-based inclusive line spans of the clauses of a markdown file.
+fn markdown_spans(lines: &[&str]) -> Vec<(usize, usize)> {
+    let mut i = frontmatter_end(lines);
     let mut spans = Vec::new();
     let mut open: Option<(usize, usize, Block)> = None;
     let mut fence: Option<&'static str> = None;
@@ -572,11 +668,13 @@ fn markdown_spans(lines: &[&str]) -> Vec<(usize, usize)> {
             comment = !trimmed.contains("-->");
             continue;
         }
+        // A setext underline right under a paragraph makes the whole
+        // paragraph a heading, so it is not a clause.
+        if indent < 4 && !blank && matches!(open, Some((_, _, Block::Paragraph))) && is_setext_underline(trimmed) {
+            open = None;
+            continue;
+        }
         if indent < 4 && (is_heading(trimmed) || is_thematic_break(trimmed)) {
-            // A setext underline (`===`) closes its one-line title too.
-            if trimmed.starts_with('=') && !blank && open.is_some_and(|(s, e, _)| s == e) {
-                open = None;
-            }
             close(&mut open, &mut spans);
             blank = false;
             continue;
@@ -949,8 +1047,13 @@ pub struct StartedRun {
     pub chat_id: String,
     /// The `create_chat` operation id: launching twice is one chat.
     pub chat_operation_id: String,
-    /// `true` when a live run of the same clauses was found again.
+    /// `true` when the device's live run was found again.
     pub existing: bool,
+    /// The clauses the run was given.
+    pub clauses: u32,
+    /// New clauses the run does not cover (past the per-run cap, or found
+    /// after a live run started): the next run proposes them.
+    pub queued: u32,
 }
 
 /// The import's state on this device: the ledger file, guarded by one lock.
@@ -961,7 +1064,12 @@ pub struct AgentsImport {
     /// The registered workers' chat ids, read once (the catalog asks on
     /// every tool call).
     workers: Mutex<Option<BTreeSet<String>>>,
+    /// The modified time and length of a ledger that did not parse, so
+    /// `is_worker` does not read (and back up) it again until it changes.
+    broken_ledger: Mutex<Option<LedgerStamp>>,
 }
+
+type LedgerStamp = (Option<std::time::SystemTime>, u64);
 
 /// What a start found: the clauses to hand the worker and the rest.
 #[derive(Debug, Default)]
@@ -976,7 +1084,7 @@ pub struct Prepared {
 
 impl AgentsImport {
     pub fn new(data_dir: PathBuf, home: PathBuf) -> Self {
-        Self { data_dir, home, lock: Mutex::new(()), workers: Mutex::new(None) }
+        Self { data_dir, home, lock: Mutex::new(()), workers: Mutex::new(None), broken_ledger: Mutex::new(None) }
     }
 
     fn ledger_path(&self) -> PathBuf {
@@ -1018,8 +1126,10 @@ impl AgentsImport {
         if let Ok(entries) = std::fs::read_dir(&self.data_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
+                // The length is compared before a backup is read.
                 if name.starts_with(&prefix)
                     && name.ends_with(".bak")
+                    && entry.metadata().is_ok_and(|m| m.len() == bytes.len() as u64)
                     && std::fs::read(entry.path()).is_ok_and(|b| b == bytes)
                 {
                     return Ok(entry.path());
@@ -1046,8 +1156,19 @@ impl AgentsImport {
     pub fn is_worker(&self, chat_id: &str) -> bool {
         let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
         if workers.is_none() {
-            // An unreadable ledger answers no (and is read again next time).
-            let Ok(ledger) = self.load() else { return false };
+            // An unreadable ledger answers no, and is read again only once
+            // it changes (the catalog asks on every tool call).
+            let stamp: Option<LedgerStamp> =
+                std::fs::metadata(self.ledger_path()).ok().map(|m| (m.modified().ok(), m.len()));
+            let mut broken = self.broken_ledger.lock().unwrap_or_else(|e| e.into_inner());
+            if stamp.is_some() && *broken == stamp {
+                return false;
+            }
+            let Ok(ledger) = self.load() else {
+                *broken = stamp;
+                return false;
+            };
+            *broken = None;
             *workers = Some(ledger.workers.into_iter().map(|w| w.chat_id).collect());
         }
         workers.as_ref().is_some_and(|w| w.contains(chat_id))
@@ -1067,10 +1188,13 @@ impl AgentsImport {
     /// The run's nonce is this device, Space and the clauses it hands out,
     /// plus how many earlier runs of the same clauses finished.
     ///
-    /// While a run in this Space is live (its item neither completed nor
-    /// archived), every start returns that run, whatever it has proposed
-    /// since: a double click, a resent request or a second click mid-run
-    /// gets the same item and chat back, and nothing is created twice.
+    /// One run per device: while a run is live (its item neither completed
+    /// nor archived, in whichever Space it was started), every start returns
+    /// that run, whatever it has proposed since and whichever Space was
+    /// chosen: a double click, a resent request or a second click mid-run
+    /// gets the same item and chat back, and nothing is created twice. A run
+    /// whose chat ended (`chat_ended(chat_id, started_at_ms)`) is closed and
+    /// a new one starts.
     #[allow(clippy::too_many_arguments)]
     pub fn start_run(
         &self,
@@ -1080,7 +1204,7 @@ impl AgentsImport {
         fresh: &[Clause],
         skipped: &[SkippedSource],
         now_ms: i64,
-        chat_ended: impl Fn(&str) -> bool,
+        chat_ended: impl Fn(&str, i64) -> bool,
     ) -> Result<StartedRun, String> {
         let _guard = self.guard();
         let mut ledger = self.load()?;
@@ -1092,30 +1216,34 @@ impl AgentsImport {
             "{device_id}\n{space_id}\n{}",
             keys.iter().map(|(p, h)| format!("{p}\t{h}")).collect::<Vec<_>>().join("\n")
         ))[..32];
-        let items = service.snapshot(space_id).items;
-        let live = |item_id: &str| {
-            items
-                .iter()
-                .any(|i| i.id == item_id && i.archived_at.is_none() && i.status != WorkItemStatus::Completed)
+        // The run's item lives in the Space the run was started in.
+        let live = |w: &WorkerRecord| {
+            w.work_item_id.as_deref().is_some_and(|item_id| {
+                service
+                    .snapshot(&w.space_id)
+                    .items
+                    .iter()
+                    .any(|i| i.id == item_id && i.archived_at.is_none() && i.status != WorkItemStatus::Completed)
+            })
         };
         let same_run = |w: &&WorkerRecord| w.run_nonce.as_deref().is_some_and(|n| n.starts_with(&format!("{base}.")));
-        let live_run = ledger.workers.iter().find(|w| {
-            w.space_id == space_id
-                && w.run_nonce.is_some()
-                && w.completed_at_ms.is_none()
-                && w.work_item_id.as_deref().is_some_and(live)
-        });
+        let live_run =
+            ledger.workers.iter().find(|w| w.run_nonce.is_some() && w.completed_at_ms.is_none() && live(w));
         // A run whose chat finished, failed or was archived with clauses
         // left is dead: close it and launch afresh instead of returning it.
-        if let Some(run) = live_run.filter(|w| chat_ended(&w.chat_id)) {
+        if let Some(run) = live_run.filter(|w| chat_ended(&w.chat_id, w.started_at_ms)) {
             let (chat_id, work_item_id) = (run.chat_id.clone(), run.work_item_id.clone().unwrap_or_default());
             self.close_run(service, &mut ledger, &chat_id, &work_item_id, now_ms)?;
         } else if let Some(run) = live_run {
+            let covered: BTreeSet<(&str, &str)> = run.clauses.iter().map(|(p, h)| (p.as_str(), h.as_str())).collect();
+            let queued = fresh.iter().filter(|c| !covered.contains(&(c.path.as_str(), c.content_hash.as_str()))).count();
             return Ok(StartedRun {
                 work_item_id: run.work_item_id.clone().unwrap_or_default(),
                 chat_id: run.chat_id.clone(),
                 chat_operation_id: format!("agents-import-chat:{}", run.run_nonce.as_deref().unwrap_or_default()),
                 existing: true,
+                clauses: run.clauses.len() as u32,
+                queued: queued as u32,
             });
         }
         let attempt = ledger.workers.iter().filter(same_run).count();
@@ -1157,7 +1285,14 @@ impl AgentsImport {
         });
         self.save(&ledger)?;
         self.remember_worker(&chat_id);
-        Ok(StartedRun { work_item_id, chat_id, chat_operation_id, existing: false })
+        Ok(StartedRun {
+            work_item_id,
+            chat_id,
+            chat_operation_id,
+            existing: false,
+            clauses: assigned.len() as u32,
+            queued: (fresh.len() - assigned.len()) as u32,
+        })
     }
 
     /// The run's chat did not launch: close the run (its item archived, its
@@ -1192,8 +1327,9 @@ impl AgentsImport {
     /// Complete the worker's run once every clause it was given is resolved:
     /// proposed, or no longer in its file ("source changed": the edited text
     /// is a new clause for the next run). Its work item is marked completed
-    /// (so the item and its chat finish). `current` is the scan's
-    /// `(path, hash)` set, read only when some clause is still unproposed.
+    /// (so the item and its chat finish). `current` gives the `(path, hash)`
+    /// set of the clauses now in the given files (the distinct paths of the
+    /// unproposed clauses), and is called only when some are unproposed.
     /// Returns how many of its clauses are still unresolved.
     fn finish_run(
         &self,
@@ -1201,7 +1337,7 @@ impl AgentsImport {
         ledger: &mut Ledger,
         chat_id: &str,
         now_ms: i64,
-        current: impl FnOnce() -> BTreeSet<(String, String)>,
+        current: impl FnOnce(&BTreeSet<String>) -> BTreeSet<(String, String)>,
     ) -> u32 {
         let Some(index) = ledger.workers.iter().position(|w| w.chat_id == chat_id) else { return 0 };
         let worker = &ledger.workers[index];
@@ -1210,7 +1346,8 @@ impl AgentsImport {
         let remaining = if unproposed.is_empty() {
             0
         } else {
-            let current = current();
+            let paths: BTreeSet<String> = unproposed.iter().map(|(p, _)| p.clone()).collect();
+            let current = current(&paths);
             unproposed.iter().filter(|key| current.contains(**key)).count() as u32
         };
         if remaining > 0 || worker.completed_at_ms.is_some() {
@@ -1393,21 +1530,25 @@ impl AgentsImport {
                 remaining: 0,
             };
             let before = ledger.clone();
-            outcome.remaining = self.finish_run(service, &mut ledger, chat_id, now_ms, || {
-                current_keys(&scan(&self.home, &self.spaces(workspace)))
+            outcome.remaining = self.finish_run(service, &mut ledger, chat_id, now_ms, |paths| {
+                current_keys(&scan_paths(&self.home, &self.spaces(workspace), paths))
             });
             if ledger != before {
                 self.save(&ledger)?;
             }
             return Ok(outcome);
         }
-        let scan = scan(&self.home, &self.spaces(workspace));
+        // Only the cited file is read (and, to complete the run, the files
+        // of its other unproposed clauses).
+        let spaces = self.spaces(workspace);
+        let rescan = |paths: &BTreeSet<String>| current_keys(&scan_paths(&self.home, &spaces, paths));
+        let scan = scan_paths(&self.home, &spaces, &BTreeSet::from([args.path.clone()]));
         let Some(clause) = scan.clauses.iter().find(|c| c.path == args.path && c.content_hash == args.content_hash)
         else {
             // The file changed mid-run: this clause is resolved ("source
             // changed"), so the run can still complete.
             let before = ledger.clone();
-            self.finish_run(service, &mut ledger, chat_id, now_ms, || current_keys(&scan));
+            self.finish_run(service, &mut ledger, chat_id, now_ms, rescan);
             if ledger != before {
                 self.save(&ledger)?;
             }
@@ -1436,7 +1577,7 @@ impl AgentsImport {
             _ => None,
         };
         let operation_id = write_operation_id(&clause.path, &clause.content_hash, target);
-        let (text, over_budget) = self.fit(service, workspace, clause, &worker, text, now_ms);
+        let (text, over_budget) = self.fit(service, workspace, clause, &worker, text, &operation_id, now_ms);
         let written = match target {
             ImportTargetKind::MastGlobal | ImportTargetKind::SpaceInstruction => {
                 let (space_id, scope) = match target {
@@ -1541,7 +1682,7 @@ impl AgentsImport {
         // Save the span first: completing the item must never lose it.
         self.save(&ledger)?;
         let before = ledger.clone();
-        outcome.remaining = self.finish_run(service, &mut ledger, chat_id, now_ms, || current_keys(&scan));
+        outcome.remaining = self.finish_run(service, &mut ledger, chat_id, now_ms, rescan);
         if ledger != before {
             self.save(&ledger)?;
         }
@@ -1549,7 +1690,9 @@ impl AgentsImport {
     }
 
     /// Clip `text` to its row's cap and flag a proposal that would put its
-    /// level over budget (flagged, never refused).
+    /// level over budget (flagged, never refused). The row this proposal's
+    /// `operation_id` already wrote (a retry) is not counted twice.
+    #[allow(clippy::too_many_arguments)]
     fn fit(
         &self,
         service: &WorkOutlineService,
@@ -1557,9 +1700,11 @@ impl AgentsImport {
         clause: &Clause,
         worker: &WorkerRecord,
         text: String,
+        operation_id: &str,
         now_ms: i64,
     ) -> (String, Option<String>) {
         let mut flags: Vec<String> = Vec::new();
+        let own_proposal = derive_id(operation_id, mast_proto::roles::PROPOSAL);
         let target = clause.target();
         let cap = match target {
             ImportTargetKind::MastGlobal => mast_proto::user_config::limits::MAX_INSTRUCTION_CHARS,
@@ -1579,7 +1724,7 @@ impl AgentsImport {
             ImportTargetKind::MastGlobal => {
                 let snapshot = service.snapshot(&worker.space_id);
                 let live = workspace.mast_global_instructions();
-                let pending = pending_texts(&snapshot.instruction_proposals, ProposalTargetScope::MastGlobal);
+                let pending = pending_texts(&snapshot.instruction_proposals, ProposalTargetScope::MastGlobal, &own_proposal);
                 let texts = live.iter().map(|i| i.text.as_str()).chain(pending.iter().copied()).chain([text.as_str()]);
                 if let Some(error) = mast_global_budget_error(texts) {
                     flags.push(error);
@@ -1594,7 +1739,7 @@ impl AgentsImport {
                     .filter(|i| i.archived_at.is_none() && i.work_item_id.is_none())
                     .map(|i| i.text.chars().count())
                     .sum();
-                let pending: usize = pending_texts(&snapshot.instruction_proposals, ProposalTargetScope::SpaceRoot)
+                let pending: usize = pending_texts(&snapshot.instruction_proposals, ProposalTargetScope::SpaceRoot, &own_proposal)
                     .iter()
                     .map(|t| t.chars().count())
                     .sum();
@@ -1608,7 +1753,10 @@ impl AgentsImport {
             }
             ImportTargetKind::Directive => {
                 let space = clause.space_id.as_deref().unwrap_or(&worker.space_id);
-                if let Some(error) = directive_set_limit_error(&workspace.directive_views(space, now_ms)) {
+                let own = derive_id(operation_id, directive_roles::DIRECTIVE);
+                let views: Vec<DirectiveView> =
+                    workspace.directive_views(space, now_ms).into_iter().filter(|v| v.id != own).collect();
+                if let Some(error) = directive_set_limit_error(&views) {
                     flags.push(error);
                 }
             }
@@ -1650,7 +1798,8 @@ impl AgentsImport {
         if decision.is_some() {
             return Err("This proposal was already reviewed".to_owned());
         }
-        let scan = scan(&self.home, &self.spaces(workspace));
+        // Only the proposal's own file is read.
+        let scan = scan_paths(&self.home, &self.spaces(workspace), &BTreeSet::from([span.path.clone()]));
         let decision = if approve {
             let clause = scan
                 .clauses
@@ -1678,13 +1827,14 @@ fn current_keys(scan: &Scan) -> BTreeSet<(String, String)> {
     scan.clauses.iter().map(|c| (c.path.clone(), c.content_hash.clone())).collect()
 }
 
-fn pending_texts(
-    proposals: &[mast_proto::work_outline_user_actions::WorkItemInstructionProposalView],
+fn pending_texts<'a>(
+    proposals: &'a [mast_proto::work_outline_user_actions::WorkItemInstructionProposalView],
     scope: ProposalTargetScope,
-) -> Vec<&str> {
+    exclude_id: &str,
+) -> Vec<&'a str> {
     proposals
         .iter()
-        .filter(|p| p.status == InstructionProposalStatus::Pending && p.target.scope == scope)
+        .filter(|p| p.status == InstructionProposalStatus::Pending && p.target.scope == scope && p.id != exclude_id)
         .map(|p| p.text.as_str())
         .collect()
 }
@@ -1840,7 +1990,7 @@ pub fn worker_prompt(fresh: &[Clause]) -> String {
          task) or `decision` (anything else; use it when unsure). Never `override`.\n\
          - Skill and hook clauses: `text` is a one-line description of what it does; the content is imported \
          as written.\n\
-         - Nothing you propose is applied until David approves it. A proposal over its budget is flagged, not \
+         - Nothing you propose is applied until the user approves it. A proposal over its budget is flagged, not \
          refused.\n\
          - `alreadyProposed` means it was proposed before; move on.\n\
          - Each answer's `remaining` counts your clauses not yet resolved. A clause is resolved once \

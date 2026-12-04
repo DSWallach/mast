@@ -289,7 +289,7 @@ files into proposals. Code: `crates/engine/src/directives/import/agents_files.rs
 
 Project-level skills (`<space>/.claude/skills/*/`) and hooks
 (`<space>/.claude/settings.json`) are not proposed while
-`IMPORT_PROJECT_SKILLS_AND_HOOKS` is `false` (pending David's decision):
+`IMPORT_PROJECT_SKILLS_AND_HOOKS` is `false` (pending a decision):
 `userSkills` and `userHooks` have no Space scope, so a repository's hook
 would run in every Space. Each one skipped is listed in the reply's
 `skipped` (`{path, note}`, note `skipped: project-level hook/skill, pending
@@ -389,7 +389,7 @@ store (pending, approved, rejected, lapsed). An approved record whose
 `(path, hash)` is no longer in the scan is `sourceChanged`: the ledger keeps
 the approved copy, and the edited span is a new clause.
 
-**Re-import policy (pending David's confirmation).** Approving a new version
+**Re-import policy (pending confirmation).** Approving a new version
 of a skill or hook imported before (same locator) replaces the earlier row:
 a skill is updated in place, a hook is created anew and the old one archived
 (an identical hook is a no-op). An edited hook replaces a row of the same

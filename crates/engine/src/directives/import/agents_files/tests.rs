@@ -94,7 +94,7 @@ impl Rig {
         let service = WorkOutlineService::new(host.clone());
         let import = AgentsImport::new(dir.path().join("data"), home);
         let fresh = import.prepare(&service, &host, now()).unwrap().fresh;
-        let run = import.start_run(&service, DEVICE, SPACE, &fresh, &[], now(), |_| false).unwrap();
+        let run = import.start_run(&service, DEVICE, SPACE, &fresh, &[], now(), |_, _| false).unwrap();
         let worker = run.chat_id.clone();
         // The RPC launches the worker's chat; here it is created directly.
         host.create_chat(&worker, Some(SPACE), Some(DEVICE), None, None).unwrap();
@@ -505,7 +505,7 @@ async fn agents_file_import_a_second_click_mid_run_returns_the_live_run() {
     // Import again: the fresh clauses are now one fewer, but the run is live.
     let after = rig.prepare().fresh;
     assert_eq!(after.len(), fresh.len() - 1);
-    let again = rig.import.start_run(&rig.service, DEVICE, SPACE, &after, &[], now(), |_| false).unwrap();
+    let again = rig.import.start_run(&rig.service, DEVICE, SPACE, &after, &[], now(), |_, _| false).unwrap();
     assert!(again.existing);
     assert_eq!(
         (&again.work_item_id, &again.chat_id, &again.chat_operation_id),
@@ -651,7 +651,7 @@ async fn agents_file_import_keeps_and_backs_up_a_ledger_that_does_not_parse() {
     assert!(error.contains("does not parse") && error.contains(".bak"), "{error}");
     assert!(rig.import.list(&rig.service, &rig.host, now()).is_err());
     assert!(rig.propose(&fresh[0]).is_err(), "nothing is written over it");
-    assert!(rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now(), |_| false).is_err());
+    assert!(rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now(), |_, _| false).is_err());
     assert_eq!(std::fs::read(rig.ledger_path()).unwrap(), broken, "the ledger is left as it was");
     let backups: Vec<PathBuf> = std::fs::read_dir(rig.dir.path().join("data"))
         .unwrap()
@@ -687,7 +687,7 @@ async fn agents_file_import_a_retried_start_reuses_the_run() {
     let rig = Rig::new();
     let fresh = rig.prepare().fresh;
     assert!(!rig.run.existing);
-    let again = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now(), |_| false).unwrap();
+    let again = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now(), |_, _| false).unwrap();
     assert!(again.existing);
     assert_eq!(
         (&again.work_item_id, &again.chat_id, &again.chat_operation_id),
@@ -711,7 +711,7 @@ async fn agents_file_import_completes_the_runs_item_when_every_clause_is_propose
     assert!(worker.completed_at_ms.is_some());
 
     // A later run of the same clauses is a new run, not the finished one.
-    let next = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now(), |_| false).unwrap();
+    let next = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now(), |_, _| false).unwrap();
     assert!(!next.existing);
     assert_ne!(next.chat_id, rig.run.chat_id);
     assert_ne!(next.work_item_id, rig.run.work_item_id);
@@ -743,7 +743,7 @@ async fn agents_file_import_skips_project_level_skills_and_hooks_with_a_note() {
     rig.complete_item(&rig.run.work_item_id);
     let run = rig
         .import
-        .start_run(&rig.service, DEVICE, SPACE, &prepared.fresh, &prepared.skipped, now(), |_| false)
+        .start_run(&rig.service, DEVICE, SPACE, &prepared.fresh, &prepared.skipped, now(), |_, _| false)
         .unwrap();
     assert!(!run.existing);
     let item = rig.items_titled_import().into_iter().find(|i| i.id == run.work_item_id).unwrap();
@@ -857,7 +857,7 @@ async fn agents_file_import_many_skipped_sources_fit_the_item_description() {
         .collect();
     rig.complete_item(&rig.run.work_item_id);
     let fresh = rig.prepare().fresh;
-    let run = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &skipped, now(), |_| false).unwrap();
+    let run = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &skipped, now(), |_, _| false).unwrap();
     assert!(!run.existing);
     let item = rig.items_titled_import().into_iter().find(|i| i.id == run.work_item_id).unwrap();
     let description = item.description.unwrap_or_default();
@@ -873,10 +873,10 @@ async fn agents_file_import_a_run_whose_chat_ended_is_relaunched() {
     let rig = Rig::new();
     let fresh = rig.prepare().fresh;
     // The chat is still running: the click returns it.
-    let same = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now(), |_| false).unwrap();
+    let same = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now(), |_, _| false).unwrap();
     assert!(same.existing);
     // Its chat ended with clauses left: a new click launches a fresh run.
-    let next = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now(), |c| c == rig.worker).unwrap();
+    let next = rig.import.start_run(&rig.service, DEVICE, SPACE, &fresh, &[], now(), |c, _| c == rig.worker).unwrap();
     assert!(!next.existing);
     assert_ne!(next.chat_id, rig.run.chat_id);
     assert_ne!(next.work_item_id, rig.run.work_item_id);
@@ -885,4 +885,106 @@ async fn agents_file_import_a_run_whose_chat_ended_is_relaunched() {
     assert_eq!(live, vec![next.work_item_id.clone()], "the dead run's item is archived");
     let old = rig.import.load().unwrap().workers.into_iter().find(|w| w.chat_id == rig.worker).unwrap();
     assert!(old.completed_at_ms.is_some());
+}
+
+#[test]
+fn agents_file_import_setext_titles_are_not_clauses() {
+    let text = "Title\n=====\n\nPara one.\n\nA two line\ntitle\n---\n\n- An item.\n\nAfter a blank\n\n---\n";
+    let texts: Vec<String> =
+        markdown_clauses(Path::new("/r/CLAUDE.md"), text, AgentsFileKind::RepoInstructions, None)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+    assert_eq!(texts, vec!["Para one.", "- An item.", "After a blank"]);
+}
+
+#[test]
+fn agents_file_import_a_memory_note_clause_leaves_out_its_frontmatter() {
+    let clause = whole_file_clause(Path::new("/m/note.md"), NOTE, AgentsFileKind::MemoryNote, None).unwrap();
+    assert_eq!(clause.text, "Use desktop slots a, b or c.");
+    assert_eq!((clause.start_line, clause.end_line), (7, 7));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_reads_only_the_cited_file() {
+    let rig = Rig::new();
+    let spaces = rig.import.spaces(&rig.host);
+    let full = scan(&rig.home(), &spaces);
+    assert!(full.clauses.len() > 5);
+    for clause in &full.clauses {
+        let one = scan_paths(&rig.home(), &spaces, &BTreeSet::from([clause.path.clone()]));
+        assert!(one.clauses.contains(clause), "{}", clause.path);
+        assert!(one.clauses.iter().all(|c| c.path == clause.path));
+    }
+    let home = rig.home().to_string_lossy().into_owned();
+    let not_sources = [
+        "CLAUDE.md".to_owned(),
+        format!("{home}/.claude/../.claude/CLAUDE.md"),
+        format!("{home}/.claude/settings.local.json"),
+        rig.dir.path().join("proj/README.md").to_string_lossy().into_owned(),
+    ];
+    write(&rig.dir.path().join("proj/README.md"), "- Not an agents file.\n");
+    for path in not_sources {
+        assert!(scan_paths(&rig.home(), &spaces, &BTreeSet::from([path.clone()])).clauses.is_empty(), "{path}");
+    }
+    let memory_index = full.clauses.iter().find(|c| c.kind == AgentsFileKind::MemoryNote).unwrap();
+    let index = Path::new(&memory_index.path).with_file_name("MEMORY.md").to_string_lossy().into_owned();
+    assert!(scan_paths(&rig.home(), &spaces, &BTreeSet::from([index])).clauses.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_one_run_per_device_and_the_rest_queued() {
+    let rig = Rig::new();
+    let other = rig.dir.path().join("proj2");
+    write(&other.join("CLAUDE.md"), "- Another Space's rule.\n");
+    rig.host.create_space("sp-2", DEVICE, &other.to_string_lossy(), None, false).unwrap();
+    let fresh = rig.prepare().fresh;
+    let given = rig.import.load().unwrap().workers.iter().find(|w| w.chat_id == rig.worker).unwrap().clauses.len();
+    let again = rig.import.start_run(&rig.service, DEVICE, "sp-2", &fresh, &[], now(), |_, _| false).unwrap();
+    assert!(again.existing, "a live run in another Space is the device's run");
+    assert_eq!(again.chat_id, rig.worker);
+    assert_eq!(again.clauses as usize, given);
+    assert_eq!(again.queued, 1, "the new Space's clause waits for the next run");
+    assert_eq!(rig.run.queued, 0);
+    assert_eq!(rig.run.clauses as usize, given);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_budget_does_not_count_the_proposal_twice() {
+    let rig = Rig::new();
+    let fresh = rig.prepare().fresh;
+    let clause = by_target(&fresh, ImportTargetKind::SpaceInstruction)[0].clone();
+    let mut proposal = args(&clause);
+    proposal.text = "x".repeat(5_000);
+    let outcome = rig.import.propose(&rig.service, &rig.host, &rig.worker, &proposal, now()).unwrap();
+    assert_eq!(outcome.over_budget, None);
+    let worker = rig.import.load().unwrap().workers.into_iter().find(|w| w.chat_id == rig.worker).unwrap();
+    let op = write_operation_id(&clause.path, &clause.content_hash, clause.target());
+    let fit = |op: &str| rig.import.fit(&rig.service, &rig.host, &clause, &worker, proposal.text.clone(), op, now()).1;
+    assert_eq!(fit(&op), None, "a retry of the same proposal is not counted twice");
+    assert!(fit("another-op").is_some_and(|f| f.contains("over the 9000-character budget")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_file_import_a_broken_ledger_is_read_again_only_once_changed() {
+    let rig = Rig::new();
+    let baks = || {
+        std::fs::read_dir(rig.dir.path().join("data"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".bak"))
+            .map(|e| e.path())
+            .collect::<Vec<_>>()
+    };
+    std::fs::write(rig.ledger_path(), b"{ not json").unwrap();
+    assert!(!rig.import.is_worker(&rig.worker));
+    assert_eq!(baks().len(), 1);
+    for bak in baks() {
+        std::fs::remove_file(bak).unwrap();
+    }
+    assert!(!rig.import.is_worker(&rig.worker));
+    assert!(baks().is_empty(), "the unchanged broken ledger is not read again");
+    std::fs::write(rig.ledger_path(), b"{ still not json, longer").unwrap();
+    assert!(!rig.import.is_worker(&rig.worker));
+    assert_eq!(baks().len(), 1, "a changed ledger is read again");
 }
