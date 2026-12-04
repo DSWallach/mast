@@ -253,6 +253,88 @@ written on its own; one that fails to write is removed and skipped with a
 warning, and the set is addressed by the skills actually written.
 Nothing is written into the account home.
 
+## Import
+
+Import Agents Files (D-90, D-92, D-93, D-104) turns this device's agents
+files into proposals. Code: `crates/engine/src/directives/import/agents_files.rs`
+(scanner, ledger, `propose`, `review`), `agent_tools/agents_import_tools.rs`
+(`import_propose`) and `rpc/agents_import.rs` (the three RPCs). User guide:
+`docs/guide/import-agents-files.md`.
+
+**Sources and mapping.**
+
+| Source | `AgentsFileKind` | Target |
+| --- | --- | --- |
+| `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md` | `userInstructions` | `mastGlobal` instruction proposal |
+| Space folder `CLAUDE.md`, `AGENTS.md` (nested, depth 8, hidden and git-ignored dirs skipped), `.claude/CLAUDE.md` | `repoInstructions` | `spaceInstruction` (Space-root proposal) |
+| `.claude/rules/*.md` | `rule` | `directive` (`focus`/`task`/`decision`) |
+| Claude memory notes under the Space's memory roots, not `MEMORY.md`, not retired | `memoryNote` | `directive`, plus a `claudeMemory` copy link |
+| `~/.claude/skills/*/`, `<space>/.claude/skills/*/` (folders with `SKILL.md`) | `skill` | `userSkill` |
+| `hooks` of `~/.claude/settings.json`, `<space>/.claude/settings.json` (command hooks) | `hook` | `userHook` |
+
+A file is claimed once (user level first, then Spaces by id). Only Spaces
+hosted on this device are read; files over 512 KiB are skipped; one scan
+stops at 2,000 clauses.
+
+**Clauses.** Markdown: one clause per top-level list item (with its
+continuation and nested lines) or paragraph; frontmatter, headings, thematic
+breaks and HTML comments are not clauses; a code fence joins the clause
+before it; a one-line lead-in ending in `:` before a list is dropped. A
+memory note is one clause (its body). A skill is one clause cited at its
+whole `SKILL.md`, hashed over the folder's file manifest (path, content hash,
+executable bit), so any file edit is a new hash. A hook is one clause per
+command, cited at the line of its command, hashed over its canonical JSON
+(event as lower camel case, matcher, command, timeout).
+
+**The worker.** `ImportAgentsFiles {spaceId}` scans and, when a clause is new,
+creates an "Import agents files" work item in that Space and starts a worker
+chat there (`launchRole: worker`) with up to 200 clauses in its prompt. The
+chat id is derived from the launch operation id and registered as a worker
+before the launch, so its first tool list is already its catalog: the
+`AgentsImport` role sees only `import_propose`, and no other role sees it.
+`import_propose {path, startLine, endLine, contentHash, target,
+directiveKind?, text}` rescans, requires that clause to exist now at those
+lines with that target, clips `text` to its row's cap and flags (never
+refuses) a level that would go over budget (`overBudget`). It writes as this
+device's system actor, so nothing is in force:
+
+- `mastGlobal` / `spaceInstruction`: `proposeWorkItemInstruction` (action
+  `add`), reviewed under Proposed instructions.
+- `directive`: `proposeDirective` with source `import` and locator
+  `agentsFile:<path>#L<a>-L<b>`, reviewed on Directive changes. `override` is
+  refused: an imported rule names no instruction.
+- `userSkill` / `userHook`: nothing is written to the user config; the
+  proposal lives only in the ledger until `ReviewAgentsImport {proposalId,
+  approve}`. Approving re-reads the source and refuses if it changed, then
+  writes the row as the user (`source: import {locator, contentHash}`).
+
+T6 hook point: `classification_hint` returns the classifier's suggested kind
+for the prompt; it returns none until T6 lands.
+
+**Ledger.** `<data dir>/agents-import.json` (device-local, written
+atomically): the registered workers and one record per proposed span (path,
+lines, content hash, target, the proposed text, what was written). Write
+operation ids derive from `(path, hash, target)`, so a retry lands on the
+same row.
+
+**Idempotency.** A span already in the ledger (same path and hash) is
+`alreadyProposed` and never handed to a worker again, whatever its review
+state, so a rejected span is never proposed again. A run with nothing new
+starts no worker. `ListAgentsImport` reads each record's state from its
+store (pending, approved, rejected, lapsed). An approved record whose
+`(path, hash)` is no longer in the scan is `sourceChanged`: the ledger keeps
+the approved copy, and the edited span is a new clause.
+
+**Re-import policy (pending David's confirmation).** Approving a new version
+of a skill or hook imported before (same locator) replaces the earlier row:
+a skill is updated in place, a hook is created anew and the old one archived
+(an identical hook is a no-op). Whether the user's `enabled`, `harnesses` and
+(hooks) `devices` are kept is one constant, `REIMPORT_KEEPS_USER_SETTINGS`
+(currently `true`: kept).
+
+**Not yet.** The settings button and the skill/hook review card follow the
+UI overhaul (D-105); until then the RPCs are the surface.
+
 ## Edge precondition
 
 The edge (`edge/src/registry-core.ts`, not in this repo) must accept these

@@ -8,6 +8,7 @@
 - [Pop-out windows](popout-windows.md)
 - [Needs you](needs-you.md)
 - [Directives](directives.md)
+- [Import Agents Files](import-agents-files.md)
 - [Blueprints and child templates](templates.md)
 - [Friction and menu bar](friction-and-status.md)
 - [Plans and artifacts](plans-and-artifacts.md)
