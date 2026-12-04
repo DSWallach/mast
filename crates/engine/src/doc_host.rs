@@ -8669,14 +8669,17 @@ impl DocHost {
             ws.claim_chat(chat_id, Some(&request.cwd))?;
             // Do not reattach a chat the user explicitly removed from its item.
             // The spaceless Mast Manager is not tied to a Space: it gets no
-            // Personal Space and no work item, like a Space Manager.
+            // Personal Space and no work item, like a Space Manager. That
+            // holds for a chat that handed the designation on before its
+            // first turn ran, too: its successor's hand-off needs both
+            // chats spaceless.
             let spaceless_mast_manager = || {
                 ws.chat(chat_id).ok().flatten().is_some_and(|chat| {
+                    let tokens = sessions.agent_tokens();
+                    let store = tokens.personal_assistant();
                     chat.space_id.as_deref().is_none_or(str::is_empty)
-                        && sessions
-                            .agent_tokens()
-                            .personal_assistant()
-                            .is_assistant(&chat, || ws.read_chats().unwrap_or_default())
+                        && (store.designates_or_handed_off(&chat.id)
+                            || store.is_assistant(&chat, || ws.read_chats().unwrap_or_default()))
                 })
             };
             if ws.registry_row_state(mast_doc::KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id) == mast_doc::RowState::Absent
