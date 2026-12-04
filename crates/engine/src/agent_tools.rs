@@ -1044,6 +1044,41 @@ fn manager_worker_config(
     }
 }
 
+/// The config of a child any caller but a Manager starts (D-107: every role
+/// launches on its defaults). The MCP server fills a config with the local
+/// default harness, and with the local default model when the caller named a
+/// window, so neither counts as a choice: an omitted model is dropped for the
+/// launch to resolve, and the child's role default (Reviewer for a review,
+/// else Worker) fills the harness and model as it does for a Manager's
+/// workers. With no role default configured the launch fills the built-in
+/// worker model. What the caller named is kept.
+fn lead_worker_config(
+    snapshot: &mast_proto::WorkOutlineSnapshot,
+    args: &LaunchChildArgs,
+    caller: Option<&mast_proto::ChatConfig>,
+) -> Option<mast_proto::ChatConfig> {
+    let mut config = args.config.clone();
+    if args.model_omitted
+        && let Some(config) = config.as_mut()
+    {
+        config.model = None;
+    }
+    let role = match args.launch_role {
+        Some(mast_proto::LaunchRole::Reviewer | mast_proto::LaunchRole::Verifier) => mast_proto::LaunchRole::Reviewer,
+        _ => mast_proto::LaunchRole::Worker,
+    };
+    let default = mast_proto::resolve_layers(
+        &crate::model_defaults::role_layers(snapshot, &args.work_item_id, role, true),
+        &mast_proto::ExplicitChoice::default(),
+    )
+    .model
+    .value;
+    match default {
+        Some(default) => manager_worker_config(caller, Some(default), config, args.harness_omitted, args.model_omitted),
+        None => config,
+    }
+}
+
 fn check_child_auto_approve(
     parent: Option<&mast_proto::ChatConfig>,
     requested: bool,
@@ -4539,7 +4574,7 @@ impl AgentToolsService {
                 args.harness_omitted,
                 args.model_omitted,
             ),
-            None => args.config,
+            None => lead_worker_config(&snapshot, &args, caller.config.as_ref()),
         };
         if let Some(config) = &config {
             let caller_is_lead = self.chat_is_lead(&context.grant.chat_id);
