@@ -1,2 +1,0 @@
-- An item's Manager is now called a **Lead** throughout the app: the Outline chip and placeholder, **Set Lead…**, the role dialog and **Role colours**. Role colours saved before the rename carry over to Leads.
-- Role rows draw a flush 4px rail on their leading edge.
