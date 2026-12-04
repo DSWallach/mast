@@ -35,7 +35,7 @@ impl WorkItemDetails {
         .into_iter()
         .map(|status| {
             let active = item.status == status;
-            crate::components::outline_status_segment(chips::base_status_label(status), active, status == WorkItemStatus::Completed, theme)
+            crate::components::outline_status_segment(chips::base_status_label(status), active, theme)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_status(status, cx)))
         })
         .collect();

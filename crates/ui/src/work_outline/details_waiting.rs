@@ -49,7 +49,6 @@ impl WorkItemDetails {
             .map(|until| SummaryChip::neutral(day_label(until)))
             .into_iter()
             .collect();
-        let focused = gpui::Focusable::focus_handle(self.waiting_input.read(cx), cx).is_focused(window);
         Some(self.section("waiting", "Waiting", summary, false, theme, cx, move |this, cx| {
             crate::components::outline_section("work-item-waiting-control", theme)
                 .when_some(item.waiting_until, |el, until| {
@@ -62,7 +61,7 @@ impl WorkItemDetails {
                     .child(crate::work_outline::hints::details_button("waiting-week", "1 week", theme).on_click(cx.listener(|this, _, _, cx| this.set_waiting_until(Some(chrono::Utc::now().timestamp_millis() + 604_800_000), cx))))
                     .child(crate::work_outline::hints::details_button("waiting-clear", "Clear", theme).on_click(cx.listener(|this, _, _, cx| this.set_waiting_until(None, cx))))
                 )
-                .child(crate::components::outline_action_row(theme).child(crate::components::outline_date_input_frame(&this.waiting_input, theme, focused))
+                .child(crate::components::outline_action_row(theme).child(crate::components::outline_date_input_frame(&this.waiting_input, theme))
                     .child(crate::work_outline::hints::details_button("waiting-custom", "Set date", theme).on_click(cx.listener(|this, _, _, cx| this.save_waiting_date(cx)))))
                 .into_any_element()
         }))

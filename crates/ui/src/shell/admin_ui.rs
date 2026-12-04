@@ -250,7 +250,7 @@ impl Shell {
         let revoke = format!("{prefix}-admin-revoke");
         let chat_id = chat_id.to_owned();
         Some(
-            crate::components::shell_parts::admin_badge(theme, selector, text.clone(), border, color)
+            crate::components::shell_parts::admin_badge(selector, text.clone(), border, color)
                 .child(
                     crate::components::shell_parts::admin_revoke_button(theme, revoke, text)
                         .on_click(cx.listener(move |this, _, _, cx| {

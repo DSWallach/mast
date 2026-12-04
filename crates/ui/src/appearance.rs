@@ -110,11 +110,10 @@ pub fn init(
     });
     sync_ns_appearance(mode);
     let appearance = resolve(mode, system);
-    let style = crate::ui_style::current(cx);
     Theme::install_selection(
         appearance,
-        effective_variant(&themes, appearance, style),
-        effective_accent(accent, style),
+        effective_variant(&themes, appearance),
+        accent,
         surface,
         cx,
     );
@@ -160,13 +159,8 @@ pub fn surface(cx: &App) -> SurfacePreference {
 fn effective_variant(
     themes: &ThemeSelection,
     appearance: Appearance,
-    _style: crate::ui_style::UiStyle,
 ) -> &str {
     themes.variant_id(model_appearance(appearance))
-}
-
-fn effective_accent(accent: AccentSelection, _style: crate::ui_style::UiStyle) -> AccentSelection {
-    accent
 }
 
 
@@ -174,10 +168,9 @@ pub(crate) fn effective_selection(
     cx: &App,
     appearance: Appearance,
 ) -> (String, AccentSelection, SurfacePreference) {
-    let style = crate::ui_style::current(cx);
     (
-        effective_variant(&themes(cx), appearance, style).to_owned(),
-        effective_accent(accent(cx), style),
+        effective_variant(&themes(cx), appearance).to_owned(),
+        accent(cx),
         surface(cx),
     )
 }

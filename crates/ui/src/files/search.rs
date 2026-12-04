@@ -626,7 +626,7 @@ impl FilesSurface {
             .items_center()
             .gap(px(4.0))
             .cursor_pointer()
-            .when(true, |element| crate::components::file_search_row(element, &theme, selected))
+            .when(true, |element| crate::components::file_search_row(element, selected))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.search_state.active = index;
                 this.activate_search_result(cx);

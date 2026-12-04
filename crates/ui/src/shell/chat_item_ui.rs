@@ -554,7 +554,6 @@ impl Shell {
                     tooltip: String,
                     url: Option<String>| {
             let tooltip: SharedString = tooltip.into();
-            let is_model = key == "model";
             let id: SharedString = format!("chat-header-chip-{key}").into();
             let selector = id.to_string();
             let icon_selector = format!("{selector}-icon");
@@ -566,7 +565,6 @@ impl Shell {
                 theme,
                 border,
                 text,
-                is_model && tone == ChipTone::Plain,
             )
             .when(clickable, |chip| {
                 chip.cursor_pointer()
@@ -580,7 +578,6 @@ impl Shell {
                         crate::components::shell_parts::chat_header_chip_icon_color(
                             theme,
                             text,
-                            is_model && tone == ChipTone::Plain,
                             tone == ChipTone::Link,
                         ),
                     )),
@@ -752,7 +749,6 @@ impl Shell {
             theme,
             theme.border_strong,
             theme.text,
-            false,
         )
         .relative()
         .max_w(px(300.0))
@@ -1060,7 +1056,7 @@ impl Shell {
                         crate::components::linear_parts::team_worker_header(theme)
                             .child(div().flex_none().child(indicator))
                             .child(crate::components::shell_parts::worker_title(theme, subagent.title))
-                            .child(crate::components::shell_parts::worker_metadata(theme, "running".into(), color)),
+                            .child(crate::components::shell_parts::worker_metadata("running".into(), color)),
                     ),
             );
         }
@@ -2363,12 +2359,12 @@ pub(super) fn pr_link_row(
         );
     if title.is_some() && !repo_ref.is_empty() {
         row = row.child(
-            crate::components::shell_parts::reference_label(theme, SharedString::from(repo_ref), theme.text_faint),
+            crate::components::shell_parts::reference_label(SharedString::from(repo_ref), theme.text_faint),
         );
     }
     if let Some(status) = pr.status {
         row = row.child(
-            crate::components::shell_parts::reference_label(theme, chip::state_label(status.state).into(), chip::state_color(status.state, theme))
+            crate::components::shell_parts::reference_label(chip::state_label(status.state).into(), chip::state_color(status.state, theme))
                 .debug_selector(selector("-state")),
         );
         if let Some(ci) = status.checks.filter(|ci| chip::ci_glyph(*ci).is_some()) {
@@ -2379,7 +2375,7 @@ pub(super) fn pr_link_row(
         }
         if let Some(label) = chip::review_decision_label(status.review) {
             row = row.child(
-                crate::components::shell_parts::reference_label(theme, label.into(), theme.text_muted)
+                crate::components::shell_parts::reference_label(label.into(), theme.text_muted)
                     .debug_selector(selector("-review")),
             );
         }
@@ -2413,7 +2409,7 @@ pub(super) fn ticket_link_row(
         .child(div().flex_1().min_w_0().truncate().child(text))
         .when_some(ticket.state.clone(), |el, state| {
             el.child(
-                crate::components::shell_parts::reference_label(theme, SharedString::from(state), theme.text_muted),
+                crate::components::shell_parts::reference_label(SharedString::from(state), theme.text_muted),
             )
         })
 }

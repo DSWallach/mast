@@ -153,7 +153,7 @@ pub fn outline_move_flash(selector: String, theme: &Theme) -> Div {
 }
 
 /// Metadata row beneath a required action.
-pub fn outline_request_attention(_theme: &Theme, color: gpui::Hsla) -> gpui::Hsla {
+pub fn outline_request_attention(color: gpui::Hsla) -> gpui::Hsla {
     color
 }
 

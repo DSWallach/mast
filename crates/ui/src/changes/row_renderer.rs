@@ -474,7 +474,7 @@ impl Changes {
             .pr(px(Theme::SPACE_MD))
             .bg(theme.ink(0.025))
             .cursor_pointer()
-            .when(true, |element| crate::components::changes_diff_header(element, theme, theme.ink(0.05)))
+            .when(true, |element| crate::components::changes_diff_header(element, theme.ink(0.05)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_submodule(group_ix, cx);
             }))
@@ -652,7 +652,7 @@ impl Changes {
             .pr(px(Theme::SPACE_MD))
             .bg(rest_bg)
             .cursor_pointer()
-            .when(true, |element| crate::components::changes_diff_header(element, theme, hover_bg))
+            .when(true, |element| crate::components::changes_diff_header(element, hover_bg))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.toggle_fold(ix, cx);
                 window.focus(&this.diff_focus, cx);

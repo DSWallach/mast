@@ -789,8 +789,6 @@ impl Render for Walkthrough {
             };
         }
         let coverage = self.coverage().clone();
-        let selected_reviewed = coverage.complete.get(self.selected).copied().unwrap_or(false)
-            && coverage.steps.get(self.selected).is_some_and(|hunks| !hunks.is_empty() && hunks.iter().all(|hunk| self.viewed.contains(&hunk.identity)));
         let progress = format!(
             "{} of {} files viewed · {} {}",
             self.file_progress.as_ref().map_or(0, |(_, _, count)| *count),
@@ -899,7 +897,7 @@ impl Render for Walkthrough {
                         "uncovered-hunk-{file}-{index}"
                     )))
                     .cursor_pointer()
-                    .when(true, |el| crate::components::review_text_action(el, &theme))
+                    .when(true, |el| crate::components::review_text_action(el))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(changes) = &this.changes {
                             changes.update(cx, |changes, cx| changes.jump_to_hunk(file, index, cx));
@@ -913,10 +911,11 @@ impl Render for Walkthrough {
         }
         let note = self.review.steps.get(self.selected).map(|step| {
             let note_content = crate::components::walkthrough_note_content(
-                step.what.clone(), step.why.clone(), step.risk_note.clone(),
-                self.note_height.clone(), cx.entity_id(), &theme,
+                step.what.clone(),
+                step.why.clone(),
+                step.risk_note.clone(),
+                &theme,
             );
-            let clamped_height = f32::from(crate::typography::ui_rems(64.0).to_pixels(window.rem_size()));
             div()
                 .id("review-note")
                 .debug_selector(|| "review-note".into())
@@ -938,8 +937,8 @@ impl Render for Walkthrough {
                                 div()
                                     .id("review-previous-step")
                                     .cursor_pointer()
-                                    .when(true, |el| crate::components::review_text_action(el, &theme))
-                                    .child(crate::components::review_action_label("Previous", &theme))
+                                    .when(true, |el| crate::components::review_text_action(el))
+                                    .child(crate::components::review_action_label("Previous"))
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.move_step(false, cx)),
                                     ),
@@ -948,8 +947,8 @@ impl Render for Walkthrough {
                                 div()
                                     .id("review-next-step")
                                     .cursor_pointer()
-                                    .when(true, |el| crate::components::review_text_action(el, &theme))
-                                    .child(crate::components::review_action_label("Next", &theme))
+                                    .when(true, |el| crate::components::review_text_action(el))
+                                    .child(crate::components::review_action_label("Next"))
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.move_step(true, cx)),
                                     ),
@@ -967,7 +966,7 @@ impl Render for Walkthrough {
                                 .min_w_0()
                                 .when(true, |el| crate::components::walkthrough_title(el, &theme))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(crate::components::code_block::inline_code_weighted(&crate::components::walkthrough_heading(&step.title, &theme), &theme, theme.text, gpui::FontWeight::SEMIBOLD)),
+                                .child(crate::components::code_block::inline_code_weighted(&crate::components::walkthrough_heading(&step.title), &theme, theme.text, gpui::FontWeight::SEMIBOLD)),
                         )
                         .child(
                             div()
@@ -990,13 +989,13 @@ impl Render for Walkthrough {
                         })
                         .child(note_content),
                 )
-                .when(crate::components::walkthrough_note_more_visible(&theme, self.note_expanded, self.note_height.get(), clamped_height), |el| el.child(
+                .when(crate::components::walkthrough_note_more_visible(), |el| el.child(
                     div()
                         .id("review-note-more")
                         .debug_selector(|| "review-note-more".into())
                         .cursor_pointer()
                         .text_color(theme.text_muted)
-                        .when(true, |el| crate::components::walkthrough_note_more(el, &theme))
+                        .when(true, |el| crate::components::walkthrough_note_more(el))
                         .child(if self.note_expanded { "Less" } else { "More" })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.note_expanded = !this.note_expanded;
@@ -1021,7 +1020,7 @@ impl Render for Walkthrough {
                         div()
                             .text_color(theme.text_muted)
                             .text_size(crate::typography::ui_rems(11.0))
-                            .child(crate::components::walkthrough_section_label("HIGHLIGHTS", &theme)),
+                            .child(crate::components::walkthrough_section_label("HIGHLIGHTS")),
                     )
                     .children(self.review.highlights.iter().map(|highlight| {
                         div()
@@ -1034,7 +1033,7 @@ impl Render for Walkthrough {
                         div()
                             .text_color(theme.text_muted)
                             .text_size(crate::typography::ui_rems(11.0))
-                            .child(crate::components::walkthrough_section_label("QUESTIONS", &theme)),
+                            .child(crate::components::walkthrough_section_label("QUESTIONS")),
                     )
                     .children(
                         self.review
@@ -1056,8 +1055,8 @@ impl Render for Walkthrough {
                                 div()
                                     .id("review-step-ask")
                                     .cursor_pointer()
-                                    .when(true, |el| crate::components::review_text_action(el, &theme))
-                                    .child(crate::components::review_action_label("Ask", &theme))
+                                    .when(true, |el| crate::components::review_text_action(el))
+                                    .child(crate::components::review_action_label("Ask"))
                                     .on_click(cx.listener(|this, _, _, cx| this.ask_step(cx))),
                             ),
                     )
@@ -1095,8 +1094,8 @@ impl Render for Walkthrough {
                             div()
                                 .id("review-step-open-chat")
                                 .cursor_pointer()
-                                .when(true, |el| crate::components::review_text_action(el, &theme))
-                                .child(crate::components::review_action_label("Open in chat", &theme))
+                                .when(true, |el| crate::components::review_text_action(el))
+                                .child(crate::components::review_action_label("Open in chat"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(changes) = &this.changes {
                                         changes.update(cx, |changes, cx| {
@@ -1110,8 +1109,8 @@ impl Render for Walkthrough {
                         div()
                             .id("review-step-close")
                             .cursor_pointer()
-                            .when(true, |el| crate::components::review_text_action(el, &theme))
-                            .child(crate::components::review_action_label(if waiting { "Cancel" } else { "Close" }, &theme))
+                            .when(true, |el| crate::components::review_text_action(el))
+                            .child(crate::components::review_action_label(if waiting { "Cancel" } else { "Close" }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cancel_step_question();
                                 cx.notify();
@@ -1123,8 +1122,8 @@ impl Render for Walkthrough {
                     div()
                         .id("review-mark-step")
                         .cursor_pointer()
-                        .when(true, |el| crate::components::walkthrough_review_action(el, &theme, selected_reviewed))
-                        .child(crate::components::review_action_label("Mark reviewed", &theme))
+                        .when(true, |el| crate::components::walkthrough_review_action(el))
+                        .child(crate::components::review_action_label("Mark reviewed"))
                         .on_click(cx.listener(|this, _, _, cx| this.mark_step(cx))),
                 )
         });
@@ -1170,7 +1169,7 @@ impl Render for Walkthrough {
             .items_center()
             .gap_2()
             .text_color(theme.text_muted)
-            .when(true, |el| crate::components::walkthrough_progress(el, &theme))
+            .when(true, |el| crate::components::walkthrough_progress(el))
             .child(
                 div()
                     .flex().items_center()
@@ -1179,7 +1178,7 @@ impl Render for Walkthrough {
                     .child(div().id("review-mode").cursor_pointer().when(true, |el| crate::components::walkthrough_segment(el, &theme, !self.tour)).child("All changes")
                         .on_click(cx.listener(|this, _, window, cx| { window.focus(&this.focus, cx); if this.tour { this.toggle_mode(cx); } }))),
             )
-            .child(crate::components::walkthrough_progress_label(progress, &theme));
+            .child(crate::components::walkthrough_progress_label(progress));
         let words = behavior.detail_columns;
         let walkthrough_header = div()
             .flex()

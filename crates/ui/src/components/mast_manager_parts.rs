@@ -65,8 +65,7 @@ pub(crate) fn mast_manager_slot_frame(
         })
 }
 
-/// The Start button, filled with the Manager hue in every UI style
-/// (`button_with_identity` only uses the identity colour in Horizon).
+/// The Start button, filled with the Manager hue.
 pub(crate) fn mast_manager_start_button(
     id: &'static str,
     label: &'static str,
@@ -74,13 +73,12 @@ pub(crate) fn mast_manager_start_button(
     theme: &Theme,
 ) -> Stateful<Div> {
     let hue = mast_manager_hue(theme);
-    crate::components::button_with_identity(
+    crate::components::button(
         id,
         label,
         crate::components::ButtonVariant::Primary,
         size,
         theme,
-        hue,
     )
     .bg(hue)
     .text_color(theme.identity_text(hue))

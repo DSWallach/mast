@@ -295,7 +295,7 @@ impl Shell {
             .child(
                 // Leading slot: icon normally, ✕ on tab hover — two
                 // stacked layers opacity-swapped by the group hover.
-                crate::components::shell_parts::surface_close_slot(&theme, ix)
+                crate::components::shell_parts::surface_close_slot(ix)
                     // The tab owns a drag payload. Claim the close press
                     // before it reaches that parent or GPUI starts a tab
                     // drag instead of delivering the close click.
@@ -461,7 +461,7 @@ impl Shell {
         // The `+` — a small menu offering the available surfaces (t3 "Add panel
         // surface"); mirrors the picker cards.
         let plus_open = self.right_plus.get().is_some();
-        let mut plus = crate::components::shell_parts::surface_add_button(&theme)
+        let mut plus = crate::components::shell_parts::surface_add_button()
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, _| {

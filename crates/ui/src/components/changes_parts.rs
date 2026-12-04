@@ -46,13 +46,12 @@ pub(crate) fn changes_body_text<T: Styled>(element: T) -> T {
     element.text_size(crate::typography::ui_rems(12.0))
 }
 
-pub(crate) fn review_action_label(label: &'static str, _theme: &Theme) -> gpui::SharedString {
+pub(crate) fn review_action_label(label: &'static str) -> gpui::SharedString {
     label.into()
 }
 
 pub(crate) fn file_toolbar_selection<T: Styled + FluentBuilder>(
     element: T,
-    _theme: &Theme,
     selected: bool,
 ) -> T {
     element.when(selected, |element| element.bg(crate::theme::wash(0.1)))
@@ -60,7 +59,6 @@ pub(crate) fn file_toolbar_selection<T: Styled + FluentBuilder>(
 
 pub(crate) fn review_text_action<T: Styled + ParentElement + FluentBuilder>(
     element: T,
-    _theme: &Theme,
 ) -> T {
     element
 }
@@ -102,11 +100,11 @@ pub(crate) fn file_editor_tooltip(label: gpui::SharedString, theme: &Theme) -> i
     crate::frost::frosted(radius, crate::frost::MENU_BLUR, card)
 }
 
-pub(crate) fn walkthrough_heading(label: &str, _theme: &Theme) -> gpui::SharedString {
+pub(crate) fn walkthrough_heading(label: &str) -> gpui::SharedString {
     label.to_owned().into()
 }
 
-pub(crate) fn walkthrough_section_label(label: &'static str, _theme: &Theme) -> gpui::SharedString {
+pub(crate) fn walkthrough_section_label(label: &'static str) -> gpui::SharedString {
     label.into()
 }
 
@@ -202,7 +200,6 @@ pub(crate) fn changes_repository_chip<T: Styled + ParentElement + FluentBuilder>
 
 pub(crate) fn changes_diff_header<T: Styled + StatefulInteractiveElement + FluentBuilder>(
     element: T,
-    _theme: &Theme,
     default_hover: gpui::Hsla,
 ) -> T {
     element.hover(move |style| style.bg(default_hover))
@@ -228,7 +225,6 @@ pub(crate) fn changes_selector<T: Styled + ParentElement + FluentBuilder>(
 
 pub(crate) fn file_search_row<T: Styled + StatefulInteractiveElement + FluentBuilder>(
     element: T,
-    _theme: &Theme,
     selected: bool,
 ) -> T {
     element
@@ -262,7 +258,6 @@ pub(crate) fn file_reveal<T: Styled + InteractiveElement>(
 
 pub(crate) fn file_tree_row<T: Styled + StatefulInteractiveElement + FluentBuilder>(
     element: T,
-    _theme: &Theme,
     selected: bool,
     focused: bool,
 ) -> T {
@@ -367,16 +362,11 @@ pub(crate) fn walkthrough_hints<T: FluentBuilder>(
     )
 }
 
-pub(crate) fn walkthrough_note_more<T: Styled + FluentBuilder>(element: T, _theme: &Theme) -> T {
+pub(crate) fn walkthrough_note_more<T: Styled + FluentBuilder>(element: T) -> T {
     element
 }
 
-pub(crate) fn walkthrough_note_more_visible(
-    _theme: &Theme,
-    _expanded: bool,
-    _height: f32,
-    _limit: f32,
-) -> bool {
+pub(crate) fn walkthrough_note_more_visible() -> bool {
     true
 }
 
@@ -384,8 +374,6 @@ pub(crate) fn walkthrough_note_content(
     what: String,
     why: String,
     risk: String,
-    _measured: std::rc::Rc<std::cell::Cell<f32>>,
-    _owner: gpui::EntityId,
     theme: &Theme,
 ) -> gpui::AnyElement {
     let why = format!("Why: {why}");
@@ -401,17 +389,15 @@ pub(crate) fn walkthrough_note_content(
 
 pub(crate) fn walkthrough_review_action<T: Styled + ParentElement + FluentBuilder>(
     element: T,
-    _theme: &Theme,
-    _reviewed: bool,
 ) -> T {
     element
 }
 
-pub(crate) fn walkthrough_progress<T: Styled + FluentBuilder>(element: T, _theme: &Theme) -> T {
+pub(crate) fn walkthrough_progress<T: Styled + FluentBuilder>(element: T) -> T {
     element
 }
 
-pub(crate) fn walkthrough_progress_label(progress: String, _theme: &Theme) -> gpui::AnyElement {
+pub(crate) fn walkthrough_progress_label(progress: String) -> gpui::AnyElement {
     gpui::div().child(progress).into_any_element()
 }
 

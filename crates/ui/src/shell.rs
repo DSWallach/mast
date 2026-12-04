@@ -4846,7 +4846,7 @@ impl Render for Shell {
                     .children(status_bar)
                     .children(sidebar_overlay)
                     .child(crate::components::shell_parts::titlebar_overlay(
-                        &theme, title_bar,
+                        title_bar,
                     ))
                     .child(self.render_titlebar_cluster(cx))
                     .children(overlays);

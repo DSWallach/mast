@@ -3290,7 +3290,6 @@ impl OutlineView {
                     item_body(
                         &key,
                         item,
-                        selected,
                         compact_chat,
                         open_details,
                         linear_outline::join_chips(
@@ -3305,7 +3304,7 @@ impl OutlineView {
             }
             OutlineRowKind::Chat(chat) => {
                 let chip = self.drift_chip(&key, chat, theme, cx);
-                chat_body(&key, chat, chip, selected, &self.state, theme, cx)
+                chat_body(&key, chat, chip, &self.state, theme, cx)
             }
         };
         // Row action: Start Chat on the selected, live work item.
@@ -3790,7 +3789,6 @@ type GlyphHandlers = (
 fn item_body(
     key: &str,
     item: &ItemRow,
-    _selected: bool,
     compact_chat: Option<AnyElement>,
     open_details: Option<GlyphHandlers>,
     proposals: Option<AnyElement>,
@@ -3827,9 +3825,7 @@ fn item_body(
                 .w(px(12.0))
                 .text_size(crate::typography::ui_rems(crate::typography::CAPTION_SIZE))
                 .text_color(color)
-                .child(crate::components::outline_item_indicator(
-                    glyph, color, theme,
-                ))
+                .child(crate::components::outline_item_indicator(glyph))
                 .map(|el| match open_details {
                     Some((press, open)) => el
                         .cursor_pointer()
@@ -4049,7 +4045,6 @@ fn chat_body(
     key: &str,
     row: &ChatRow,
     drift: Option<AnyElement>,
-    selected: bool,
     state: &Entity<AppState>,
     theme: &Theme,
     cx: &mut Context<OutlineView>,
@@ -4092,7 +4087,6 @@ fn chat_body(
         format!("outline-chat-status-{key}"),
         status_color,
         theme,
-        selected,
         cx.entity_id(),
         cx,
     );

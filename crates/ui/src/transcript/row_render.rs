@@ -2,7 +2,6 @@ use super::*;
 
 struct RowFrame {
     theme: Theme,
-    identity: gpui::Hsla,
     workspace_root: Option<SharedString>,
     top_gap: f32,
     bottom_pad: f32,
@@ -17,14 +16,6 @@ impl Transcript {
         };
         self.rendered_rows.insert(row.id.clone());
         let theme = Theme::of(cx).clone();
-        let identity = {
-            let state = self.state.read(cx);
-            let chat = self.chat_id.as_deref()
-                .and_then(|id| state.chats.iter().find(|chat| chat.id == id))
-                .or_else(|| self.chat_id.is_none().then(|| state.selected_chat_row()).flatten());
-            let config = chat.and_then(|chat| chat.config.as_ref());
-            theme.agent_identity_color(config.map(|config| config.harness), config.and_then(|config| config.model.as_deref()).or_else(|| chat.and_then(|chat| chat.actual_model.as_deref())))
-        };
         let workspace_root = {
             let state = self.state.read(cx);
             self.chat_id
@@ -62,24 +53,16 @@ impl Transcript {
             .then(|| self.render_working_trailer(cx))
             .flatten();
 
-        let frame = RowFrame { theme, identity, workspace_root, top_gap, bottom_pad };
+        let frame = RowFrame { theme, workspace_root, top_gap, bottom_pad };
         let Some(inner) = self.render_row_content(&row, ix, &frame, window, cx) else {
             return gpui::Empty.into_any_element();
         };
         let theme = &frame.theme;
-        let identity = frame.identity;
         let top_gap = frame.top_gap;
         let bottom_pad = frame.bottom_pad;
 
-        let is_first_entry_row = ix == 0 || self.rows.get(ix - 1).is_some_and(|previous| previous.entry_id != row.entry_id);
-        let is_markdown = |candidate: &Row| matches!(candidate.kind, RowKind::Markdown { .. } | RowKind::LiveMarkdown { .. });
-        let adjacent = |candidate: &Row| is_markdown(candidate) && candidate.entry_id == row.entry_id;
-        let continues = is_markdown(&row) && ix.checked_sub(1).and_then(|i| self.rows.get(i)).is_some_and(adjacent);
-        let continued_by_next = is_markdown(&row) && self.rows.get(ix + 1).is_some_and(adjacent);
         let inner = if matches!(row.kind, RowKind::Markdown { .. } | RowKind::LiveMarkdown { .. }) {
-            let model = self.state.read(cx).selected_chat_row().and_then(|chat| chat.config.as_ref()).and_then(|config| config.model.clone());
-            let first_block = matches!(&row.kind, RowKind::Markdown { block_ix, .. } | RowKind::LiveMarkdown { block_ix, .. } if *block_ix == 0);
-            crate::components::agent_message_bubble(theme, identity, is_first_entry_row, first_block, continues, continued_by_next, top_gap, model, inner)
+            crate::components::agent_message_bubble(theme, inner)
         } else { inner };
 
         let strip = self.render_row_metadata(&row, theme, cx);
@@ -118,12 +101,12 @@ impl Transcript {
             .w_full()
             .flex()
             .justify_center()
-            .pt(px(crate::components::agent_message_row_gap(theme, continues, top_gap)))
+            .pt(px(crate::components::agent_message_row_gap(top_gap)))
             .pb(px(bottom_pad))
             // Keep side gutters as the configurable column shrinks to fit.
             .px(px(48.0))
             .child(
-                crate::components::conversation_column(theme, self.content_width)
+                crate::components::conversation_column(self.content_width)
                     .child(inner)
                     .children(strip)
                     .children(trailer),
@@ -140,7 +123,6 @@ impl Transcript {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let theme = &frame.theme;
-        let identity = frame.identity;
         let workspace_root = &frame.workspace_root;
         Some(match &row.kind {
             RowKind::User {
@@ -224,17 +206,17 @@ impl Transcript {
                     // item can't shrink, `justify_end` pushes the overflow off the
                     // left edge, and long prompts render as one clipped line
                     // instead of wrapping inside the 80% column cap.
-                    let bubble_theme = crate::components::user_message_theme(theme, identity);
+                    let bubble_theme = crate::components::user_message_theme(theme);
                     let content = self.render_user_body(&row.id, ix, text, mentions, false, &bubble_theme, window, cx);
                     let bubble = crate::components::conversation_user_bubble(
-                        theme, identity, self.content_width, USER_LINE_HEIGHT, pending, content,
+                        theme, self.content_width, USER_LINE_HEIGHT, pending, content,
                     );
                     column = column.child(div().w_full().flex().justify_end().child(bubble));
                 }
                 column.into_any_element()
             }
             RowKind::Markdown { tree, block_ix } => {
-                let theme = crate::components::agent_message_theme(theme, identity);
+                let theme = crate::components::agent_message_theme(theme);
                 let top = tree.blocks.get(*block_ix)?;
                 let code = self.code_uis_for(&row.id, &top.block, *block_ix, cx);
                 let opts = RenderOptions {
@@ -268,7 +250,7 @@ impl Transcript {
                 )
             }
             RowKind::LiveMarkdown { tree, block_ix } => {
-                let theme = crate::components::agent_message_theme(theme, identity);
+                let theme = crate::components::agent_message_theme(theme);
                 let top = tree.blocks.get(*block_ix)?;
                 let code = self.code_uis_for(&row.id, &top.block, *block_ix, cx);
                 // Per-appended-chunk fade veil (opacity only — layout commits
@@ -361,7 +343,7 @@ impl Transcript {
             } => {
                 let panel_theme = crate::components::conversation_tool_theme(theme);
                 let body = self.render_tool_group(&row.id, tools, summary, *auto_open, &panel_theme, cx);
-                crate::components::conversation_tool_panel(&panel_theme, identity, body)
+                crate::components::conversation_tool_panel(&panel_theme, body)
             },
             RowKind::InputChip { header, resolved } => {
                 crate::components::conversation_question_chip(header.clone(), *resolved, theme)

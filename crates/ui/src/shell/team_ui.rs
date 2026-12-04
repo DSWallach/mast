@@ -2299,7 +2299,7 @@ impl Shell {
         let has_identity = !identity.is_empty();
         if has_identity { identity_line = identity_line.child(crate::components::shell_parts::tracker_metadata(theme, identity)); }
         if let Some(branch) = &worker.branch {
-            if has_identity { identity_line = identity_line.child(crate::components::shell_parts::worker_metadata(theme, "·".into(), theme.text_faint)); }
+            if has_identity { identity_line = identity_line.child(crate::components::shell_parts::worker_metadata("·".into(), theme.text_faint)); }
             identity_line = identity_line.child(div().id(SharedString::from(format!("team-branch-{id}")))
                 .debug_selector({ let id = id.clone(); move || format!("team-branch-{id}") })
                 .flex().items_center().gap(px(Theme::SPACE_XS)).min_w_0().text_color(theme.text_faint)
@@ -2329,12 +2329,12 @@ impl Shell {
                     mast_engine::pr_ticket_cache::ChecksStatus::Failing => ("checks failing", theme.danger),
                     mast_engine::pr_ticket_cache::ChecksStatus::Pending => ("checks running", theme.text_muted),
                 };
-                line = line.child(" · ").child(crate::components::shell_parts::worker_metadata(theme, label.into(), color));
+                line = line.child(" · ").child(crate::components::shell_parts::worker_metadata(label.into(), color));
             }
             if let Some(review) = pr.review { line = line.child(SharedString::from(format!(" · {review}"))); }
             if let (Some(added), Some(removed)) = (pr.additions, pr.deletions) {
-                line = line.child(" · ").child(crate::components::shell_parts::worker_metadata(theme, format!("+{added}"), theme.success))
-                    .child(crate::components::shell_parts::worker_metadata(theme, format!("−{removed}"), theme.danger));
+                line = line.child(" · ").child(crate::components::shell_parts::worker_metadata(format!("+{added}"), theme.success))
+                    .child(crate::components::shell_parts::worker_metadata(format!("−{removed}"), theme.danger));
             }
             if index == 0 && let Some((viewed, drafts)) = self.tracker.review_targets.get(&id).and_then(|target| self.tracker.review_progress.get(target)) {
                 line = line.child(Self::chip(theme, format!("tracker-review-progress-{id}"), format!("Review {viewed} viewed · {drafts} drafts"), ChipTone::Dim));
@@ -2545,7 +2545,7 @@ impl Shell {
                         crate::components::shell_parts::worker_title(theme, worker.title.clone()),
                     )
                     .children(stalled.map(|(label, color)| {
-                        crate::components::shell_parts::worker_metadata(theme, label, color)
+                        crate::components::shell_parts::worker_metadata(label, color)
                             .debug_selector({
                                 let selector = format!("{prefix}-stalled-{id}");
                                 move || selector.clone()
@@ -2562,10 +2562,10 @@ impl Shell {
                             })
                     }))
                     .child(
-                        crate::components::shell_parts::worker_metadata(theme, worker.state.label().to_owned(), status.color),
+                        crate::components::shell_parts::worker_metadata(worker.state.label().to_owned(), status.color),
                     )
                     .child(
-                        crate::components::shell_parts::worker_metadata(theme, age, theme.text_faint),
+                        crate::components::shell_parts::worker_metadata(age, theme.text_faint),
                     )
                     .child(
                         crate::components::shell_parts::worker_action_link(theme, crate::icons::FILE_CODE, "Changes")
@@ -2776,7 +2776,7 @@ impl Shell {
                         ))
                     })
                     .child(
-                        crate::components::shell_parts::worker_jump_button(theme, format!("{prefix}-jump-{id}"), ready_color)
+                        crate::components::shell_parts::worker_jump_button(format!("{prefix}-jump-{id}"), ready_color)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.open_item_tab(cx);
@@ -2909,7 +2909,7 @@ impl Shell {
                 let restore_id = id.clone();
                 let button_id = format!("team-unarchive-{id}");
                 out.push(
-                    crate::components::shell_parts::archived_worker_row(theme, selector)
+                    crate::components::shell_parts::archived_worker_row(selector)
                         .child(
                             crate::components::shell_parts::archived_worker_title(theme, worker.title.clone()),
                         )

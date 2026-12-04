@@ -114,7 +114,6 @@ fn fixture(story: Story, state: State, theme: &Theme, id: String) -> AnyElement 
         .into_any_element(),
         Story::Message => c::conversation_user_bubble(
             theme,
-            theme.identity_color(""),
             260.,
             20.,
             disabled,
@@ -122,7 +121,6 @@ fn fixture(story: Story, state: State, theme: &Theme, id: String) -> AnyElement 
         ),
         Story::Tool => c::conversation_tool_panel(
             theme,
-            theme.accent,
             c::conversation_tool_chip_frame(false, 36., 30., 4., 1., theme)
                 .child(text)
                 .into_any_element(),

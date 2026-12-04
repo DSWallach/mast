@@ -506,7 +506,7 @@ impl Shell {
                     };
                     crate::components::shell_parts::sidebar_status_word(label, status_color, glyph)
                 }
-                None => crate::components::shell_parts::sidebar_idle_time(theme, time_ago.clone()),
+                None => crate::components::shell_parts::sidebar_idle_time(time_ago.clone()),
             }
         };
         // One stable wrapper across both states (identity keeps the hover
@@ -765,7 +765,6 @@ impl Shell {
                 })
                 .when(compact, |el| {
                     el.child(crate::components::shell_parts::sidebar_compact_time(
-                        theme,
                         id.clone(),
                         subline,
                         compact_jump_label.unwrap_or(time_ago),

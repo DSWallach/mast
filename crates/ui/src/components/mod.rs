@@ -138,7 +138,7 @@ pub fn button(
     size: ButtonSize,
     theme: &Theme,
 ) -> Stateful<Div> {
-    button_with_identity(id, label, variant, size, theme, theme.identity_color(""))
+    button_full(id, label, variant, size, theme, false)
 }
 
 /// Opacity of a disabled button.
@@ -154,19 +154,7 @@ pub fn button_disabled(
     theme: &Theme,
     disabled: bool,
 ) -> Stateful<Div> {
-    button_full(id, label, variant, size, theme, theme.identity_color(""), disabled)
-}
-
-/// Kept for callers that pass an agent identity; the default style ignores it.
-pub fn button_with_identity(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    variant: ButtonVariant,
-    size: ButtonSize,
-    theme: &Theme,
-    identity: gpui::Hsla,
-) -> Stateful<Div> {
-    button_full(id, label, variant, size, theme, identity, false)
+    button_full(id, label, variant, size, theme, disabled)
 }
 
 fn button_full(
@@ -175,7 +163,6 @@ fn button_full(
     variant: ButtonVariant,
     size: ButtonSize,
     theme: &Theme,
-    _identity: gpui::Hsla,
     disabled: bool,
 ) -> Stateful<Div> {
     let label = label.into();
@@ -498,7 +485,6 @@ pub fn tab(theme: &Theme, label: impl Into<SharedString>, selected: bool) -> Div
 /// Render the existing user-message shell; the caller supplies formatted content.
 pub fn user_message_bubble(
     theme: &Theme,
-    _identity: gpui::Hsla,
     width: f32,
     line_height: f32,
     pending: bool,
@@ -529,13 +515,6 @@ pub fn user_message_bubble(
 #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 pub fn agent_message_bubble(
     theme: &Theme,
-    _identity: gpui::Hsla,
-    _first: bool,
-    _first_block: bool,
-    _continues: bool,
-    _continued_by_next: bool,
-    _gap: f32,
-    _model: Option<String>,
     content: AnyElement,
 ) -> AnyElement {
     let bubble = content;
@@ -544,7 +523,7 @@ pub fn agent_message_bubble(
     design_surface(div().when_some(theme.ui_style.design_roles.bubble_radius, |el, radius| el.rounded(px(radius))).child(bubble), theme, crate::style_overrides::DesignSurface::Message).into_any_element()
 }
 
-pub fn agent_message_row_gap(_theme: &Theme, _continues: bool, gap: f32) -> f32 {
+pub fn agent_message_row_gap(gap: f32) -> f32 {
     gap
 }
 
@@ -652,13 +631,13 @@ mod tests {
             let base = Theme::dark().with_ui_style(base_style);
             let no_override = Theme::dark().with_ui_style(empty.apply(base_style));
             assert_eq!(toolbar_control(div(), &base, true).style(), toolbar_control(div(), &no_override, true).style());
-            assert_eq!(conversation_parts::conversation_input_surface(div(), &base, base.accent, 8.0, base.border).style(), conversation_parts::conversation_input_surface(div(), &no_override, base.accent, 8.0, base.border).style());
+            assert_eq!(conversation_parts::conversation_input_surface(div(), &base, 8.0, base.border).style(), conversation_parts::conversation_input_surface(div(), &no_override, 8.0, base.border).style());
         }
         let base = Theme::dark().with_ui_style(UiStyle::resolve(UiLayout::Minimal));
         let changed = Theme::dark().with_ui_style(overrides.apply(base.ui_style));
         assert_ne!(toolbar_control(div(), &base, true).style(), toolbar_control(div(), &changed, true).style());
         // The default composer border already is `theme.border`, so start from another colour to see the override replace it.
-        assert_ne!(conversation_parts::conversation_input_surface(div(), &base, base.accent, 8.0, base.accent).style(), conversation_parts::conversation_input_surface(div(), &changed, base.accent, 8.0, base.accent).style());
+        assert_ne!(conversation_parts::conversation_input_surface(div(), &base, 8.0, base.accent).style(), conversation_parts::conversation_input_surface(div(), &changed, 8.0, base.accent).style());
         assert_ne!(conversation_parts::conversation_tool_chip_frame(false, 32.0, 28.0, 4.0, 1.0, &base).style(), conversation_parts::conversation_tool_chip_frame(false, 32.0, 28.0, 4.0, 1.0, &changed).style());
         assert_ne!(conversation_parts::conversation_code_frame("base".into(), None, vec![], div().into_any_element(), &base).style(), conversation_parts::conversation_code_frame("changed".into(), None, vec![], div().into_any_element(), &changed).style());
     }

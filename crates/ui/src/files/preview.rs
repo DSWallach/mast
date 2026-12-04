@@ -2150,7 +2150,7 @@ impl FilesSurface {
                                         .when(self.target_change_pending, |button| button.hidden())
                                         .ml_auto()
                                         .cursor_pointer()
-                                        .when(true, |el| crate::components::review_text_action(el, &theme))
+                                        .when(true, |el| crate::components::review_text_action(el))
                                         .text_color(theme.text)
                                         .child("Retry")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2162,7 +2162,7 @@ impl FilesSurface {
                                         div()
                                             .id("files-keep-open")
                                             .cursor_pointer()
-                                            .when(true, |el| crate::components::review_text_action(el, &theme))
+                                            .when(true, |el| crate::components::review_text_action(el))
                                             .text_color(theme.text_muted)
                                             .child("Keep Open")
                                             .on_click(
@@ -2174,7 +2174,7 @@ impl FilesSurface {
                                     div()
                                         .id("files-discard-close-changes")
                                         .cursor_pointer()
-                                        .when(true, |el| crate::components::review_text_action(el, &theme))
+                                        .when(true, |el| crate::components::review_text_action(el))
                                         .text_color(theme.danger_muted)
                                         .child("Discard Changes")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2222,7 +2222,7 @@ impl FilesSurface {
                                                 div()
                                                     .id("files-keep-external-edits")
                                                     .cursor_pointer()
-                                                    .when(true, |el| crate::components::review_text_action(el, &theme))
+                                                    .when(true, |el| crate::components::review_text_action(el))
                                                     .text_color(theme.text_muted)
                                                     .child("Keep Editing")
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2233,7 +2233,7 @@ impl FilesSurface {
                                                 div()
                                                     .id("files-reload-external")
                                                     .cursor_pointer()
-                                                    .when(true, |el| crate::components::review_text_action(el, &theme))
+                                                    .when(true, |el| crate::components::review_text_action(el))
                                                     .text_color(theme.text)
                                                     .child("Reload from Disk")
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2247,7 +2247,7 @@ impl FilesSurface {
                                                 div()
                                                     .id("files-cancel-reload")
                                                     .cursor_pointer()
-                                                    .when(true, |el| crate::components::review_text_action(el, &theme))
+                                                    .when(true, |el| crate::components::review_text_action(el))
                                                     .text_color(theme.text_muted)
                                                     .child("Cancel")
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2258,7 +2258,7 @@ impl FilesSurface {
                                                 div()
                                                     .id("files-confirm-reload")
                                                     .cursor_pointer()
-                                                    .when(true, |el| crate::components::review_text_action(el, &theme))
+                                                    .when(true, |el| crate::components::review_text_action(el))
                                                     .text_color(theme.text)
                                                     .child("Discard & Reload")
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2394,16 +2394,16 @@ impl FilesSurface {
             )
             .child(crumbs)
             .child(toolbar_button("files-blame", if self.blame_gutter_enabled() { "Hide blame" } else { "Show blame" }, theme)
-                .when(true, |element| crate::components::file_toolbar_selection(element, theme, self.blame_gutter_enabled()))
+                .when(true, |element| crate::components::file_toolbar_selection(element, self.blame_gutter_enabled()))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_blame_gutter(cx)))
                 .child(icon(icons::GIT_BRANCH).size(px(crate::surface_chrome::ICON_SIZE)).text_color(theme.text_muted)))
             .child(toolbar_button("files-history", "File history", theme)
-                .when(true, |element| crate::components::file_toolbar_selection(element, theme, self.file_history.is_some()))
+                .when(true, |element| crate::components::file_toolbar_selection(element, self.file_history.is_some()))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_file_history(cx)))
                 .child(icon(icons::CLOCK_CIRCLE).size(px(crate::surface_chrome::ICON_SIZE)).text_color(theme.text_muted)))
             .child(
                 toolbar_button("files-outline", "File symbols", theme)
-                    .when(true, |element| crate::components::file_toolbar_selection(element, theme, self.preview.outline_open))
+                    .when(true, |element| crate::components::file_toolbar_selection(element, self.preview.outline_open))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.preview.outline_open = !this.preview.outline_open;
                         if this.preview.outline_open { this.request_file_outline(cx); }
@@ -2423,7 +2423,7 @@ impl FilesSurface {
                         },
                         theme,
                     )
-                    .when(true, |el| crate::components::file_toolbar_selection(el, theme, showing_markdown))
+                    .when(true, |el| crate::components::file_toolbar_selection(el, showing_markdown))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let Some(path) = this.preview.active.clone() else {
                             return;
@@ -2517,7 +2517,7 @@ impl FilesSurface {
                     },
                     theme,
                 )
-                .when(true, |element| crate::components::file_toolbar_selection(element, theme, self.preview.word_wrap()))
+                .when(true, |element| crate::components::file_toolbar_selection(element, self.preview.word_wrap()))
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_word_wrap(window, cx)))
                 .child(
                     icon(icons::LIST)

@@ -192,21 +192,14 @@ pub fn outline_selected_chat_indicator(
     key: impl Into<SharedString>,
     color: gpui::Hsla,
     theme: &Theme,
-    selected: bool,
     view: gpui::EntityId,
     cx: &mut gpui::App,
 ) -> gpui::AnyElement {
-    let _ = selected;
     outline_chat_indicator(status, key, color, theme, view, cx)
 }
 
 /// Work-item glyph that follows the status-indicator variant.
-pub fn outline_item_indicator(
-    glyph: &'static str,
-    color: gpui::Hsla,
-    _theme: &Theme,
-) -> gpui::AnyElement {
-    let _ = color;
+pub fn outline_item_indicator(glyph: &'static str) -> gpui::AnyElement {
     SharedString::from(glyph).into_any_element()
 }
 
@@ -375,7 +368,6 @@ pub fn outline_input_frame(
 pub fn outline_date_input_frame(
     input: &gpui::Entity<crate::composer::ComposerInput>,
     theme: &Theme,
-    _focused: bool,
 ) -> Div {
     outline_input_frame(input, theme)
 }
@@ -527,7 +519,6 @@ pub fn outline_action_button(
 pub fn outline_status_segment(
     label: &'static str,
     active: bool,
-    _completed: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
     div()

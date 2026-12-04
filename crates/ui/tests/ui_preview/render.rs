@@ -384,7 +384,6 @@ impl Render for ComponentMatrix {
                     16 => div().child("MODEL").into_any_element(),
                     17 => c::user_message_bubble(
                         &theme,
-                        theme.identity_color(""),
                         160.,
                         22.,
                         false,
@@ -392,13 +391,6 @@ impl Render for ComponentMatrix {
                     ),
                     _ => c::agent_message_bubble(
                         &theme,
-                        theme.identity_color(""),
-                        true,
-                        true,
-                        false,
-                        false,
-                        0.0,
-                        Some("Model".into()),
                         div().child("Reply").into_any_element(),
                     ),
                 };

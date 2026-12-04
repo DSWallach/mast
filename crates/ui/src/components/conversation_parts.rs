@@ -898,7 +898,7 @@ pub struct ConversationComposerBody {
     pub surface_width: f32,
 }
 
-pub fn conversation_composer_body(_theme: &Theme, body: ConversationComposerBody) -> AnyElement {
+pub fn conversation_composer_body(body: ConversationComposerBody) -> AnyElement {
     use crate::composer::{
         ACTION_PRIMARY_GAP, ACTION_UTILITY_GAP, ACTIONS_ROW_HEIGHT, COMPACT_TOTAL_HEIGHT,
         PILL_BORDER_V,
@@ -1123,7 +1123,6 @@ pub fn conversation_panel_radius(theme: &Theme, fallback: f32) -> f32 {
 pub fn conversation_input_surface<T: gpui::Styled + gpui::prelude::FluentBuilder>(
     element: T,
     theme: &Theme,
-    _identity: Hsla,
     fallback_radius: f32,
     border: Hsla,
 ) -> T {
@@ -1143,7 +1142,6 @@ pub fn conversation_input_surface<T: gpui::Styled + gpui::prelude::FluentBuilder
 /// Send, queue, and interrupt control; callers attach the corresponding action.
 pub fn conversation_send_key(
     theme: &Theme,
-    _identity: Hsla,
     stop: bool,
     queue: bool,
 ) -> gpui::Stateful<Div> {
@@ -1214,24 +1212,23 @@ fn conversation_code_copy_label(copied: bool) -> Option<&'static str> {
     copied.then_some("Copied")
 }
 
-pub fn conversation_code_token_color(_theme: &Theme, color: Hsla) -> Hsla {
+pub fn conversation_code_token_color(color: Hsla) -> Hsla {
     color
 }
 
 /// Theme used while rendering the contents of a user message.
-pub fn user_message_theme(theme: &Theme, _identity: Hsla) -> Theme {
+pub fn user_message_theme(theme: &Theme) -> Theme {
     theme.clone()
 }
 
 /// Theme used while rendering the contents of an agent message.
-pub fn agent_message_theme(theme: &Theme, _identity: Hsla) -> Theme {
+pub fn agent_message_theme(theme: &Theme) -> Theme {
     theme.clone()
 }
 
 /// Render a user bubble with conversation-specific type metrics.
 pub fn conversation_user_bubble(
     theme: &Theme,
-    identity: Hsla,
     width: f32,
     line_height: f32,
     pending: bool,
@@ -1239,7 +1236,6 @@ pub fn conversation_user_bubble(
 ) -> AnyElement {
     super::user_message_bubble(
         theme,
-        identity,
         width,
         line_height,
         pending,
@@ -1248,7 +1244,7 @@ pub fn conversation_user_bubble(
 }
 
 /// The centered content column shared by a transcript row and its metadata.
-pub fn conversation_column(_theme: &Theme, width: f32) -> Div {
+pub fn conversation_column(width: f32) -> Div {
     div().w_full().max_w(px(width)).min_w_0()
 }
 
@@ -1258,7 +1254,7 @@ pub fn conversation_tool_theme(theme: &Theme) -> Theme {
 }
 
 /// Frame the tool group for the active conversation style.
-pub fn conversation_tool_panel(theme: &Theme, _identity: Hsla, body: AnyElement) -> AnyElement {
+pub fn conversation_tool_panel(theme: &Theme, body: AnyElement) -> AnyElement {
     let roles = theme.ui_style.design_roles.surface(crate::style_overrides::DesignSurface::Tool);
     if roles.border.is_none() && roles.page_colour.is_none() && theme.ui_style.design_roles.panel_radius.is_none() { return body; }
     super::design_surface(div().when_some(theme.ui_style.design_roles.panel_radius, |el, radius| el.rounded(px(radius))).child(body), theme, crate::style_overrides::DesignSurface::Tool).into_any_element()

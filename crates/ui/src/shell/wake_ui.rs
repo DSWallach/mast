@@ -191,7 +191,7 @@ impl Shell {
         } else {
             toggle.label().to_owned()
         };
-        crate::components::shell_parts::wake_toggle(theme, selector, label, format!("{}: {}", toggle.label(), if on { "on" } else { "off" }), border, text, on, dimmed)
+        crate::components::shell_parts::wake_toggle(theme, selector, label, format!("{}: {}", toggle.label(), if on { "on" } else { "off" }), border, text, dimmed)
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.toggle_wake(&chat_id, toggle, cx);
@@ -219,7 +219,7 @@ impl Shell {
                 .items_center()
                 .gap(px(6.0))
                 .child(
-                    crate::components::shell_parts::held_wake_badge(theme, format!("{prefix}-held"), chip.text.clone(), border, text),
+                    crate::components::shell_parts::held_wake_badge(format!("{prefix}-held"), chip.text.clone(), border, text),
                 )
                 .children(chip.reason.map(|reason| {
                     crate::components::shell_parts::held_wake_reason(theme, format!("{prefix}-held-reason"), reason)

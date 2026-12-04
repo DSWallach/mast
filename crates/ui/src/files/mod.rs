@@ -1301,7 +1301,7 @@ impl FilesSurface {
                 )
                 .debug_selector(|| "files-toggle-ignored".into())
                 .when(true, |element| {
-                    crate::components::file_toolbar_selection(element, theme, include_ignored)
+                    crate::components::file_toolbar_selection(element, include_ignored)
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();

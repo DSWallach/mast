@@ -199,8 +199,8 @@ impl WorkItemDetails {
             }
             let col = |label: &str| columns.iter().find(|column| column.label == label).copied().expect("column");
             let table_rows = rows.into_iter().enumerate().map(|(ix, row)| {
-                let (glyph, label, color) = chips::status_style(row.status, theme);
-                let (glyph, label, color) = if row.waiting_until.is_some() { ("◷", "Waiting", theme.text_muted) } else { (glyph, label, color) };
+                let (glyph, label, _) = chips::status_style(row.status, theme);
+                let (glyph, label) = if row.waiting_until.is_some() { ("◷", "Waiting") } else { (glyph, label) };
                 let space_id = this.space_id.clone();
                 let item_id = row.item_id.clone();
                 let chats = if row.chats.working > 0 { format!("{}/{}", row.chats.working, row.chats.total) } else { row.chats.total.to_string() };
@@ -210,7 +210,7 @@ impl WorkItemDetails {
                     .child(details_table_cell(&columns[0], theme).child(crate::components::outline_child_title(row.title, theme)))
                     .child(
                         details_table_cell(&col("Status"), theme)
-                            .child(crate::components::outline_item_indicator(glyph, color, theme))
+                            .child(crate::components::outline_item_indicator(glyph))
                             .child(details_table_text(label, true, theme)),
                     )
                     .when(show_lead, |el| {

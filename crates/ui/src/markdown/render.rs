@@ -2820,7 +2820,7 @@ fn render_code_block_source_with_actions(
 /// original's mdTheme code blocks are monochrome `#e7e7e7`, but the user
 /// asked for color; these are the diff pane's hues, now shared by both).
 pub fn token_color(kind: HighlightKind, theme: &Theme) -> Hsla {
-    crate::components::conversation_code_token_color(theme, theme.syntax.color(kind))
+    crate::components::conversation_code_token_color(theme.syntax.color(kind))
 }
 
 /// Build the exact-cover `TextRun` list for one code line from its tokens.

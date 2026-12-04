@@ -287,7 +287,7 @@ impl Render for SideChatPane {
         } else {
             self.notice.clone()
         };
-        let send = crate::components::conversation_send_key(&theme, theme.accent, false, busy)
+        let send = crate::components::conversation_send_key(&theme, false, busy)
             .debug_selector(|| "side-chat-send".into())
             .on_click(cx.listener(|this, _, _, cx| this.send(cx)));
         div()

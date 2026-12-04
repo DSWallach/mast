@@ -188,7 +188,6 @@ pub(crate) fn chat_header_chip(
     theme: &Theme,
     border: gpui::Hsla,
     text: gpui::Hsla,
-    _model: bool,
 ) -> gpui::Stateful<gpui::Div> {
     let chip = div()
         .id(id)
@@ -213,7 +212,6 @@ pub(crate) fn chat_header_chip(
 pub(crate) fn chat_header_chip_icon_color(
     theme: &Theme,
     text: gpui::Hsla,
-    _model: bool,
     link: bool,
 ) -> gpui::Hsla {
     if link {
@@ -263,7 +261,7 @@ pub(crate) fn right_panel_frame(theme: &Theme, expanded: bool) -> gpui::Div {
         .bg(theme.panel_bg())
 }
 
-pub(crate) fn surface_close_slot(_theme: &Theme, index: usize) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn surface_close_slot(index: usize) -> gpui::Stateful<gpui::Div> {
     div()
         .id(("right-surface-close", index))
         .debug_selector(move || format!("right-surface-close-{index}"))
@@ -291,7 +289,7 @@ pub(crate) fn surface_dirty_indicator(theme: &Theme) -> gpui::Div {
         .bg(theme.text_muted)
 }
 
-pub(crate) fn surface_add_button(_theme: &Theme) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn surface_add_button() -> gpui::Stateful<gpui::Div> {
     let fade = "right-surface-add-fade";
     div()
         .id("right-surface-add")
@@ -419,7 +417,6 @@ pub(crate) fn header_attention_badge(
 }
 
 pub(crate) fn admin_badge(
-    _theme: &Theme,
     selector: String,
     text: String,
     border: gpui::Hsla,
@@ -494,7 +491,7 @@ pub(crate) fn review_chip(theme: &Theme, selector: String) -> gpui::Stateful<gpu
         .text_color(theme.accent)
 }
 
-pub(crate) fn sidebar_frame(_theme: &Theme, width: f32, inner: AnyElement) -> AnyElement {
+pub(crate) fn sidebar_frame(width: f32, inner: AnyElement) -> AnyElement {
     div()
         .h_full()
         .flex_none()
@@ -627,7 +624,7 @@ pub(crate) fn sidebar_tone(theme: &Theme, width: f32, corner: f32) -> gpui::Div 
         .border_color(theme.border)
 }
 
-pub(crate) fn titlebar_overlay(_theme: &Theme, title_bar: AnyElement) -> gpui::Div {
+pub(crate) fn titlebar_overlay(title_bar: AnyElement) -> gpui::Div {
     div()
         .absolute()
         .top_0()
@@ -699,7 +696,7 @@ pub(crate) fn compact_sidebar_status(
         .into_any_element()
 }
 
-pub(crate) fn sidebar_idle_time(_theme: &Theme, time: SharedString) -> AnyElement {
+pub(crate) fn sidebar_idle_time(time: SharedString) -> AnyElement {
     div()
         .text_size(crate::typography::ui_rems(10.0))
         .font_weight(gpui::FontWeight::MEDIUM)
@@ -793,7 +790,6 @@ pub(crate) fn sidebar_status_word(
 }
 
 pub(crate) fn sidebar_compact_time(
-    _theme: &Theme,
     id: String,
     color: gpui::Hsla,
     time: SharedString,
@@ -1353,7 +1349,7 @@ pub(crate) fn item_team_all(theme: &Theme, count: usize) -> gpui::Stateful<gpui:
         .child(SharedString::from(format!("All {count} workers → Tracker")))
 }
 
-pub(crate) fn worker_metadata(_theme: &Theme, label: String, color: gpui::Hsla) -> gpui::Div {
+pub(crate) fn worker_metadata(label: String, color: gpui::Hsla) -> gpui::Div {
     div()
         .flex_none()
         .text_size(crate::typography::ui_rems(10.5))
@@ -1446,7 +1442,6 @@ pub(crate) fn worker_ready_label(text: String, color: gpui::Hsla) -> gpui::Div {
 }
 
 pub(crate) fn worker_jump_button(
-    _theme: &Theme,
     selector: String,
     color: gpui::Hsla,
 ) -> gpui::Stateful<gpui::Div> {
@@ -1578,7 +1573,7 @@ pub(crate) fn archived_worker_toggle(
         )))
 }
 
-pub(crate) fn archived_worker_row(_theme: &Theme, selector: String) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn archived_worker_row(selector: String) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
@@ -1738,7 +1733,7 @@ pub(crate) fn panel_reference_row(theme: &Theme, id: String) -> gpui::Stateful<g
         .hover(|el| el.bg(theme.element_hover))
 }
 
-pub(crate) fn reference_label(_theme: &Theme, label: SharedString, color: gpui::Hsla) -> gpui::Div {
+pub(crate) fn reference_label(label: SharedString, color: gpui::Hsla) -> gpui::Div {
     div()
         .flex_none()
         .text_size(crate::typography::ui_rems(10.0))
@@ -1758,7 +1753,6 @@ pub(crate) fn wake_toggle(
     accessible: String,
     border: gpui::Hsla,
     text: gpui::Hsla,
-    _active: bool,
     dimmed: bool,
 ) -> gpui::Stateful<gpui::Div> {
     div()
@@ -1783,7 +1777,6 @@ pub(crate) fn wake_toggle(
 }
 
 pub(crate) fn held_wake_badge(
-    _theme: &Theme,
     selector: String,
     label: String,
     border: gpui::Hsla,

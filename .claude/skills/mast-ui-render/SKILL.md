@@ -16,7 +16,7 @@ Previews shown to David are one image of Mast light only, rendered with
 light/dark grid or a hand crop. Publish the relevant sheet using `artifact_publish` with
 kind `image`, and include its artifact link in the Ready to merge handoff.
 Use the manifest path printed by that run. Verify its full SHA, branch and dirty
-flag before using the image as evidence. Check the effective screens, styles,
+flag before using the image as evidence. Check the effective screens,
 layouts, themes and fixture values under `env`. The published sheet carries the
 branch and short SHA in its footer.
 Report any render or visual verification gap explicitly.

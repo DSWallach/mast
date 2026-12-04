@@ -280,7 +280,7 @@ impl FilesSurface {
                 .child(
                     super::toolbar_button("code-find-case", "Match case", &theme)
                         .when(true, |el| {
-                            crate::components::file_toolbar_selection(el, &theme, case_sensitive)
+                            crate::components::file_toolbar_selection(el, case_sensitive)
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(find) = this.code_find.as_mut() {

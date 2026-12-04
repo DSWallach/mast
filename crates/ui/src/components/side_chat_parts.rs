@@ -72,7 +72,6 @@ pub(crate) fn side_chat_composer(theme: &Theme, input: AnyElement, send: AnyElem
         .child(super::conversation_input_surface(
             surface,
             theme,
-            theme.accent,
             12.0,
             theme.border,
         ))

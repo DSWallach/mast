@@ -218,7 +218,6 @@ impl Shell {
         // full window height (the titlebar overlays it), so the column pads
         // itself below the chrome.
         crate::components::shell_parts::sidebar_frame(
-            &theme,
             width,
             inner,
         )

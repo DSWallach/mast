@@ -1707,7 +1707,6 @@ impl Composer {
     fn render_send_button(
         &mut self,
         mode: SendButtonMode,
-        identity: gpui::Hsla,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = Theme::of(cx);
@@ -1715,7 +1714,6 @@ impl Composer {
         let blocked = !stop && self.send_blocked(cx);
         crate::components::conversation_send_key(
             theme,
-            identity,
             stop,
             mode == SendButtonMode::Queue,
         )
@@ -1765,9 +1763,6 @@ impl Render for Composer {
         }
         let theme = Theme::of(cx).clone();
         let wizard_active = self.wizard.is_some();
-        let pickers = self.pickers.read(cx);
-        let identity = theme
-            .agent_identity_color(pickers.effective_harness(cx), pickers.identity_model_id(cx));
         if self.mention.token.is_some()
             && (wizard_active || !self.input.focus_handle(cx).is_focused(window))
         {
@@ -2310,7 +2305,7 @@ impl Render for Composer {
             }
         });
 
-        let send_button = self.render_send_button(mode, identity, cx);
+        let send_button = self.render_send_button(mode, cx);
         // Attach button — opens the native image picker (the original's hidden
         // `<input type=file accept="image/*" multiple>`); paste/drop also feed
         // the same strip. The leading utility group owns the spacing between
@@ -2349,7 +2344,6 @@ impl Render for Composer {
                 }),
             ),
             &theme,
-            identity,
             surface_radius,
             pill_border,
         );
@@ -2439,7 +2433,6 @@ impl Render for Composer {
             .chain(strip.into_iter().map(|el| el.into_any_element()))
             .collect();
         let body = crate::components::conversation_composer_body(
-            &theme,
             crate::components::ConversationComposerBody {
                 pill,
                 input: self.render_input_with_completion().into_any_element(),

@@ -1345,11 +1345,6 @@ impl Pickers {
         self.defaults.model_for(harness).map(|m| m.id.as_str())
     }
 
-    pub(crate) fn identity_model_id<'a>(&'a self, cx: &'a App) -> Option<&'a str> {
-        self.effective_model_id(cx)
-            .or_else(|| self.selected_model(cx).map(|model| model.id.as_str()))
-    }
-
     /// Effective reasoning — always concrete once the model is known: the
     /// draft pick / chat config / remembered default, clamped to the selected
     /// model's ladder, falling back to the model's default level.
