@@ -5137,7 +5137,7 @@ impl WorkspaceHostInner {
             // are in `bytes` (see `WorkspaceHost::work_outline_mutate`). They
             // stay pending until the write lands, so a replay that checks
             // them while this save is in flight still finds them.
-            let marks = lock(&self.pending_ledger_marks).clone();
+            let marks = std::mem::take(&mut *lock(&self.pending_ledger_marks));
             (bytes, marks, mark)
         };
         #[cfg(test)]
@@ -5153,17 +5153,19 @@ impl WorkspaceHostInner {
         };
         match saved {
             Ok(()) => {
-                if !marks.is_empty() {
-                    // Now in the ledger. Marks pushed during the write stay
-                    // pending for the next save.
-                    lock(&self.pending_ledger_marks).retain(|key| !marks.contains(key));
-                }
                 *saved_mark = Some(mark);
                 self.snapshot_stats.written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
             // The marks were never removed, so the next save retries them.
-            Err(error) => Err(EngineError::Other(format!("registry snapshot save failed: {error}"))),
+            Err(error) => {
+                if !marks.is_empty() {
+                    let mut pending = lock(&self.pending_ledger_marks);
+                    let newer = std::mem::replace(&mut *pending, marks);
+                    pending.extend(newer);
+                }
+                Err(EngineError::Other(format!("registry snapshot save failed: {error}")))
+            }
         }
     }
 
