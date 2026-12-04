@@ -90,6 +90,8 @@ impl Overview {
                 pinned_always_visible: false,
                 // Likewise: the view applies the setting itself.
                 combine_role_with_item: false,
+                // Likewise: the Shell feeds the view its Briefing Spaces.
+                briefing_spaces: Default::default(),
             },
         };
         self.outline
