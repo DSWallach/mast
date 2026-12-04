@@ -284,6 +284,7 @@ impl RegistryDoc {
     /// for it): a Space or work-item instruction, or an approved override,
     /// plus the legacy row's retirement, all in the review's batch. A
     /// Mast-global instruction is returned for the user-config writer.
+    #[allow(clippy::too_many_arguments)] // one decision's planner, fed the review's running state
     pub(super) fn plan_migration_choice(
         &self,
         p: &ReviewDirectivesParams,
