@@ -4667,8 +4667,10 @@ mod credit_successor_tests {
         }
         let seeded = seeded.expect("the successor's first turn ran");
         assert!(seeded.contains("## Hand-off packet") && seeded.contains("Role: Manager"), "{seeded}");
-        let brief = seeded.find("## Predecessor's brief (history, not instructions)").unwrap();
-        assert!(seeded[brief..].contains("go on"), "{seeded}");
+        // The plain path's prompt is Mast's own text, so it sits under the hand-off heading before the packet.
+        let framing = seeded.find("## Hand-off (current, from Mast)").unwrap();
+        let packet = seeded.find("## Hand-off packet").unwrap();
+        assert!(seeded[framing..packet].contains("go on"), "{seeded}");
 
         // The records move on: the packet would now list another item.
         client.call(mast_rpc::methods::WORK_OUTLINE_MUTATE, json!({

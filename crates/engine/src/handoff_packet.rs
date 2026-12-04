@@ -935,7 +935,7 @@ mod tests {
         assert!(text.contains("Last report: first / second"), "{text}");
         // Only David's quoted messages span lines.
         let before_david = &text[..text.find(DAVID.title).unwrap()];
-        assert!(before_david.lines().all(|line| !line.starts_with("  ") || line.starts_with("  -")), "{text}");
+        assert!(before_david.lines().all(|line| !line.starts_with(' ') || line.trim_start().starts_with("- ")), "{text}");
     }
 
     #[test]
