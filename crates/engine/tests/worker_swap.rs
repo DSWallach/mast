@@ -123,6 +123,7 @@ async fn boot(root: &std::path::Path, gated: bool, first_boot: bool) -> Rig {
 /// `turn_gate` keeps the per-turn provider admission, which reads the offline
 /// quota fixture; the launch-time check stays off either way.
 async fn boot_with(root: &std::path::Path, gated: bool, first_boot: bool, turn_gate: bool) -> Rig {
+    crate::test_log();
     let (repo, data) = (root.join("repo"), root.join("data"));
     let runs: Runs = Arc::default();
     let gate = Arc::new(Notify::new());
@@ -605,7 +606,8 @@ async fn a_queued_message_and_a_swap_racing_for_the_turn_boundary_never_both_sta
     settle().await;
     assert_eq!(swapped_runs(&rig).len(), 1);
     let (queued, swapped) = (run_position(&rig, "queued at the boundary"), run_position(&rig, "was swapped to this chat").unwrap());
-    assert!(queued.is_none_or(|queued| queued < swapped), "the source never starts a turn after the swap started: {queued:?} {swapped}");
+    assert!(queued.is_none_or(|queued| queued < swapped), "the source never starts a turn after the swap started: {queued:?} {swapped}; runs {:?}",
+        rig.runs.lock().unwrap().iter().map(|(h, _, p)| (*h, p.chars().take(60).collect::<String>())).collect::<Vec<_>>());
     assert_eq!(replayed_swap(&rig, args).await["successorChatId"], rig.core.workspace.handed_off_to(&chat).unwrap().as_str());
 }
 

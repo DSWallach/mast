@@ -145,6 +145,7 @@ struct Rig {
 }
 
 async fn rig(fork: bool) -> Rig {
+    crate::test_log();
     rig_with(fork, false).await
 }
 
@@ -496,7 +497,8 @@ async fn archiving_a_side_chat_interrupts_its_turn_and_drops_its_queue() {
     )
     .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(rig.requests().len(), 1, "the follow-up never ran");
+    assert_eq!(rig.requests().len(), 1, "the follow-up never ran: {:?}",
+        rig.requests().iter().map(|r| (r.prompt.clone(), r.resume.clone())).collect::<Vec<_>>());
     rig.core.shutdown().await;
 }
 

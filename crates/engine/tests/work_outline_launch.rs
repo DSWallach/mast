@@ -167,6 +167,7 @@ async fn rig_with_extra(mock: InstructionMockHarness, instructions: bool, extra:
 }
 
 async fn rig_with_harnesses(mock: InstructionMockHarness, instructions: bool, extras: Vec<Arc<dyn mast_harness::Harness>>) -> Rig {
+    crate::test_log();
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let repo = root.join("repo");

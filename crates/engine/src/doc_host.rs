@@ -5813,6 +5813,15 @@ impl DocHost {
         // lock next re-reads the queue and the status, so a drain that became
         // unnecessary while it waited simply finds nothing to do.
         let _drain = handle.drain_lock.lock().await;
+        // An archived side chat stops for good. Archiving interrupts its turn
+        // at once, and that turn's end kicks this drain before the reaper
+        // (`retire_side_chat`) takes the lock to drop the queue: read under
+        // the lock, so no row starts a turn in between.
+        if self.workspace().and_then(|workspace| workspace.chat(&handle.chat_id).ok().flatten())
+            .is_some_and(|chat| chat.is_side_chat() && chat.archived)
+        {
+            return;
+        }
         let _delivery = handle.delivery_lock.lock().await;
         if !self.recover_queued_steers(handle, &sessions) {
             return;
