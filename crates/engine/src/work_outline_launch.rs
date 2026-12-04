@@ -825,80 +825,16 @@ impl WorkItemLaunchService {
                 ))
             }
             crate::quota_probes::LaunchQuota::Reroute(harness, why) => {
-                use crate::failover_tier::{harness_name, level_name};
-                let from = harness_name(config.harness);
-                // A harness or model the caller named is a choice, not a
-                // default to balance: it stays while its provider fits under
-                // its own hard cap. Failover moves it only when it does not.
-                if why.pinned_fits && self.route_is_explicit(&p.operation_id) {
-                    tracing::info!(target: "usage", harness = ?config.harness, why = %why.detail, "quota failover skipped for an explicit route that fits");
-                    ticket.kept = Some(format!(
-                        "kept on {from} as requested (it fits under its hard cap); balanced failover alone would have moved it. {}",
-                        why.detail
-                    ));
-                    return Ok(resumed);
-                }
-                let catalog = match self.doc_host.data_dir() {
-                    Some(root) => self.sessions.window_catalog(&root, harness).await.unwrap_or_default(),
-                    None => Vec::new(),
-                };
-                let window = crate::failover_tier::requested_window(&config.model_options);
-                let to = harness_name(harness);
-                let equivalent = match crate::failover_tier::equivalent(
-                    config.harness, config.model.as_deref(), config.reasoning, window.as_deref(), harness, &catalog,
-                ) {
-                    Ok(equivalent) => equivalent,
-                    // Never the new provider's default model: stay where the
-                    // caller asked while it fits, otherwise refuse.
-                    Err(none) if why.pinned_fits => {
-                        tracing::info!(target: "usage", from = ?config.harness, to = ?harness, why = %why.detail, "quota failover skipped: no equivalent model");
-                        ticket.kept = Some(format!(
-                            "kept on {from}: balanced failover preferred {to}, but {}. {}",
-                            none.describe(harness), why.detail
-                        ));
-                        return Ok(resumed);
-                    }
-                    Err(none) => {
-                        return Err(error(
-                            WorkOutlineErrorCode::LimitExceeded,
-                            format!(
-                                "The launch cannot start: {from} has no room under its hard cap, and it cannot move to {to} because {}. Retry once {from} has room, or name a model {to} has an equivalent for. {}",
-                                none.describe(harness), why.detail
-                            ),
-                        ));
-                    }
-                };
-                tracing::info!(target: "usage", from = ?config.harness, to = ?harness, model = %equivalent.model, why = %why.detail, "quota failover");
-                let level = |l: Option<mast_proto::ReasoningLevel>| l.map_or_else(|| "default reasoning".to_owned(), level_name);
-                let tier = config.model.as_deref()
-                    .and_then(|m| crate::model_fit::known_tier(config.harness, m))
-                    .or_else(|| crate::model_fit::known_tier(harness, &equivalent.model))
-                    .map_or("same", crate::failover_tier::tier_name);
-                let mut mapping = format!(
-                    "Model: {} ({}) on {from} became {} ({}) on {to}, the {tier} tier.",
-                    mast_proto::resolve_model(config.harness, config.model.as_deref()).unwrap_or_else(|| "the default model".into()),
-                    level(config.reasoning),
-                    equivalent.model,
-                    level(equivalent.reasoning),
-                );
-                for note in &equivalent.notes {
-                    mapping.push_str(&format!(" Note: {note}."));
-                }
+                tracing::info!(target: "usage", from = ?config.harness, to = ?harness, why = %why.detail, "quota failover");
                 ticket.requested = Some((config.harness, config.model.clone(), config.reasoning));
-                ticket.rerouted = Some(format!("{} {mapping}", why.detail));
+                ticket.rerouted = Some(why.detail);
                 let mut moved = p.clone();
                 if let Some(config) = moved.config.as_mut() {
-                    // Options other than the window mean nothing on another harness.
+                    // Model ids and options mean nothing on another harness.
                     config.harness = harness;
-                    config.model = Some(equivalent.model);
-                    config.reasoning = equivalent.reasoning;
+                    config.model = None;
+                    config.reasoning = None;
                     config.model_options = Default::default();
-                    if let Some(window) = equivalent.context_window {
-                        config.model_options.insert(
-                            crate::model_defaults::CONTEXT_WINDOW_OPTION.into(),
-                            serde_json::Value::String(window),
-                        );
-                    }
                 }
                 let (moved, _) = self.with_role_defaults(&moved, harness, chat_id, Some(snapshot), None, false).await?;
                 Ok(Some(moved))
