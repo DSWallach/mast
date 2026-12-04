@@ -12193,10 +12193,11 @@ async fn a_set_that_became_empty_sends_a_message_saying_so() {
 async fn a_set_over_the_revision_limit_records_nothing_and_keeps_the_hand_off_going() {
     let rig = rig().await;
     mark_project(&rig).await;
+    // Focus rows are never cut (decisions would collapse oldest first).
     for n in 0..61 {
         rig.client.call(
             methods::PROPOSE_DIRECTIVE,
-            json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "decision",
+            json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "focus",
                     "topic": format!("topic.{n}"), "text": format!("Rule number {n} stands."), "operationId": format!("bulk-{n}") }),
         ).await.unwrap();
     }
@@ -12207,7 +12208,7 @@ async fn a_set_over_the_revision_limit_records_nothing_and_keeps_the_hand_off_go
     assert!(handed.overflow.rules_over_budget);
     assert!(handed.text.contains("directive_list"), "{}", handed.text);
     for n in 0..61 {
-        assert!(handed.text.contains(&format!("Rule number {n} stands.")), "rule {n} is never dropped");
+        assert!(handed.text.contains(&format!("Rule number {n} stands.")), "focus row {n} is never dropped");
     }
     // David is told: one fyi notice on the project, with the real numbers.
     let inputs = rig.core.workspace.work_outline_inputs(SPACE);
@@ -12218,7 +12219,7 @@ async fn a_set_over_the_revision_limit_records_nothing_and_keeps_the_hand_off_go
     assert_eq!(notice.kind, Some(mast_proto::work_outline_user_actions::UserActionKind::Notice));
     assert_eq!(notice.priority, Some(mast_proto::work_outline_user_actions::UserActionPriority::Fyi));
     let detail = notice.info.clone().unwrap_or_default();
-    assert!(detail.contains("61 entries") && detail.contains("rules and decisions alone"), "{detail}");
+    assert!(detail.contains("61 entries") && detail.contains("overrides, focus, tasks and rules alone"), "{detail}");
     assert!(!detail.contains("0 preferences") && !detail.contains("0 proposals"), "{detail}");
     // A second hand-off raises no second request.
     mast_engine::directives::render::handoff_directives(&rig.core.workspace, SPACE, &rig.item, None, now).unwrap();

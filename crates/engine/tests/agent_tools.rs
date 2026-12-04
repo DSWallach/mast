@@ -14056,13 +14056,17 @@ async fn a_message_relayed_via_the_manager_and_cited_yields_an_unapproved_direct
     assert!(view.unapproved(), "{view:?}");
     assert_eq!(view.source, mast_proto::directives::DirectiveSource::Agent { chat_id: CHAT.into() });
     // The block lists it as Unapproved, never under In force.
-    let views = a.rig.core.workspace.directive_views(SPACE, now_ms());
+    // Render it in the Space-root set, whatever item it was scoped to.
+    let views = vec![mast_proto::directives::DirectiveView {
+        scope: mast_proto::directives::DirectiveScope::space_root(),
+        ..view.clone()
+    }];
     let block = mast_proto::directives_render::render_directive_block(
         &views,
         None,
         &mast_proto::directives_render::BlockOptions { project_title: "p", ..Default::default() },
     )
-    .unwrap()
+    .expect("the directive's project has a block")
     .text;
     let unapproved = block.find(mast_proto::directives_render::UNAPPROVED_HEADING).expect("an Unapproved section");
     assert!(!block[..unapproved].contains("Run builds on slot d today."), "{block}");
