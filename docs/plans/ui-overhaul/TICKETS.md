@@ -157,6 +157,7 @@ The first T1 and T2 workers ran in-session and stopped at a session restart. The
   - D2: the leave guard can fire when the host normalises fields on a toggle; compare against the normalised values.
   - D3: trimming name and cwd counts trailing spaces as edits; compare trimmed values.
 - Modifier audit (from T6 review 4f63a3ab): "open in new pane" and other ⌘ shortcuts must use `Modifiers::secondary()` (⌘ on Mac, Ctrl elsewhere), not `modifiers.platform` (Super off Mac). T6 fixes its own handlers and running_ui.rs:341. Audit the remaining `modifiers.platform` uses that predate the overhaul: changes/file_list.rs:1083, changes/ref_and_checkout_menus.rs:100/229, changes/ref_picker.rs:104, pickers.rs:3931/3941, popover/choice_menu.rs:88, settings/appearance.rs:837/2239. Some may be correct as is (for example, "no modifier held" guards).
+- Living-docs table scroll cue (T12b review 63d6428c): GPUI draws no horizontal scrollbar, so a narrow pane hides columns with no hint. Add a right-edge (and, once scrolled, left-edge) fade on `#living-docs-table-scroll` from its ScrollHandle, and drop Since, Watch and Class by width below the table's minimum width. Include a narrow preview and a unit test for the fade rule.
 
 ## After D-70 is approved
 
