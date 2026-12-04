@@ -819,7 +819,12 @@ mod enforcement {
     fn a_proposal_appearing_or_expiring_never_refreshes_a_chat() {
         let mut doc = doc_with_spaces("dev-a");
         let work = started(&mut doc);
-        directive_id(apply(&mut doc, propose("d1", "Item page uses option A", &[], None)));
+        // The user's row outlives the agent's (ledger v2 lapses it too).
+        let mut long_lived = propose("d1", "Item page uses option A", &[], None);
+        if let WorkOutlineMutation::ProposeDirective(p) = &mut long_lived {
+            p.expires_when = Some(DirectiveExpiry::At { at: NOW + 30 * DAY });
+        }
+        directive_id(apply(&mut doc, long_lived));
         let rev = revision(&mut doc, "r1", &work, None, true);
         select(&mut doc, "s1", "c1", &rev);
         // An agent's own proposal: unapproved, so not part of the key.
