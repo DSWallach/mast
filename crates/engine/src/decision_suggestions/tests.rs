@@ -109,7 +109,7 @@ async fn without_a_key_every_feature_is_off_and_nothing_is_asked() {
 
     assert!(service.classify_clauses(&[clause()], 1).await.is_empty());
     assert_eq!(service.import_proposed(&clause().subject, "mastGlobal", 1), None);
-    let mut pairs = vec![pair("D-2", "D-1")];
+    let mut pairs = [pair("D-2", "D-1")];
     service.annotate_pairs("space", &mut pairs, &[view("D-2", json!({"state": "proposed"}))], 1);
     assert_eq!(pairs[0].may_replace_percent, None);
     service.check_message("space", "chat", "m1", MESSAGE, None, false);
@@ -181,7 +181,7 @@ async fn supersession_is_scored_once_and_shown_only_in_suggest_mode() {
     assert_eq!(count.load(Ordering::SeqCst), 1);
 
     // Shadow: scored, cached, not shown, nothing asked again.
-    let mut pairs = vec![pair("D-2", "D-1")];
+    let mut pairs = [pair("D-2", "D-1")];
     service.annotate_pairs("space", &mut pairs, &views, 20);
     assert_eq!(pairs[0].may_replace_percent, None);
     tokio::task::yield_now().await;
@@ -191,7 +191,7 @@ async fn supersession_is_scored_once_and_shown_only_in_suggest_mode() {
     service.annotate_pairs("space", &mut pairs, &views, 21);
     assert_eq!(pairs[0].may_replace_percent, Some(82));
     // A pair whose left row is not a proposal is never annotated.
-    let mut reversed = vec![pair("D-1", "D-2")];
+    let mut reversed = [pair("D-1", "D-2")];
     service.annotate_pairs("space", &mut reversed, &views, 22);
     assert_eq!(reversed[0].may_replace_percent, None);
 }
@@ -314,7 +314,7 @@ async fn the_log_rebuilds_the_state_on_reload() {
     let service = service(&dir, Some("k"), &url);
     assert_eq!(service.mode(Feature::Supersession), Mode::Suggest);
     assert_eq!(pending_subjects(&service).into_iter().collect::<Vec<_>>(), ["D-2>D-1"]);
-    let mut pairs = vec![pair("D-2", "D-1")];
+    let mut pairs = [pair("D-2", "D-1")];
     service.annotate_pairs("space", &mut pairs, &[view("D-2", json!({"state": "proposed"}))], 5);
     assert_eq!(pairs[0].may_replace_percent, Some(82));
     tokio::task::yield_now().await;
