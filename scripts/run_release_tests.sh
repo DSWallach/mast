@@ -13,12 +13,20 @@
 # Changes that touch no crate (docs, scripts) select no crate suites.
 # Every non-dry run checks the preview server protocol and the flow wrapper.
 #
+# Flaky tests: a test that fails and then passes on retry does not fail the run, but it is never
+# hidden. nextest retries failures in place (`retries` in .config/nextest.toml, profile release); the
+# libtest suites (mast, mast-ui) rerun each failed test alone, up to 2 more times
+# (scripts/release_flaky.py). The FLAKY: section lists every such test, and the perf-gate stamp
+# records them (flaky_tests, flaky_count). A test that fails every attempt still fails the run, and so
+# does a run with more than --max-flaky flaky tests (default 3). The budget tests are never retried.
+#
 # Options:
 #   --all               run every suite regardless of the diff
 #   --build             also build the installed binary in parallel, in its own target
 #                       directory (target/release-build), so it cannot block the tests
 #   --quarantine        additionally run the quarantine profile (failures are reported, not fatal)
 #   --ui-driver-scenarios  also run the report-only UI driver scenarios
+#   --max-flaky N       fail the run when more than N tests were flaky (default 3)
 #   --dry-run           print the selection and exit
 # The opt-in UI driver scenarios (crates/ui-driver/scenarios/*.yaml) need the platform sandbox
 # (sandbox-exec on macOS or Bubblewrap on Linux). They report results without changing the exit status.
@@ -32,7 +40,7 @@
 set -euo pipefail
 
 base_ref="origin/main"
-run_all=0; run_build=0; run_quarantine=0; run_scenarios=0; dry_run=0; suite_timeout=5400
+run_all=0; run_build=0; run_quarantine=0; run_scenarios=0; dry_run=0; suite_timeout=5400; max_flaky=3
 while [ $# -gt 0 ]; do
   case "$1" in
     --all) run_all=1 ;;
@@ -41,6 +49,7 @@ while [ $# -gt 0 ]; do
     --ui-driver-scenarios) run_scenarios=1 ;;
     --dry-run) dry_run=1 ;;
     --timeout) suite_timeout="$2"; shift ;;
+    --max-flaky) max_flaky="$2"; shift ;;
     -h|--help) sed -n '2,/^set /{ /^set /!p; }' "$0"; exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *) base_ref="$1" ;;
@@ -145,6 +154,16 @@ echo "nextest packages: ${non_ui_packages[*]:-<none>}   ui suite: $run_ui   mast
 [ "$dry_run" = 1 ] && exit 0
 
 status=0; build_pid=""
+flaky_helper="$(dirname "$0")/release_flaky.py"
+flaky_list="$(mktemp "${TMPDIR:-/tmp}/release-flaky.XXXXXX")"
+nextest_junit="$PWD/target/nextest/release/junit.xml"
+# A libtest suite with in-place retries of failed tests (see release_flaky.py libtest).
+# Usage: libtest_retry SUITE CARGO_ARGS... -- LIBTEST_ARGS...
+libtest_retry() {
+  local suite="$1"; shift
+  python3 -I "$flaky_helper" libtest "$flaky_list" "$suite" 2 -- \
+    perl -e 'alarm shift; exec @ARGV' "$suite_timeout" "$@"
+}
 if [ "$run_build" = 1 ]; then
   ( MAST_USAGE_BUILD_REVISION="$(sh scripts/build-revision.sh)" \
       CARGO_TARGET_DIR="$PWD/target/release-build" cargo build --profile installed -p mast \
@@ -154,6 +173,7 @@ if [ "$run_build" = 1 ]; then
 fi
 
 run_step "Release selector regression" with_time_limit bash scripts/tests/test-release-selection.sh || status=1
+run_step "Release flaky handling" with_time_limit bash scripts/tests/test-release-flaky.sh || status=1
 run_step "UI preview server protocol" with_time_limit python3 -B scripts/tests/test-ui-preview-server.py || status=1
 run_step "UI flow wrapper" with_time_limit python3 -B scripts/tests/test-ui-flow.py || status=1
 
@@ -165,24 +185,31 @@ compile_and_test() {
 }
 if [ ${#non_ui_packages[@]} -gt 0 ]; then
   command -v cargo-nextest >/dev/null || { echo "cargo-nextest missing: cargo install cargo-nextest --locked" >&2; exit 3; }
+  # The JUnit report lists the tests nextest retried; drop any left from an earlier run first.
+  rm -f "$nextest_junit"
   compile_and_test "Nextest release" cargo nextest run --profile release "${non_ui_packages[@]}" || status=1
+  python3 -I "$flaky_helper" junit "$nextest_junit" "$flaky_list" || status=1
   if [ "$run_quarantine" = 1 ]; then
     compile_and_test "Nextest quarantine" cargo nextest run --profile quarantine --no-tests=pass "${non_ui_packages[@]}" ||
       echo "quarantine: some tests failed (not fatal)"
   fi
 fi
 if [ "$run_mast" = 1 ]; then
-  compile_and_test "Mast unit and first-run" cargo test -p mast --bin mast --test first_run || status=1
+  if run_step "Mast unit and first-run compile" with_time_limit cargo test -p mast --bin mast --test first_run --no-run; then
+    run_step "Mast unit and first-run test" libtest_retry mast cargo test -p mast --bin mast --test first_run -- || status=1
+  else
+    status=1
+  fi
 fi
 if [ "$run_ui" = 1 ]; then
   if run_step "Mast UI compile" with_time_limit cargo test -p mast-ui --lib --no-run; then
-    run_step "Mast UI test" with_time_limit cargo test -p mast-ui --lib -- --test-threads=1 || status=1
+    run_step "Mast UI test" libtest_retry mast-ui cargo test -p mast-ui --lib -- --test-threads=1 || status=1
   else
     status=1
   fi
   if run_step "UI preview provenance compile" with_time_limit cargo test -p mast-ui --features snapshot --test ui_preview --no-run; then
-    run_step "UI preview provenance test" with_time_limit cargo test -p mast-ui --features snapshot --test ui_preview \
-      provenance:: -- --test-threads=1 || status=1
+    run_step "UI preview provenance test" libtest_retry mast-ui-preview cargo test -p mast-ui --features snapshot \
+      --test ui_preview -- provenance:: --test-threads=1 || status=1
   else
     status=1
   fi
@@ -199,6 +226,9 @@ if [ -n "$build_pid" ]; then
     echo "installed build FAILED, see target/release-build.log" >&2; status=1
   fi
 fi
+# Flaky tests: listed whatever the result; too many fails the run before the stamp.
+python3 -I "$flaky_helper" report "$flaky_list" "$max_flaky" || status=1
+flaky_json="$(python3 -I "$flaky_helper" json "$flaky_list")"
 # The clean check builds and inspects the installed binary before any stamp is written.
 if [ "$status" = 0 ]; then
   run_step "Installed build containment" scripts/check-installed-clean.sh || status=1
@@ -211,7 +241,8 @@ if [ $status = 0 ]; then
   budget_test() {
     with_time_limit "$@" 2>&1 | tee -a "$budget_log"
   }
-  engine_budget=(cargo nextest run --profile release -p mast-engine --test engine -E 'test(/^idle_spawn_budget::/)' --no-capture)
+  # --retries 0: a budget test that passes only on retry is a budget failure.
+  engine_budget=(cargo nextest run --profile release --retries 0 -p mast-engine --test engine -E 'test(/^idle_spawn_budget::/)' --no-capture)
   if run_step "Engine budget compile" with_time_limit "${engine_budget[@]}" --no-run; then
     run_step "Engine idle budget test" budget_test "${engine_budget[@]}" || status=1
   else
@@ -245,8 +276,9 @@ fi
 if [ $status = 0 ]; then
   echo "RESULT: pass"
   run_step "Write release gate stamp" python3 -I "$(dirname "$0")/perf-gate.py" write --section release_tests --json \
-    "$(python3 -I -c 'import json,sys; print(json.dumps({"result":"pass","selection":sys.argv[1],"base":sys.argv[3],"budget_tests":json.loads(sys.argv[2])}))' "${selection:-none} (base $base_ref)" "$budget_json" "$base_sha")" || true
+    "$(python3 -I -c 'import json,sys; print(json.dumps({"result":"pass","selection":sys.argv[1],"base":sys.argv[3],"budget_tests":json.loads(sys.argv[2]),"flaky_tests":json.loads(sys.argv[4])}))' "${selection:-none} (base $base_ref)" "$budget_json" "$base_sha" "$flaky_json")" || true
 else
   echo "RESULT: FAIL"
 fi
+rm -f "$flaky_list"
 exit $status

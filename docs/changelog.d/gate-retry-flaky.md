@@ -1,0 +1,4 @@
+- Releases: one flaky test no longer throws away a whole release gate run.
+  - nextest's `release` profile retries a failed test up to twice in place. The `mast` and `mast-ui` libtest suites rerun each failed test alone, up to twice. Budget tests are never retried.
+  - Every test that failed and then passed is listed in a `FLAKY:` section and recorded in the perf-gate stamp (`flaky_tests`, `flaky_count`). `perf-gate.py check` and `land-main.sh` print them.
+  - A test that fails every attempt still fails the run, and so does a run with more than 3 flaky tests (`--max-flaky N`).

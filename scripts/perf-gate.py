@@ -11,7 +11,7 @@ Users: install-macos-app.sh (full gate), install-linux-app.sh and land-main.sh (
 
 A stamp is target/perf-gate/<commit>.json:
   {"commit", "time", "release_tests": "pass", "release_selection", "release_base", "host",
-   "budget_tests": [...],
+   "budget_tests": [...], "flaky_tests": [{"suite", "name", "attempts"}...], "flaky_count",
    "soak": {"pass": true, "mode": "real", "candidate_sha256", cpu_pct, steady_cpu_pct,
             "rss_mb", "git_spawns_per_min", "baseline": {...}}}
 
@@ -26,6 +26,10 @@ change since REF: its recorded base commit must be an ancestor of REF, or it sel
 `fetch HOST` copies release-test stamps written on the desktop build slots
 (~/Work/mast-wt-build-*/target/perf-gate/*.json on HOST, over `ssh -o BatchMode=yes`) into the local
 stamp directory.
+
+flaky_tests lists the tests that failed and then passed on retry in the release run (the run's
+FLAKY: section). They do not refuse the gate (the run already failed if there were too many), but
+`check` prints them so land-main.sh and install logs keep them.
 Exit: 0 ok, 1 gate not satisfied (reasons printed), 2 usage/environment error, 3 write skipped
 (dirty tree: a stamp for HEAD would not describe the tested code).
 """
@@ -53,7 +57,8 @@ OVERRIDES = os.environ.get("MAST_PERF_GATE_OVERRIDES_FILE") or os.path.join(
     ROOT, "docs", "internal", "perf-gate-overrides.md")
 TEST_ONLY = ("docs/**", "CHANGELOG.md", "crates/*/tests/**", "scripts/tests/**")
 VERSION_FILES = ("Cargo.toml", "crates/*/Cargo.toml", "Cargo.lock")
-RELEASE_FIELDS = ("release_tests", "release_selection", "release_base", "budget_tests", "host")
+RELEASE_FIELDS = ("release_tests", "release_selection", "release_base", "budget_tests", "host",
+                  "flaky_tests", "flaky_count")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 # Dot-prefixed so `check` (which lists *.json) never reads it.
 LOCK_NAME = ".perf-gate.lock"
@@ -232,12 +237,27 @@ def cmd_write(args):
             stamp["release_selection"] = value.get("selection")
             stamp["release_base"] = value.get("base")
             stamp["budget_tests"] = value.get("budget_tests", [])
+            stamp["flaky_tests"] = value.get("flaky_tests", [])
+            stamp["flaky_count"] = len(stamp["flaky_tests"])
             stamp["host"] = platform.system()
         else:
             stamp["soak"] = value
         write_stamp(commit, stamp)
     print(f"perf-gate: stamped {commit[:9]} ({args.section})")
+    if args.section == "release_tests":
+        print_flaky(stamp)
     return 0
+
+
+def print_flaky(stamp):
+    """Name the tests that passed only on retry in the release run, if any."""
+    flaky = stamp.get("flaky_tests") or []
+    if not flaky:
+        return
+    print(f"perf-gate: {len(flaky)} flaky test(s) passed on retry in the release run "
+          f"of {str(stamp.get('commit', ''))[:9]}:")
+    for t in flaky:
+        print(f"perf-gate:   FLAKY [{t.get('suite')}] {t.get('name')} (attempt {t.get('attempts')})")
 
 
 def cmd_check(args):
@@ -261,6 +281,7 @@ def cmd_check(args):
         missing = bad(stamp)
         if not missing:
             print(f"perf-gate: ok ({what}; stamp for {label})")
+            print_flaky(stamp)
             return 0
         report = [f"stamp for {label}:"] + ["  - " + m for m in missing]
     else:
@@ -284,6 +305,7 @@ def cmd_check(args):
         if not rest:
             print(f"perf-gate: ok ({what}; stamp for {sha[:9]}; {len(paths)} file(s) since are "
                   "docs/tests only or the version bump)")
+            print_flaky(load(sha))
             return 0
         report.append(f"earlier stamp {sha[:9]} is stale: {len(rest)} file(s) changed since, e.g. {rest[0]}")
     print("perf-gate: REFUSED. Missing:\n" + "\n".join(report), file=sys.stderr)

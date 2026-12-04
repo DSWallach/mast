@@ -41,7 +41,7 @@ build); the binary is `target/release-build/installed/zeron`. Install from there
 | Profile | Use | Behaviour |
 | --- | --- | --- |
 | `default` | local development | everything runs |
-| `release` | release gate | quarantined tests excluded; any failure is new |
+| `release` | release gate | quarantined tests excluded; failures retried twice, flaky passes reported; a failure on every attempt is new |
 | `quarantine` | tracking the known-bad set | only quarantined tests, 2 threads; failures expected |
 
 `cargo nextest run --profile release -p mast-engine` (add `-p` per crate, or
@@ -85,6 +85,28 @@ named filter sets; edit both. When a quarantined test is fixed, delete it from b
 When a new test fails in the `release` profile, it is a regression (or a new flake:
 re-run it alone with `cargo nextest run -p <crate> <name>`; if it passes alone under
 load only, add it to the quarantine and to HANDOFF).
+
+### Flaky tests: retried in place, never hidden
+
+One load flake used to throw away a whole ~25 minute gate run. Now the release gate retries in place:
+
+- **nextest** (`retries = 2` in `profile.release`, no delay or backoff): a failed test runs up to twice
+  more. Each attempt still has the 3 minute `slow-timeout`, so a real hang costs at most 9 minutes and
+  still fails. The JUnit report (`target/nextest/release/junit.xml`) marks a test that passed on a retry
+  with `<flakyFailure>`.
+- **libtest suites** (`mast`, `mast-ui`, UI preview provenance) cannot retry one test inside a
+  `cargo test` run. `scripts/release_flaky.py libtest` runs the suite as before; when it fails, it reruns
+  each failed test alone (`-- --exact NAME --test-threads=1`, a fresh process) up to twice more. A
+  rerun counts as a pass only when it prints `test NAME ... ok`. A crash or build error with no failed
+  test names is not retried. A test that fails only after other tests ran in the same process shows up
+  as flaky, which is what it is.
+- **Budget tests are not retried** (`--retries 0`): a budget that passes only on retry is a failure.
+
+Every flaky pass is listed in the run's `FLAKY:` section and recorded in the perf-gate stamp
+(`flaky_tests`, `flaky_count`); `perf-gate.py check` (and so `land-main.sh`) prints them. A test that
+fails every attempt fails the run. More than 3 flaky tests in one run (`--max-flaky N` to change) also
+fails it: one or two are the known load flakes, but more points at an overloaded host or a systemic
+break, and a pass would hide it. File every flaky test (report_friction) so it gets fixed or quarantined.
 
 ### Terminal-heavy tests
 

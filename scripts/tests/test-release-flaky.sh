@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# Flaky-test handling in the release gate (scripts/release_flaky.py, scripts/run_release_tests.sh,
+# scripts/perf-gate.py): a test that passes on retry is reported (FLAKY:) and recorded in the stamp;
+# a test that fails every attempt, or too many flaky tests, still fails the run. No real cargo: the
+# end-to-end runs use a mock cargo in a throwaway repo.
+set -uo pipefail
+scripts="$(cd "$(dirname "$0")/.." && pwd)"
+helper="$scripts/release_flaky.py"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/release-flaky-test.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+fails=0
+ok() { echo "ok: $1"; }
+bad() { echo "FAIL: $1"; fails=$((fails + 1)); }
+has() { grep -Fq -- "$2" <<<"$1" && ok "$3" || { bad "$3 (output lacks '$2')"; printf '%s\n' "$1" | tail -40; }; }
+lacks() { grep -Fq -- "$2" <<<"$1" && { bad "$3 (output has '$2')"; printf '%s\n' "$1" | tail -40; } || ok "$3"; }
+H() { python3 -I "$helper" "$@"; }
+
+# --- nextest JUnit: flaky pass, hard failure after retries, plain pass.
+cat > "$tmp/junit.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="3" failures="1" errors="0">
+  <testsuite name="mast-mcp::peer" tests="3" failures="1" errors="0">
+    <testcase name="peer_worker_handoff_lease" classname="mast-mcp::peer" time="1.0">
+      <flakyFailure type="test failure with exit code 101" timestamp="t" time="0.5"><system-err>operationConflict</system-err></flakyFailure>
+    </testcase>
+    <testcase name="always_broken" classname="mast-mcp::peer" time="1.0">
+      <failure type="test failure with exit code 101"/>
+      <rerunFailure type="test failure with exit code 101"/>
+      <rerunFailure type="test failure with exit code 101"/>
+    </testcase>
+    <testcase name="steady" classname="mast-mcp::peer" time="1.0"/>
+    <testcase name="timed_out_then_passed" classname="mast-engine::engine" time="1.0">
+      <flakyError type="test timeout"/>
+      <flakyFailure type="test failure"/>
+    </testcase>
+  </testsuite>
+</testsuites>
+XML
+H junit "$tmp/junit.xml" "$tmp/list1"
+out="$(H json "$tmp/list1")"
+python3 -I -c 'import json,sys
+got = json.loads(sys.argv[1])
+assert got == [
+  {"suite": "nextest", "name": "mast-mcp::peer peer_worker_handoff_lease", "attempts": 2},
+  {"suite": "nextest", "name": "mast-engine::engine timed_out_then_passed", "attempts": 3},
+], got' "$out" && ok "junit: flaky passes listed with attempts; hard failure and plain pass are not" || bad "junit parse: $out"
+H junit "$tmp/missing.xml" "$tmp/list1" 2>/dev/null && ok "junit: a missing report records nothing" || bad "junit: missing report"
+
+# --- report and the flaky cap.
+out="$(H report "$tmp/list1" 3 2>&1)"; code=$?
+[ $code = 0 ] && ok "report: 2 flaky within the limit passes" || bad "report exit $code"
+has "$out" "FLAKY: 2 test(s) failed and then passed on retry" "report: count line"
+has "$out" "FLAKY:   [nextest] mast-mcp::peer peer_worker_handoff_lease (passed on attempt 2)" "report: names each test"
+out="$(H report "$tmp/list1" 1 2>&1)"; code=$?
+[ $code = 1 ] && ok "report: more flaky tests than the limit fails" || bad "report over limit exit $code"
+has "$out" "more than the limit of 1" "report: says why it failed"
+out="$(H report "$tmp/none" 3 2>&1)"
+has "$out" "FLAKY: 0 test(s)" "report: an empty run says so"
+
+# --- libtest retries with a fake test command. MODE: pass | flaky | hard | crash | nomatch.
+cat > "$tmp/faketest" <<'SH'
+#!/usr/bin/env bash
+# faketest MODE -- [libtest args]; a retry is "-- ... --exact NAME".
+mode="$1"; shift; shift
+case " $* " in *" --exact "*)
+  all="$*"; name="${all##* --exact }"; name="${name%% *}"
+  echo "running 1 test"
+  case "$mode" in
+    flaky) echo "test $name ... ok"; exit 0 ;;
+    nomatch) echo "running 0 tests"; exit 0 ;;
+    *) echo "test $name ... FAILED"; echo; echo "failures:"; echo "    $name"; echo; echo "test result: FAILED"; exit 101 ;;
+  esac ;;
+esac
+case "$mode" in
+  pass) echo "test a::one ... ok"; echo "test result: ok"; exit 0 ;;
+  crash) echo "error: process didn't exit successfully (signal: 6, SIGABRT)"; exit 101 ;;
+  *) printf 'test a::one ... ok\ntest a::two ... FAILED\n\nfailures:\n\n---- a::two stdout ----\npanicked\n\nfailures:\n    a::two\n\ntest result: FAILED. 1 passed; 1 failed\n'; exit 101 ;;
+esac
+SH
+chmod +x "$tmp/faketest"
+L() { local mode="$1" list="$2"; H libtest "$list" ui 2 -- "$tmp/faketest" "$mode" -- --test-threads=1; }
+out="$(L pass "$tmp/lp" 2>&1)" && ok "libtest: a clean run passes" || bad "libtest clean"
+[ ! -s "$tmp/lp" ] && ok "libtest: a clean run records nothing" || bad "libtest clean recorded"
+out="$(L flaky "$tmp/lf" 2>&1)" && ok "libtest: a test that passes on retry passes the step" || bad "libtest flaky: $out"
+has "$out" "ui: FLAKY a::two passed on attempt 2" "libtest: the flaky pass is printed"
+has "$(H json "$tmp/lf")" '"name": "a::two"' "libtest: the flaky pass is recorded"
+out="$(L hard "$tmp/lh" 2>&1)"; code=$?
+[ $code = 101 ] && ok "libtest: a test failing every attempt fails the step" || bad "libtest hard exit $code"
+has "$out" "RETRY 2/2 a::two" "libtest: retried twice before giving up"
+has "$out" "failed on every attempt: a::two" "libtest: names the hard failure"
+[ ! -s "$tmp/lh" ] && ok "libtest: a hard failure is not recorded as flaky" || bad "libtest hard recorded"
+out="$(L crash "$tmp/lc" 2>&1)"; code=$?
+[ $code = 101 ] && ok "libtest: a crash with no test names fails without retries" || bad "libtest crash exit $code"
+lacks "$out" "RETRY" "libtest: nothing retried after a crash"
+out="$(L nomatch "$tmp/ln" 2>&1)"; code=$?
+[ $code = 101 ] && ok "libtest: a retry that runs no test is not a pass" || bad "libtest nomatch exit $code"
+
+# --- End to end: run_release_tests.sh --all in a throwaway repo with a mock cargo.
+repo="$tmp/repo"; mkdir -p "$repo/scripts/tests" "$repo/crates/core" "$repo/bin"
+cp "$scripts/run_release_tests.sh" "$scripts/release_flaky.py" "$scripts/perf-gate.py" "$repo/scripts/"
+for s in test-release-selection.sh test-release-flaky.sh; do printf '#!/bin/sh\nexit 0\n' > "$repo/scripts/tests/$s"; done
+for s in test-ui-preview-server.py test-ui-flow.py; do echo 'pass' > "$repo/scripts/tests/$s"; done
+printf '#!/bin/sh\necho containment ok\n' > "$repo/scripts/check-installed-clean.sh"
+chmod +x "$repo/scripts/"*.sh "$repo/scripts/tests/"*.sh
+cat > "$repo/bin/cargo" <<'SH'
+#!/usr/bin/env bash
+# Mock cargo. MOCK_NEXTEST: pass | flaky | hard | many.  MOCK_UI: pass | flaky | hard.
+args=" $* "
+case "$args" in *" metadata "*)
+  printf '{"workspace_root":"%s","target_directory":"%s/target","packages":[
+    {"id":"core","name":"core","manifest_path":"%s/crates/core/Cargo.toml","dependencies":[]},
+    {"id":"mast","name":"mast","manifest_path":"%s/crates/mast/Cargo.toml","dependencies":[]},
+    {"id":"mast-ui","name":"mast-ui","manifest_path":"%s/crates/mast-ui/Cargo.toml","dependencies":[]}]}\n' \
+    "$PWD" "$PWD" "$PWD" "$PWD" "$PWD"; exit 0 ;;
+esac
+case "$args" in *" --no-run "*) exit 0 ;; esac
+case "$args" in *idle_spawn_budget*)
+  case "$args" in *" --retries 0 "*) ;; *) echo "budget run without --retries 0"; exit 1 ;; esac
+  echo "idle budget: 3 git spawns in 60 s, budget 10"; exit 0 ;;
+esac
+case "$args" in *" change_request_retries_stay_within_a_budget "*|*" the_index_is_built_once_per_snapshot "*)
+  name="$(printf '%s\n' $args | grep -E 'budget|snapshot' | head -1)"
+  echo "test ui::$name ... ok"; exit 0 ;;
+esac
+junit() { # junit <testcase elements...>
+  mkdir -p target/nextest/release
+  { echo '<testsuites><testsuite name="core">'; printf '%s\n' "$@"; echo '</testsuite></testsuites>'; } > target/nextest/release/junit.xml
+}
+flaky_case() { echo "<testcase name=\"$1\" classname=\"core::t\"><flakyFailure type=\"x\"/></testcase>"; }
+case "$args" in *" nextest run "*)
+  case "${MOCK_NEXTEST:-pass}" in
+    pass) junit '<testcase name="steady" classname="core::t"/>'; exit 0 ;;
+    flaky) junit "$(flaky_case lease_conflict)"; echo "TRY 2 PASS core::t lease_conflict"; exit 0 ;;
+    many) junit "$(flaky_case f1)" "$(flaky_case f2)" "$(flaky_case f3)" "$(flaky_case f4)"; exit 0 ;;
+    hard) junit '<testcase name="broken" classname="core::t"><failure type="x"/><rerunFailure type="x"/><rerunFailure type="x"/></testcase>'; exit 100 ;;
+  esac ;;
+esac
+case "$args" in *" -p mast-ui --lib "*)
+  case "$args" in *" --exact "*)
+    name="${args##* --exact }"; name="${name%% *}"
+    if [ "${MOCK_UI:-pass}" = flaky ]; then echo "test $name ... ok"; exit 0; fi
+    printf 'test %s ... FAILED\n\nfailures:\n    %s\n\ntest result: FAILED\n' "$name" "$name"; exit 101 ;;
+  esac
+  if [ "${MOCK_UI:-pass}" = pass ]; then echo "test ui::a ... ok"; exit 0; fi
+  printf 'test ui::a ... FAILED\n\nfailures:\n    ui::a\n\ntest result: FAILED. 0 passed; 1 failed\n'; exit 101 ;;
+esac
+echo "test result: ok. 1 passed"; exit 0
+SH
+printf '#!/bin/sh\nexit 0\n' > "$repo/bin/cargo-nextest"
+chmod +x "$repo/bin/cargo" "$repo/bin/cargo-nextest"
+printf 'target/\nbin/\n' > "$repo/.gitignore"
+touch "$repo/crates/core/lib.rs"
+git -C "$repo" init -q -b main && git -C "$repo" add -A &&
+  git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -qm base
+stamp="$repo/target/perf-gate/$(git -C "$repo" rev-parse HEAD).json"
+gate() { # gate NEXTEST_MODE UI_MODE [args]
+  local n="$1" u="$2"; shift 2
+  rm -rf "$repo/target"
+  (cd "$repo" && PATH="$repo/bin:$PATH" MOCK_NEXTEST="$n" MOCK_UI="$u" bash scripts/run_release_tests.sh --all "$@" HEAD 2>&1)
+}
+stamp_has() { python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1])); assert eval(sys.argv[2]), s' "$stamp" "$1" 2>/dev/null; }
+
+out="$(gate pass pass)"; code=$?
+[ $code = 0 ] && ok "gate: a clean run passes" || { bad "gate clean exit $code"; printf '%s\n' "$out" | tail -30; }
+has "$out" "FLAKY: 0 test(s)" "gate: a clean run prints an empty FLAKY: section"
+stamp_has 's["flaky_tests"] == [] and s["flaky_count"] == 0' && ok "gate: a clean stamp records 0 flaky" || bad "gate clean stamp"
+
+out="$(gate flaky flaky)"; code=$?
+[ $code = 0 ] && ok "gate: nextest and mast-ui flaky passes do not fail the run" || { bad "gate flaky exit $code"; printf '%s\n' "$out" | tail -30; }
+has "$out" "FLAKY: 2 test(s) failed and then passed on retry" "gate: FLAKY: counts both suites"
+has "$out" "FLAKY:   [nextest] core::t lease_conflict (passed on attempt 2)" "gate: lists the nextest flaky test"
+has "$out" "FLAKY:   [mast-ui] ui::a (passed on attempt 2)" "gate: lists the mast-ui flaky test"
+has "$out" "RESULT: pass" "gate: flaky run passes"
+stamp_has 's["flaky_count"] == 2 and {t["suite"] for t in s["flaky_tests"]} == {"nextest", "mast-ui"}' &&
+  ok "gate: the stamp records the flaky list and count" || bad "gate flaky stamp: $(cat "$stamp" 2>/dev/null)"
+out="$(cd "$repo" && python3 -I scripts/perf-gate.py check --release-only 2>&1)"; code=$?
+[ $code = 0 ] && ok "perf-gate check: a stamp with flaky passes still satisfies the gate" || bad "check exit $code: $out"
+has "$out" "2 flaky test(s) passed on retry" "perf-gate check: prints the flaky count for land-main"
+has "$out" "FLAKY [nextest] core::t lease_conflict (attempt 2)" "perf-gate check: names the flaky tests"
+
+out="$(gate hard pass)"; code=$?
+[ $code = 1 ] && ok "gate: a nextest test failing every attempt fails the run" || bad "gate hard exit $code"
+has "$out" "RESULT: FAIL" "gate: hard nextest failure prints RESULT: FAIL"
+[ ! -e "$stamp" ] && ok "gate: no stamp after a hard failure" || bad "gate hard wrote a stamp"
+
+out="$(gate pass hard)"; code=$?
+[ $code = 1 ] && ok "gate: a mast-ui test failing every attempt fails the run" || bad "gate ui hard exit $code"
+has "$out" "mast-ui: failed on every attempt: ui::a" "gate: names the mast-ui hard failure"
+[ ! -e "$stamp" ] && ok "gate: no stamp after a mast-ui hard failure" || bad "gate ui hard wrote a stamp"
+
+out="$(gate many pass)"; code=$?
+[ $code = 1 ] && ok "gate: 4 flaky tests (over the default limit of 3) fail the run" || bad "gate many exit $code"
+has "$out" "more than the limit of 3" "gate: says the flaky limit failed it"
+[ ! -e "$stamp" ] && ok "gate: no stamp when there are too many flaky tests" || bad "gate many wrote a stamp"
+out="$(gate many pass --max-flaky 4)"; code=$?
+[ $code = 0 ] && ok "gate: --max-flaky raises the limit" || bad "gate --max-flaky exit $code"
+
+[ "$fails" = 0 ] && echo "release flaky tests passed" || { echo "$fails release flaky test(s) failed"; exit 1; }
