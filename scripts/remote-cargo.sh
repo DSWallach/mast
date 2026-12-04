@@ -157,6 +157,29 @@ guard_release() {
     gl=$(cat "$1" 2>/dev/null || true)
     case $gl in ("remote-cargo $2 "*) rm -f "$1" ;; esac
 }
+physical() {
+    if [ -d "$1" ]; then (cd "$1" && pwd -P); else
+        up=$(cd "$(dirname "$1")" 2>/dev/null && pwd -P) || return 0
+        printf '%s/%s\n' "$up" "$(basename "$1")"
+    fi
+}
+# dir_lock <dir>: take the lock of one slot checkout directory on descriptor 4, keyed by its physical
+# path, so two slot names (or two hosts' profiles) that point at the same directory cannot check it out
+# or start in it at the same time. The slot lock is per slot NAME; this one is per directory. Take it
+# after the slot lock (always in that order). Its git commands keep it, like the slot lock.
+dir_lock() {
+    dl=$(physical "$1"); [ -n "$dl" ] || dl=$1
+    dlf=${REMOTE_CARGO_DIR_LOCK_PREFIX:-/tmp/remote-cargo-dir-}$(printf %s "$dl" | cksum | cut -d" " -f1).lock
+    exec 4> "$dlf" && flock -w "${REMOTE_CARGO_DIR_LOCK_WAIT:-20}" 4
+}
+# head_check <repo> <dir> <sha>: succeed when the checkout's HEAD is the full commit <sha> names; else
+# print "slot checkout not at requested sha (want X, have Y)" and fail.
+head_check() {
+    hw=$(git -C "$1" rev-parse --verify -q "$3^{commit}" 2>/dev/null) || hw=$3
+    hh=$(git -C "$2" rev-parse HEAD 2>/dev/null) || hh=unknown
+    [ "$hw" = "$hh" ] && return 0
+    echo "slot checkout $2 not at requested sha (want $hw, have $hh)"; return 1
+}
 # checkout_log <fields>: one attribution line per slot checkout move, for tracing who moved what when.
 checkout_log() {
     echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "${REMOTE_CARGO_CHECKOUT_LOG:-$HOME/Work/mast-slot-checkouts.log}" 2>/dev/null || true
@@ -246,12 +269,6 @@ fsinfo() {
     df -Pk "$fp" 2>/dev/null | awk -v d="$fdev" 'NR == 2 && $4 ~ /^[0-9]+$/ { print d, $4, $6 }'
 }
 # physical <path>: the physical path of a directory, or of its parent when it does not exist yet.
-physical() {
-    if [ -d "$1" ]; then (cd "$1" && pwd -P); else
-        up=$(cd "$(dirname "$1")" 2>/dev/null && pwd -P) || return 0
-        printf '%s/%s\n' "$up" "$(basename "$1")"
-    fi
-}
 if [ -e "$f.log" ] || [ -e "$f.exit" ] || [ -e "$f.claim" ]; then echo "name in use: $name"; exit 1; fi
 (set -C; echo $$ > "$f.pid") 2>/dev/null || { echo "name in use: $name"; exit 1; }
 for helper in flock setsid nohup sh mv; do
@@ -361,6 +378,9 @@ exec 9> "${pfx}$slot.lock"
 if ! flock -w 10 9; then echo "slot $slot lock timeout"; rm -f "$f.pid"; exit 1; fi
 old=$(cat "$slotf" 2>/dev/null || true)
 if busy "$old"; then echo "slot $slot busy: $old"; rm -f "$f.pid"; exit 1; fi
+# Held until the runner has published its pid and start time, so no other slot name can check this
+# directory out, or clear its guard as stale, between this checkout and the job owning the guard.
+if ! dir_lock "$dir"; then echo "slot $slot lock timeout: another slot name is starting in $dir"; rm -f "$f.pid"; exit 1; fi
 # A fence that arrived while this launcher waited: do not touch the slot.
 [ ! -e "$f.claim" ] || fail "refused: the start of $name was fenced off"
 if [ "$sha" != - ]; then
@@ -387,13 +407,20 @@ if gtry=$(guard_file "$dir"); then
         || fail "refused: could not take the checkout guard $gtry (a git operation started in $dir)"
     guardf=$gtry
 fi
+# With the guard held, the checkout must still be the commit asked for: anything else would build
+# the wrong tree under a receipt that looks right.
+want=
+if [ "$sha" != - ]; then
+    msg=$(head_check "$HOME/$repo" "$dir" "$sha") || fail "infrastructure slot-checkout-mismatch: $msg"
+    want=$(git -C "$dir" rev-parse HEAD)
+fi
 echo "$owner" > "$f.owner"
 echo "$name" > "$slotf"
 if [ "$mode" = quiet ]; then echo "$name quiet" > "$quietlock.holder"; fi
 exec 9>&- 7>&-
 setsid nohup sh -c '
-name=$1 slot=$2 dir=$3 mode=$4 guardf=$5
-shift 5
+name=$1 slot=$2 dir=$3 mode=$4 guardf=$5 want=$6
+shift 6
 f=/tmp/$name
 # Claim the job. The launcher claims it as abandoned when this runner is too late, so a late
 # runner exits here instead of running a job nobody waits for.
@@ -406,6 +433,11 @@ wrapper_path=$PATH
 # runs (a checkout, reset or update-ref, even back to the same commit) invalidates it: a watcher looks
 # every REMOTE_CARGO_WATCH_SECS (15) and stops the job, and the runner looks once more at the end.
 head0=$(git -C "$dir" rev-parse HEAD 2>/dev/null) || head0=
+# The launcher checked HEAD against the requested commit under the guard; a move since then counts.
+[ -z "$want" ] || [ -z "$head0" ] || head0=$want
+# Untracked files present at the start (git clean -fd removes them without touching the index or the
+# guard). The end check reports any that are gone; ignored files such as build output are not listed.
+[ -z "$head0" ] || git -C "$dir" ls-files --others --exclude-standard > "$f.untracked" 2>/dev/null || :
 rlog=$(git -C "$dir" rev-parse --path-format=absolute --git-path logs/HEAD 2>/dev/null) || rlog=
 last0=$(tail -n 1 "$rlog" 2>/dev/null) || last0=
 moved() {
@@ -420,10 +452,34 @@ moved() {
         if [ -n "$last0" ]; then awk -v l="$last0" "f { print } \$0 == l { f = 1 }" "$rlog"; else cat "$rlog"; fi
     } > "$f.moved.tmp" 2>/dev/null && mv "$f.moved.tmp" "$f.moved"
 }
+# cleaned: the end check for untracked files removed while the job ran (git clean and the like).
+cleaned() {
+    [ -n "$head0" ] && [ ! -e "$f.moved" ] && [ -s "$f.untracked" ] || return 1
+    gone=$(cd "$dir" 2>/dev/null && while IFS= read -r p; do [ -e "$p" ] || [ -L "$p" ] || echo "$p"; done < "$f.untracked")
+    [ -n "$gone" ] || return 1
+    {
+        echo "slot checkout changed mid-job (was $head0, now untracked files removed: $(printf "%s\n" "$gone" | grep -c .)) in $dir; the result is invalid"
+        echo "untracked files present at the start and gone at the end (git clean or another tool):"
+        printf "%s\n" "$gone" | head -n 20
+    } > "$f.moved.tmp" 2>/dev/null && mv "$f.moved.tmp" "$f.moved"
+}
+# rstart <pid>: a process start time, to tell this runner from a later process with its pid.
+rstart() {
+    if [ -r "/proc/$1/stat" ]; then
+        s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+        rp=")"
+        ( set -- ${s##*"$rp" }; eval "echo \${20}" )
+    else
+        ps -o lstart= -p "$1" 2>/dev/null | tr -s " "
+    fi
+}
 wpid=
 if [ -n "$head0" ]; then
     (
+        rst=$(rstart $$)
         while sleep "${REMOTE_CARGO_WATCH_SECS:-15}"; do
+            # A runner killed with SIGKILL cannot stop this watcher: leave once it is gone.
+            { kill -0 $$ 2>/dev/null && [ "$(rstart $$)" = "$rst" ]; } || exit 0
             if moved; then kill -s TERM -- "-$$" 2>/dev/null; exit 0; fi
         done
     ) 6>&- 8>&- < /dev/null > /dev/null 2>&1 &
@@ -432,7 +488,8 @@ fi
 # Stop the watcher, take the last look, and release the checkout guard of this job.
 finish_checkout() {
     if [ -n "$wpid" ]; then kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null; wpid=; fi
-    moved || true
+    moved || cleaned || true
+    rm -f "$f.untracked"
     if [ -n "$guardf" ] && [ -e "$guardf" ]; then
         case $(cat "$guardf" 2>/dev/null) in ("remote-cargo $name "*) rm -f "$guardf" ;; esac
     fi
@@ -451,7 +508,11 @@ write_done() {
         echo "passed=$(tally passed)"; echo "failed=$(tally failed)"; echo "skipped=$(tally "ignored|skipped")"
         echo "head_start=${head0:-none}"
         if [ -e "$f.moved" ]; then echo "checkout=moved"; echo "cargo_exit=${cargo_rc:-none}"; echo "moved=$(head -n 1 "$f.moved")"
-            by=$(tail -n +3 "$f.moved" | tail -n 1 | cut -f 2-); echo "moved_by=${by:-unknown (no HEAD reflog entry since the start)}"
+            case $(sed -n 2p "$f.moved") in
+            (untracked*) by="untracked files removed (git clean or another tool)" ;;
+            (*) by=$(tail -n +3 "$f.moved" | tail -n 1 | cut -f 2-) ;;
+            esac
+            echo "moved_by=${by:-unknown (no HEAD reflog entry since the start)}"
         elif [ -n "$head0" ]; then echo "checkout=unchanged"; else echo "checkout=unwatched"; fi
     } > "$f.done.tmp" && { ln "$f.done.tmp" "$f.done" 2>/dev/null || true; }
     rm -f "$f.done.tmp"
@@ -509,7 +570,7 @@ run_logged() {
 if ! run_logged "$@" 5>"$f.log"; then
     save_result "infrastructure log"
 fi
-' sh "$name" "$slot" "$dir" "$mode" "$guardf" "$@" > /dev/null 2>&1 < /dev/null &
+' sh "$name" "$slot" "$dir" "$mode" "$guardf" "$want" "$@" 4>&- > /dev/null 2>&1 < /dev/null &
 i=0
 while [ "$(cat "$f.pid")" = "$$" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
 if [ "$(cat "$f.pid")" = "$$" ]; then
@@ -525,6 +586,8 @@ if [ "$(cat "$f.pid")" = "$$" ]; then
     fi
 fi
 starttime "$(cat "$f.pid")" > "$f.start.tmp" && mv "$f.start.tmp" "$f.start"
+# The runner now counts as alive, so its guard is safe from guard_clear: free the directory.
+exec 4>&-
 # The target the runner's cargo uses: the slot env's, else the slot default (as in run_logged).
 if [ -z "${tgt:-}" ]; then
     tgt=$(if [ -f "$HOME/Work/mast-slot-$slot.env" ]; then . "$HOME/Work/mast-slot-$slot.env" >/dev/null 2>&1 || true; else CARGO_TARGET_DIR=$HOME/Work/mast-target-$slot; fi; printf %s "${CARGO_TARGET_DIR-}") || tgt=
@@ -582,7 +645,10 @@ flock -w 10 9 || { echo "refused: slot $slot lock timeout"; exit 1; }
 if [ "$sha" != - ]; then
     old=$(cat "$pfx$slot.job" 2>/dev/null || true)
     if [ -n "$old" ] && [ ! -e "/tmp/$old.exit" ] && alive "$old"; then echo "refused: slot $slot busy: $old"; exit 1; fi
+    # Held through the listing: no start under another slot name can move this directory meanwhile.
+    dir_lock "$dir" || { echo "refused: slot $slot lock timeout: another slot name is starting in $dir"; exit 1; }
     msg=$(slot_checkout "$HOME/$repo" "$dir" "$sha" "$slot" - select) || { echo "refused: ${msg#refused: }"; exit 1; }
+    msg=$(head_check "$HOME/$repo" "$dir" "$sha") || { echo "refused: $msg"; exit 1; }
 fi
 [ -d "$dir" ] || { echo "refused: no such directory on host: $dir"; exit 1; }
 out=$(mktemp "${TMPDIR:-/tmp}/rc-select.XXXXXX") || { echo "infrastructure select"; exit 1; }
@@ -595,6 +661,9 @@ if ! ( cd "$dir" || exit 1
 fi
 n=$(grep -c . "$out" || true)
 rm -f "$out"
+if [ "$sha" != - ]; then
+    msg=$(head_check "$HOME/$repo" "$dir" "$sha") || { echo "refused: the checkout moved during the listing: $msg"; exit 1; }
+fi
 if [ "$n" -eq 0 ]; then echo "refused: the selection lists zero tests"; exit 1; fi
 if [ "$expected" != - ] && [ "$n" != "$expected" ]; then echo "refused: selection lists $n tests, expected $expected"; exit 1; fi
 echo "selected $n"
