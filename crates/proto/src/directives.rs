@@ -29,8 +29,9 @@
 //! ones in force or pending as v2 rows; a legacy `rule` or `preference` in
 //! force then waits for the user's choice ([`DirectiveView::migration_choice`]):
 //! make it an instruction, keep it as an override, or retire it. Until then
-//! an approved one stays in force at approved weight with its lapse
-//! suspended (an item-scoped one still lapses with its item, D-99); an
+//! an approved one stays in force at approved weight (the migration writes
+//! it no lapse, so only a lapse the user set or its item's completion ends
+//! it, D-99); an
 //! agent's or an import's proposal is in force at unapproved weight and
 //! lapses 7 days after it was recorded.
 //!
@@ -733,8 +734,9 @@ pub struct DirectiveView {
     /// Ledger migration (T5, D-98): a legacy `rule` or `preference` in force
     /// that waits for the user's choice (make instruction, keep as override,
     /// or retire). Until then an approved one stays in force at approved
-    /// weight with its lapse suspended (an item-scoped one still lapses with
-    /// its item, D-99); an agent's or an import's proposal is in force at
+    /// weight with no lapse written by the migration (a lapse the user set
+    /// still applies, and an item-scoped one lapses with its item, D-99); an
+    /// agent's or an import's proposal is in force at
     /// unapproved weight and keeps its creation-time lapse. Approve and
     /// Accept all do not answer it, so an approval never starts a 7-day
     /// clock on a legacy kind.
@@ -1129,11 +1131,7 @@ pub fn resolve_directives(
         .iter()
         .map(|record| {
             let (base, auto_confirmed_at) = bases[record.id.as_str()];
-            // T5: an approved migrated legacy rule waits for the user's
-            // migration choice with its lapse suspended; the choice retires
-            // it. An unapproved proposal keeps its creation-time lapse.
-            let suspended = record.is_v2() && record.kind.is_legacy() && base == Base::Approved;
-            let expires_when = if suspended { None } else { effective_expiry(record) };
+            let expires_when = effective_expiry(record);
             // D-99: a ledger-v2 row tied to a work item lapses when the item
             // completes, whatever its other lapse (an override's 24 hours).
             let scope_item_completed = record

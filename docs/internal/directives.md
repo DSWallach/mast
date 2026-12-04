@@ -165,8 +165,8 @@ of force.
 A v2 `rule` or `preference` that is in force reads `migrationChoice: true` and
 `awaitsReview`. An approved one keeps approved weight and has no lapse of its
 own: a Space-root one stays in force until the user chooses, an item-scoped one
-lapses when its item completes (D-99); the resolver ignores a stored
-`expiresWhen` on it until the choice retires it. An agent's or an import's
+lapses when its item completes (D-99). The migration writes it no
+`expiresWhen`; a lapse the user set (an `at`) is honoured. An agent's or an import's
 proposal is in force at unapproved weight and lapses at creation + 7 days if
 the user has not chosen by then. Approving either is refused, so no approval
 ever starts a 7-day clock on a legacy kind. The card

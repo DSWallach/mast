@@ -1751,17 +1751,27 @@ fn the_migration_preview_writes_nothing() {
 }
 
 #[test]
-fn an_approved_legacy_rule_awaiting_the_choice_has_no_lapse() {
-    // Migrated with no lapse, and a stored `at` (an earlier build wrote one)
-    // is ignored while it waits for the choice.
-    let (mut doc, rule) = legacy_rule_doc();
-    assert_eq!(record(&doc, &rule).expires_when, None);
+fn an_approved_legacy_rule_with_no_lapse_stays_in_force_awaiting_the_choice() {
+    let (doc, rule) = legacy_rule_doc();
+    assert_eq!(record(&doc, &rule).expires_when, None, "the migration writes a legacy rule no lapse");
     let far = view_at(&doc, &rule, NOW + 60 * DAY);
-    assert!(far.in_force() && far.approved && far.migration_choice, "{far:?}");
+    assert!(far.in_force() && far.approved && far.migration_choice && far.awaits_review(), "{far:?}");
+}
+
+#[test]
+fn a_legacy_rule_with_a_user_set_lapse_lapses_on_time() {
+    // A rule David gave an end time (D-111 style) before the migration keeps
+    // it: the migration adds none and the resolver honours it.
+    let mut f = legacy_fixture();
     let set = BTreeMap::from([("expiresWhen".to_owned(), json!({"kind": "at", "at": NOW + DAY}))]);
-    doc.commit(vec![Planned::update(KIND_DIRECTIVES, &rule, set)], &[]).unwrap();
-    assert!(matches!(record(&doc, &rule).expires_when, Some(DirectiveExpiry::At { .. })));
-    let late = view_at(&doc, &rule, NOW + 2 * DAY);
-    assert!(late.in_force() && late.migration_choice && late.awaits_review(), "{late:?}");
-    assert_eq!(late.expires_when, None);
+    f.doc.commit(vec![Planned::update(KIND_DIRECTIVES, &f.rule, set)], &[]).unwrap();
+    f.doc.upsert_device(&peer("dev-b", "desktop", Some(DAY), true)).unwrap();
+    f.doc.migrate_directive_ledger(SPACE, NOW).unwrap();
+    assert!(record(&f.doc, &f.rule).is_v2());
+    assert_eq!(record(&f.doc, &f.rule).expires_when, Some(DirectiveExpiry::At { at: NOW + DAY }));
+    let before = view_at(&f.doc, &f.rule, NOW + DAY - 1);
+    assert!(before.in_force() && before.migration_choice, "{before:?}");
+    let after = view_at(&f.doc, &f.rule, NOW + DAY);
+    assert!(matches!(after.status, DirectiveStatus::Expired { .. }), "{after:?}");
+    assert!(!after.migration_choice);
 }
