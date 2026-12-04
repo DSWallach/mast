@@ -76,23 +76,31 @@ pub mod limits {
     pub const MAX_HOOK_MATCHER_CHARS: usize = 256;
     /// Hook command, in Unicode scalar values.
     pub const MAX_HOOK_COMMAND_CHARS: usize = 4_000;
+    /// Hook command, in UTF-16 units after JSON escaping (a control
+    /// character escapes to 6 units).
+    pub const MAX_HOOK_COMMAND_UTF16_UNITS: usize = 6_000;
     /// Longest hook timeout.
     pub const MAX_HOOK_TIMEOUT_SECS: u32 = 3_600;
     /// Harness or device ids in one scope list.
-    pub const MAX_SCOPE_IDS: usize = 32;
+    pub const MAX_SCOPE_IDS: usize = 16;
+    /// One harness or device id: ASCII letters, digits, `.`, `_`, `:` or
+    /// `-`. Also the longest actor id (device, chat, message) a row stores.
+    pub const MAX_SCOPE_ID_CHARS: usize = 64;
+    /// Longest device id assumed in a clock when bounding a merged row.
+    pub const MAX_CLOCK_DEVICE_CHARS: usize = 64;
+    /// Longest instruction order key; a longer key re-keys the list.
+    pub const MAX_ORDER_KEY_CHARS: usize = 64;
     /// Content carried by one file or chunk row, in UTF-16 units after JSON
     /// escaping. Leaves room under the 15,000-unit op cap for the row's
     /// other fields, the per-field clocks a server-reset re-seed adds, and
     /// [`SEED_RESERVE_UNITS_PER_FIELD`].
-    pub const MAX_CHUNK_UTF16_UNITS: usize = 10_000;
+    pub const MAX_CHUNK_UTF16_UNITS: usize = 9_000;
     /// Headroom per field when a write is checked against its re-seed
     /// encoding: a later writer with a longer device id lengthens that
     /// field's clock.
     pub const SEED_RESERVE_UNITS_PER_FIELD: usize = 64;
     /// An import locator, in Unicode scalar values.
     pub const MAX_IMPORT_LOCATOR_CHARS: usize = 512;
-    /// Operation ids a skill row remembers for replay detection.
-    pub const MAX_RECENT_OPS: usize = 16;
 }
 
 /// Where a row came from.

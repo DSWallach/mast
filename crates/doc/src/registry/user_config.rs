@@ -8,7 +8,8 @@
 //!   validation or engine policy runs;
 //! - creation is one `upsert` with an id derived from the operation id and
 //!   never revives a tombstone; a retried create (same operation id, same
-//!   inputs) writes nothing, so it cannot undo a later edit;
+//!   inputs) writes nothing, so it cannot undo a later edit; a skill put is
+//!   detected as retried by its own put record row, not a shared list;
 //! - every touched row is observed into the local HLC before clocks are
 //!   minted; every op passes the size gate, and so does the row it produces
 //!   in its server-reset re-seed encoding (fields plus per-field clocks plus
@@ -21,9 +22,18 @@
 //! one op. Readers show only the files of the manifest's revision and mark
 //! the skill incomplete until all of them (and their chunks) have synced, so
 //! concurrent puts never merge into a mixed or over-cap file set: one whole
-//! revision wins. Each revision id derives from its operation id, so no
-//! revision is ever rewritten after another device deleted it. A put deletes
-//! the rows of every other revision it can see.
+//! revision wins. Each revision id derives from its operation id and a
+//! writer nonce (device id plus a fresh HLC), so no
+//! revision is rewritten by a different put. A retried put finds its put
+//! record and writes nothing; only a retry after the record's tombstone was
+//! collected (30 days) could write a revision again. A put deletes only the
+//! rows of revisions that are provably superseded (see
+//! `superseded_revisions`); an unconfirmed peer revision is kept, so an
+//! incomplete winner shows as incomplete and never loses its files.
+//!
+//! Every field has a size limit, so any per-field merge of concurrent
+//! writes stays within the op cap in its re-seed encoding (tested per kind
+//! with every field at its limit).
 //!
 //! A file whose content does not fit one op is split: the file row carries
 //! the first chunk; continuation rows `{fileId}.{n}` (same kind, `chunkOf`
@@ -106,10 +116,52 @@ fn check_scope_ids(what: &str, ids: &[String]) -> Outcome<()> {
             format!("{what} lists at most {} ids", limits::MAX_SCOPE_IDS),
         ));
     }
-    if ids.iter().any(|id| id.trim().is_empty() || id.len() > 256) {
-        return Err(invalid(format!("{what} has an empty or over-long id")));
+    if ids.iter().any(|id| !scope_id_ok(id)) {
+        return Err(invalid(format!(
+            "{what} ids are 1 to {} letters, digits, '.', '_', ':' or '-'",
+            limits::MAX_SCOPE_ID_CHARS
+        )));
     }
     Ok(())
+}
+
+fn scope_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= limits::MAX_SCOPE_ID_CHARS
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// Ids a row stores in `createdBy` stay within [`limits::MAX_SCOPE_ID_CHARS`]
+/// so every row's size is bounded by construction.
+fn check_actor_ids(actor: &WorkOutlineActor) -> Outcome<()> {
+    let ids = [
+        Some(&actor.device_id),
+        actor.chat_id.as_ref(),
+        actor.message_id.as_ref(),
+    ];
+    if ids
+        .into_iter()
+        .flatten()
+        .any(|id| id.len() > limits::MAX_SCOPE_ID_CHARS)
+    {
+        return Err(invalid("Actor ids are at most 64 characters"));
+    }
+    Ok(())
+}
+
+/// No control characters (they escape to 6 UTF-16 units each).
+fn check_no_controls(what: &str, value: &str) -> Outcome<()> {
+    if value.chars().any(char::is_control) {
+        return Err(invalid(format!("{what} cannot contain control characters")));
+    }
+    Ok(())
+}
+
+/// UTF-16 units `value` takes as a JSON string body.
+fn escaped_len(value: &str) -> usize {
+    value.chars().map(escaped_units).sum()
 }
 
 fn check_harnesses(scope: &HarnessScope) -> Outcome<()> {
@@ -142,6 +194,7 @@ fn check_source(source: &UserConfigSource) -> Outcome<()> {
                 limits::MAX_IMPORT_LOCATOR_CHARS,
                 true,
             )?;
+            check_no_controls("The import locator", locator)?;
             if content_hash.len() != 64 || !content_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(invalid("An import contentHash is a hex SHA-256"));
             }
@@ -214,10 +267,23 @@ fn skill_file_id(skill_id: &str, revision: &str, path: &str) -> String {
     )
 }
 
-/// A revision id: unique per put (derived from its operation id), so a
-/// revision is never rewritten after another device deleted its rows.
-fn skill_revision(skill_id: &str, operation_id: &str) -> String {
-    derive_id(&format!("{skill_id}/{operation_id}"), "userSkillRevision")[..24].to_owned()
+/// A revision id, unique per writer and put: the operation id plus a nonce
+/// (the writer's device id and a fresh local HLC). File and chunk ids derive
+/// from it, so two writers never share a row id.
+fn skill_revision(skill_id: &str, operation_id: &str, nonce: &str) -> String {
+    derive_id(
+        &format!("{skill_id}/{operation_id}/{nonce}"),
+        "userSkillRevision",
+    )[..24]
+        .to_owned()
+}
+
+/// The put record of `(skill, operation)`: a `userSkillFiles` row with
+/// `putOf` set, written after the skill row. Its presence (live or
+/// tombstoned) is how a retried operation is detected, per operation, so
+/// concurrent puts cannot forget each other's records.
+fn skill_put_id(skill_id: &str, operation_id: &str) -> String {
+    derive_id(&format!("{skill_id}/{operation_id}"), "userSkillPut")
 }
 
 /// Hash of the file set (sorted paths, content hashes, modes).
@@ -451,10 +517,13 @@ impl RegistryDoc {
             (lower, upper)
         };
         let (lower, upper) = bounds(&list);
-        if let Ok(key) = order_key_between(lower.as_deref(), upper.as_deref()) {
+        if let Ok(key) = order_key_between(lower.as_deref(), upper.as_deref())
+            && key.len() <= limits::MAX_ORDER_KEY_CHARS
+        {
             return Ok((key, Vec::new()));
         }
-        // Tied or unusable keys: re-key everything in its current order.
+        // Tied, unusable or over-long keys: re-key everything in its
+        // current order.
         let keys = order_keys_between(None, None, list.len())
             .map_err(|e| invalid(format!("Cannot re-key the instructions: {e:?}")))?;
         let mut rekeys = Vec::new();
@@ -482,6 +551,7 @@ impl RegistryDoc {
         now_ms: i64,
     ) -> Outcome<String> {
         check_writer(UserConfigTarget::Instruction, actor)?;
+        check_actor_ids(actor)?;
         check_operation_id(&p.operation_id)?;
         let text = p.text.trim();
         check_chars("The instruction", text, limits::MAX_INSTRUCTION_CHARS, true)?;
@@ -538,8 +608,16 @@ impl RegistryDoc {
 
     // ── skills ──────────────────────────────────────────────────────────────
 
+    /// A live authoritative (server-confirmed) row.
+    fn confirmed_row(&self, kind: &str, id: &str) -> Option<&RegistryRow> {
+        self.authoritative
+            .get(kind)
+            .and_then(|rows| rows.get(id))
+            .filter(|r| !r.deleted)
+    }
+
     /// Every skill (archived ones included) with the files of its current
-    /// revision assembled.
+    /// revision assembled and checked.
     pub fn user_skills(&self) -> Vec<UserSkill> {
         let file_rows = self.overlay_rows(KIND_USER_SKILL_FILES);
         let by_id: BTreeMap<&str, &RegistryRow> =
@@ -548,7 +626,7 @@ impl RegistryDoc {
         let mut files: BTreeMap<(String, String), Vec<UserSkillFile>> = BTreeMap::new();
         for row in file_rows
             .iter()
-            .filter(|r| !r.fields.contains_key("chunkOf"))
+            .filter(|r| !r.fields.contains_key("chunkOf") && !r.fields.contains_key("putOf"))
         {
             let (Some(skill_id), Some(revision)) = (
                 field::<String>(row, "skillId"),
@@ -557,11 +635,18 @@ impl RegistryDoc {
                 continue;
             };
             let hash: String = field(row, "contentHash").unwrap_or_default();
-            let count: usize = field(row, "chunkCount").unwrap_or(1);
-            let mut content: Option<String> = field(row, "content");
+            let size: usize = field(row, "size").unwrap_or(0);
+            let count: usize = field(row, "chunkCount").unwrap_or(0);
+            let mut content: Option<String> = field(row, "content").filter(|_| count >= 1);
             for n in 1..count {
+                // A chunk counts only if it names this file, index and revision.
                 let piece = by_id
                     .get(chunk_id(&row.id, n).as_str())
+                    .filter(|c| {
+                        field::<String>(c, "chunkOf").as_deref() == Some(row.id.as_str())
+                            && field::<usize>(c, "chunkIndex") == Some(n)
+                            && field::<String>(c, "revision").as_deref() == Some(revision.as_str())
+                    })
                     .and_then(|c| field::<String>(c, "content"));
                 content = match (content, piece) {
                     (Some(mut acc), Some(piece)) => {
@@ -571,7 +656,7 @@ impl RegistryDoc {
                     _ => None,
                 };
             }
-            let content = content.filter(|c| sha256_hex(c.as_bytes()) == hash);
+            let content = content.filter(|c| c.len() == size && sha256_hex(c.as_bytes()) == hash);
             let mode: u32 = field(row, "mode").unwrap_or(MODE_REGULAR);
             files
                 .entry((skill_id.clone(), revision))
@@ -581,7 +666,7 @@ impl RegistryDoc {
                     skill_id,
                     path: field(row, "path").unwrap_or_default(),
                     content,
-                    size: field(row, "size").unwrap_or(0),
+                    size,
                     content_hash: hash,
                     executable: mode & 0o111 != 0,
                     meta: decode_meta(row),
@@ -611,7 +696,8 @@ impl RegistryDoc {
                         })
                         .collect::<Vec<_>>(),
                 );
-                let complete = files.len() == expected
+                let complete = !revision.is_empty()
+                    && files.len() == expected
                     && files.iter().all(|f| f.content.is_some())
                     && manifest.as_deref() == Some(actual.as_str());
                 UserSkill {
@@ -631,11 +717,56 @@ impl RegistryDoc {
         out
     }
 
+    /// Revisions of `skill_id` that can never become current again, so
+    /// their rows may be deleted. `naming` is the revision this put names.
+    ///
+    /// - the revision the skill row currently shows: this put's skill write
+    ///   observed it and replaces it;
+    /// - revisions this device put earlier: the same argument;
+    /// - a peer's revision whose put record is server-confirmed while the
+    ///   confirmed skill row names another revision: the record is queued
+    ///   after that revision's skill write, so the write was already merged
+    ///   and lost.
+    ///
+    /// A peer's revision without a confirmed record may still be on its way
+    /// to winning; it is kept (a later put removes it once it is provably
+    /// superseded).
+    fn superseded_revisions(
+        &self,
+        skill_id: &str,
+        current: Option<&str>,
+        naming: &str,
+    ) -> BTreeSet<String> {
+        let mut dead = BTreeSet::new();
+        if let Some(rev) = current {
+            dead.insert(rev.to_owned());
+        }
+        let confirmed_current = self
+            .confirmed_row(KIND_USER_SKILLS, skill_id)
+            .and_then(|r| field::<String>(r, "revision"));
+        for rec in self.overlay_rows(KIND_USER_SKILL_FILES) {
+            if field::<String>(&rec, "putOf").as_deref() != Some(skill_id) {
+                continue;
+            }
+            let Some(rev) = field::<String>(&rec, "revision") else {
+                continue;
+            };
+            let own = field::<String>(&rec, "writer").as_deref() == Some(self.device_id.as_str());
+            let lost = self.confirmed_row(KIND_USER_SKILL_FILES, &rec.id).is_some()
+                && confirmed_current.as_deref().is_some_and(|c| c != rev);
+            if own || lost {
+                dead.insert(rev);
+            }
+        }
+        dead.remove(naming);
+        dead
+    }
+
     /// Create a skill, or replace an existing skill's metadata and whole
     /// file set as a new revision. User, or system applying an approved
     /// import. A skill over [`limits::MAX_SKILL_BYTES`] or a file over
     /// [`limits::MAX_SKILL_FILE_BYTES`] is refused with its size. A retried
-    /// operation id writes nothing.
+    /// operation id (its put record exists, live or deleted) writes nothing.
     pub fn put_user_skill(
         &mut self,
         p: &PutUserSkillParams,
@@ -643,6 +774,7 @@ impl RegistryDoc {
         now_ms: i64,
     ) -> Outcome<String> {
         check_writer(UserConfigTarget::Skill, actor)?;
+        check_actor_ids(actor)?;
         check_operation_id(&p.operation_id)?;
         let name = p.name.trim();
         check_chars("The skill name", name, limits::MAX_SKILL_NAME_CHARS, true)?;
@@ -677,22 +809,27 @@ impl RegistryDoc {
         }
 
         let hash = inputs_hash(p);
-        let (skill_id, existing) = match &p.id {
-            Some(id) => {
-                let row = self.live_user_row(KIND_USER_SKILLS, id, "Skill")?;
-                let recent: Vec<String> = field(&row, "recentOps").unwrap_or_default();
-                if recent.contains(&p.operation_id) {
-                    return Ok(id.clone());
-                }
-                (id.clone(), Some(row))
+        let skill_id =
+            p.id.clone()
+                .unwrap_or_else(|| derive_id(&p.operation_id, roles::USER_SKILL));
+        let put_id = skill_put_id(&skill_id, &p.operation_id);
+        if self.row_state(KIND_USER_SKILL_FILES, &put_id) != RowState::Absent {
+            // A deleted record (its revision was superseded) still proves
+            // the operation committed.
+            if let Some(rec) = self.overlay_row(KIND_USER_SKILL_FILES, &put_id)
+                && field::<String>(&rec, "inputsHash").as_deref() != Some(hash.as_str())
+            {
+                return Err(conflict("skill"));
             }
-            None => {
-                let id = derive_id(&p.operation_id, roles::USER_SKILL);
-                if let Some(id) = self.replayed_create(KIND_USER_SKILLS, &id, &hash, "skill")? {
-                    return Ok(id);
-                }
-                (id, None)
-            }
+            return Ok(skill_id);
+        }
+        let existing = match &p.id {
+            Some(id) => Some(self.live_user_row(KIND_USER_SKILLS, id, "Skill")?),
+            None => match self.row_state(KIND_USER_SKILLS, &skill_id) {
+                RowState::Absent => None,
+                RowState::Tombstoned => return Err(not_found("That skill was deleted")),
+                RowState::Live => return Err(conflict("skill")),
+            },
         };
 
         let entries: Vec<(String, String, u32)> = p
@@ -708,9 +845,16 @@ impl RegistryDoc {
             })
             .collect();
         let manifest = manifest_hash(&entries);
+        let current: Option<String> = existing.as_ref().and_then(|r| field(r, "revision"));
         let unchanged = existing.as_ref().is_some_and(|row| {
             field::<String>(row, "manifestHash").as_deref() == Some(manifest.as_str())
-        });
+        }) && current.is_some();
+        let nonce = format!("{}/{}", self.device_id, self.next_hlc());
+        let revision = if unchanged {
+            current.clone().unwrap_or_default()
+        } else {
+            skill_revision(&skill_id, &p.operation_id, &nonce)
+        };
 
         let mut plan = Vec::new();
         let mut skill = set_of([
@@ -720,18 +864,6 @@ impl RegistryDoc {
             ("harnesses", p.harnesses.to_value()),
         ]);
         if !unchanged {
-            let revision = skill_revision(&skill_id, &p.operation_id);
-            // Rows of every other revision this device can see.
-            let stale: Vec<String> = self
-                .overlay_rows(KIND_USER_SKILL_FILES)
-                .into_iter()
-                .filter(|r| {
-                    field::<String>(r, "skillId").as_deref() == Some(skill_id.as_str())
-                        && field::<String>(r, "revision").as_deref() != Some(revision.as_str())
-                })
-                .map(|r| r.id)
-                .collect();
-            let mut file_writes = Vec::new();
             for (f, (_, content_hash, mode)) in p.files.iter().zip(&entries) {
                 let file_id = skill_file_id(&skill_id, &revision, &f.path);
                 let pieces = split_chunks(&f.content);
@@ -761,40 +893,45 @@ impl RegistryDoc {
                     ("mode", json!(mode)),
                 ]);
                 creation_fields(&mut set, actor, now_ms, &source);
-                file_writes.push(Write::upsert(KIND_USER_SKILL_FILES, &file_id, set));
+                plan.push(Write::upsert(KIND_USER_SKILL_FILES, &file_id, set));
             }
-            // Chunks, then files, then the manifest that makes them current.
-            plan.extend(file_writes);
-            plan.extend(
-                stale
-                    .iter()
-                    .map(|id| Write::delete(KIND_USER_SKILL_FILES, id)),
-            );
             skill.insert("revision".to_owned(), json!(revision));
             skill.insert("fileCount".to_owned(), json!(p.files.len()));
             skill.insert("totalSize".to_owned(), json!(total));
             skill.insert("manifestHash".to_owned(), json!(manifest));
         }
-        match &existing {
-            Some(row) => {
-                let mut recent: Vec<String> = field(row, "recentOps").unwrap_or_default();
-                recent.push(p.operation_id.clone());
-                let excess = recent.len().saturating_sub(limits::MAX_RECENT_OPS);
-                recent.drain(..excess);
-                skill.insert("recentOps".to_owned(), json!(recent));
-                skill.insert("updatedAt".to_owned(), json!(now_ms));
-                skill.insert(
-                    "source".to_owned(),
-                    serde_json::to_value(&source).unwrap_or(Value::Null),
-                );
-            }
-            None => {
-                skill.insert("inputsHash".to_owned(), json!(hash));
-                skill.insert("recentOps".to_owned(), json!([p.operation_id]));
-                creation_fields(&mut skill, actor, now_ms, &source);
+        if existing.is_some() {
+            skill.insert("updatedAt".to_owned(), json!(now_ms));
+            skill.insert(
+                "source".to_owned(),
+                serde_json::to_value(&source).unwrap_or(Value::Null),
+            );
+        } else {
+            creation_fields(&mut skill, actor, now_ms, &source);
+        }
+        // Queue order: chunks and files, the skill row that makes them
+        // current, then the put record. A peer that has the record has the
+        // skill write too (see `superseded_revisions`).
+        plan.push(Write::upsert(KIND_USER_SKILLS, &skill_id, skill));
+        let mut record = set_of([
+            ("putOf", json!(skill_id)),
+            ("skillId", json!(skill_id)),
+            ("revision", json!(revision)),
+            ("writer", json!(self.device_id)),
+            ("inputsHash", json!(hash)),
+        ]);
+        creation_fields(&mut record, actor, now_ms, &source);
+        plan.push(Write::upsert(KIND_USER_SKILL_FILES, &put_id, record));
+        let dead = self.superseded_revisions(&skill_id, current.as_deref(), &revision);
+        if !dead.is_empty() {
+            for row in self.overlay_rows(KIND_USER_SKILL_FILES) {
+                let ours = field::<String>(&row, "skillId").as_deref() == Some(skill_id.as_str());
+                let rev: Option<String> = field(&row, "revision");
+                if ours && rev.is_some_and(|r| dead.contains(&r)) {
+                    plan.push(Write::delete(KIND_USER_SKILL_FILES, &row.id));
+                }
             }
         }
-        plan.push(Write::upsert(KIND_USER_SKILLS, &skill_id, skill));
         self.commit_user_config(plan)?;
         Ok(skill_id)
     }
@@ -873,6 +1010,7 @@ impl RegistryDoc {
         now_ms: i64,
     ) -> Outcome<String> {
         check_writer(UserConfigTarget::Hook, actor)?;
+        check_actor_ids(actor)?;
         check_operation_id(&p.operation_id)?;
         check_chars(
             "The hook event",
@@ -880,8 +1018,10 @@ impl RegistryDoc {
             limits::MAX_HOOK_EVENT_CHARS,
             true,
         )?;
+        check_no_controls("The hook event", &p.event)?;
         if let Some(m) = &p.matcher {
             check_chars("The hook matcher", m, limits::MAX_HOOK_MATCHER_CHARS, false)?;
+            check_no_controls("The hook matcher", m)?;
         }
         check_chars(
             "The hook command",
@@ -889,6 +1029,16 @@ impl RegistryDoc {
             limits::MAX_HOOK_COMMAND_CHARS,
             true,
         )?;
+        let units = escaped_len(&p.command);
+        if units > limits::MAX_HOOK_COMMAND_UTF16_UNITS {
+            return Err(err(
+                WorkOutlineErrorCode::LimitExceeded,
+                format!(
+                    "The hook command is {units} units once escaped, over the {} unit limit",
+                    limits::MAX_HOOK_COMMAND_UTF16_UNITS
+                ),
+            ));
+        }
         if p.timeout_secs
             .is_some_and(|t| t == 0 || t > limits::MAX_HOOK_TIMEOUT_SECS)
         {

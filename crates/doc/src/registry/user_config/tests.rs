@@ -330,8 +330,10 @@ fn user_config_skill_rewrite_replaces_files_and_chunks() {
         skills[0].meta.source,
         UserConfigSource::Import { .. }
     ));
-    // Old chunks and the dropped file are gone.
-    assert_eq!(doc.overlay_rows(KIND_USER_SKILL_FILES).len(), 1);
+    // Old chunks, the dropped file and the old put record are gone: one
+    // file row and the new put record remain.
+    assert_eq!(file_rows(&doc).len(), 1);
+    assert_eq!(doc.overlay_rows(KIND_USER_SKILL_FILES).len(), 2);
 
     // An incomplete file (a chunk not yet synced) reads as content None.
     let mut fresh = RegistryDoc::new("dev-c");
@@ -460,6 +462,54 @@ fn user_config_skill_paths_are_checked() {
     assert_eq!(e.code, WorkOutlineErrorCode::Invalid);
 }
 
+fn file_rows(doc: &RegistryDoc) -> Vec<RegistryRow> {
+    doc.overlay_rows(KIND_USER_SKILL_FILES)
+        .into_iter()
+        .filter(|r| !r.fields.contains_key("chunkOf") && !r.fields.contains_key("putOf"))
+        .collect()
+}
+
+/// Push only the first `n` of `from`'s pending batches through the
+/// simulated server, deliver the merged rows to `from` and `others`, ack
+/// them, and leave the rest queued (as after a dropped connection).
+fn push_first(
+    server: &mut HashMap<(String, String), RegistryRow>,
+    seq: &mut u64,
+    from: &mut RegistryDoc,
+    n: usize,
+    others: &mut [&mut RegistryDoc],
+) {
+    let batches = from.take_pushable();
+    for batch in batches.into_iter().take(n) {
+        *seq += 1;
+        let mut touched: Vec<RegistryRow> = Vec::new();
+        for op in &batch.ops {
+            let key = (op.kind.clone(), op.id.clone());
+            let (next, changed) = apply_op(server.get(&key), op);
+            if let Some(mut next) = next
+                && changed
+            {
+                next.seq = *seq;
+                server.insert(key, next.clone());
+                touched.retain(|r| !(r.kind == next.kind && r.id == next.id));
+                touched.push(next);
+            }
+        }
+        let _ = from.apply_rows(*seq, touched.clone());
+        for doc in others.iter_mut() {
+            let _ = doc.apply_rows(*seq, touched.clone());
+        }
+        from.ack_batch(&batch.batch, *seq);
+    }
+    from.mark_disconnected();
+}
+
+/// A clock far ahead of the wall clock, so `doc`'s next writes win LWW.
+fn run_ahead(doc: &mut RegistryDoc) {
+    let ms = chrono::Utc::now().timestamp_millis() + 600_000;
+    doc.observe_clock(&format!("{ms:013}-000000-zz"));
+}
+
 fn op_cap() -> usize {
     mast_proto::work_outline::limits::MAX_OP_UTF16_UNITS
 }
@@ -467,7 +517,7 @@ fn op_cap() -> usize {
 /// Every row the server holds re-seeds (server reset) within the op cap.
 fn assert_server_reseeds_fit(server: &HashMap<(String, String), RegistryRow>) {
     for row in server.values() {
-        let units = op_utf16_units(&row_to_seed_op(row));
+        let units = seed_units_with_reserve(row);
         assert!(
             units <= op_cap(),
             "{} {} re-seeds as {units} units",
@@ -529,67 +579,169 @@ fn user_config_concurrent_skill_puts_keep_one_revision() {
     pc.id = Some(id);
     a.put_user_skill(&pc, &user("dev-a"), 20).unwrap();
     server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
-    assert_eq!(b.overlay_rows(KIND_USER_SKILL_FILES).len(), 1);
+    assert_eq!(file_rows(&b).len(), 1);
+    assert_eq!(b.overlay_rows(KIND_USER_SKILL_FILES).len(), 2);
     assert!(b.user_skills()[0].complete);
 }
 
-/// Review fix 2: the gate measures the row's re-seed encoding (fields plus
-/// per-field clocks plus a reserve), so the largest row it accepts still
-/// re-seeds within the op cap after a server reset.
+/// Review round 2, D: every field has a limit, so the per-field merge of
+/// concurrent edits stays within the op cap in its re-seed encoding. Each
+/// kind is written with every field at its worst-case escaped size and the
+/// longest device ids, edited concurrently on two devices, merged, re-seeded
+/// after a server reset and read back.
 #[test]
-fn user_config_reseed_fits_the_op_cap_at_the_boundary() {
-    // Long device ids make the clocks as large as they get.
-    let device = "d".repeat(64);
-    let mut doc = RegistryDoc::new(&device);
-    // Control characters escape to 6 units each, so ~2,400 of them sit at
-    // the 15,000-unit cap while staying within the 4,000-char command limit.
-    let mut accepted = None;
-    let mut refused = None;
-    for n in (1_000..=2_500).rev() {
-        let mut p = hook(&format!("op-{n}"));
-        p.command = "\u{1}".repeat(n);
-        match doc.create_user_hook(&p, &user(&device), 1) {
-            Ok(_) => {
-                accepted = Some(n);
-                break;
-            }
-            Err(e) => refused = Some((n, e)),
-        }
-    }
-    let accepted = accepted.expect("some command near the cap is accepted");
-    let (n, e) = refused.expect("the cap binds below 2,500 control characters");
-    assert_eq!(n, accepted + 1);
-    assert_eq!(e.code, WorkOutlineErrorCode::LimitExceeded);
-    // The re-seed gate binds before the plain op check does.
-    assert!(e.message.contains("with its clocks"), "{}", e.message);
+fn user_config_merged_rows_reseed_within_the_op_cap() {
+    let dev_a = format!("a{}", "d".repeat(limits::MAX_CLOCK_DEVICE_CHARS - 1));
+    let dev_b = format!("b{}", "d".repeat(limits::MAX_CLOCK_DEVICE_CHARS - 1));
+    let mut a = RegistryDoc::new(&dev_a);
+    let mut b = RegistryDoc::new(&dev_b);
+    let long_id = |c: char| c.to_string().repeat(limits::MAX_SCOPE_ID_CHARS);
+    let who = |device: &str| WorkOutlineActor {
+        kind: WorkOutlineActorKind::System,
+        device_id: device.to_owned(),
+        chat_id: Some(long_id('c')),
+        message_id: Some(long_id('m')),
+    };
+    let ids = |c: char| -> Vec<String> {
+        (0..limits::MAX_SCOPE_IDS)
+            .map(|i| {
+                format!(
+                    "{i:02}{}",
+                    c.to_string().repeat(limits::MAX_SCOPE_ID_CHARS - 2)
+                )
+            })
+            .collect()
+    };
+    let import = UserConfigSource::Import {
+        locator: "\"".repeat(limits::MAX_IMPORT_LOCATOR_CHARS),
+        content_hash: "f".repeat(64),
+    };
+    let ctl = |n: usize| "\u{1}".repeat(n);
 
-    // A full chunk with the longest clocks also re-seeds within the cap.
-    let content = "\u{1}".repeat(limits::MAX_SKILL_FILE_BYTES);
-    doc.put_user_skill(
-        &skill("op-s", vec![file("ctl.md", content.clone())]),
-        &user(&device),
-        2,
-    )
-    .unwrap();
+    // Hook: every field at its limit.
+    let mut h = hook("op-h");
+    h.event = "\"".repeat(limits::MAX_HOOK_EVENT_CHARS);
+    h.matcher = Some("\"".repeat(limits::MAX_HOOK_MATCHER_CHARS));
+    h.command = ctl(limits::MAX_HOOK_COMMAND_UTF16_UNITS / 6);
+    h.timeout_secs = Some(limits::MAX_HOOK_TIMEOUT_SECS);
+    h.harnesses = HarnessScope::Only(ids('h'));
+    h.devices = Some(DeviceScope::Only(ids('d')));
+    h.source = Some(import.clone());
+    let hook_id = a.create_user_hook(&h, &who(&dev_a), 1).unwrap();
+    // One more control character is over the escaped-size limit.
+    let mut over = h.clone();
+    over.operation_id = "op-h2".into();
+    over.command = ctl(limits::MAX_HOOK_COMMAND_UTF16_UNITS / 6 + 1);
+    assert_eq!(
+        a.create_user_hook(&over, &who(&dev_a), 1).unwrap_err().code,
+        WorkOutlineErrorCode::LimitExceeded
+    );
+    // Over-long or odd scope ids are refused.
+    let mut odd = h.clone();
+    odd.operation_id = "op-h3".into();
+    odd.devices = Some(DeviceScope::Only(vec![
+        "x".repeat(limits::MAX_SCOPE_ID_CHARS + 1),
+    ]));
+    assert_eq!(
+        a.create_user_hook(&odd, &who(&dev_a), 1).unwrap_err().code,
+        WorkOutlineErrorCode::Invalid
+    );
+
+    // Instruction and skill at their limits.
+    let mut ins = instruction("op-i", &ctl(limits::MAX_INSTRUCTION_CHARS));
+    ins.source = Some(import.clone());
+    let ins_id = a
+        .create_user_instruction(
+            &ins,
+            &WorkOutlineActor {
+                kind: WorkOutlineActorKind::User,
+                ..who(&dev_a)
+            },
+            1,
+        )
+        .unwrap();
+    let mut sk = skill(
+        "op-s",
+        vec![
+            file(
+                &"\"".repeat(limits::MAX_SKILL_PATH_BYTES),
+                ctl(limits::MAX_SKILL_FILE_BYTES),
+            ),
+            SkillFileInput {
+                path: "x".into(),
+                content: "y".into(),
+                executable: true,
+            },
+        ],
+    );
+    sk.name = ctl(limits::MAX_SKILL_NAME_CHARS);
+    sk.description = ctl(limits::MAX_SKILL_DESCRIPTION_CHARS);
+    sk.harnesses = HarnessScope::Only(ids('h'));
+    sk.source = Some(import.clone());
+    let skill_id = a.put_user_skill(&sk, &who(&dev_a), 1).unwrap();
 
     let mut server = HashMap::new();
     let mut seq = 0u64;
-    server_round(&mut server, &mut seq, &mut [&mut doc]);
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+
+    // Concurrent edits of every mutable field on both devices.
+    for (doc, dev, c) in [(&mut a, &dev_a, 'p'), (&mut b, &dev_b, 'q')] {
+        doc.update_user_hook(
+            &UpdateUserHookParams {
+                id: hook_id.clone(),
+                enabled: Some(false),
+                devices: Some(DeviceScope::Only(ids(c))),
+                harnesses: Some(HarnessScope::Only(ids(c))),
+                archived: Some(true),
+            },
+            &who(dev),
+            2,
+        )
+        .unwrap();
+        doc.update_user_skill(
+            &UpdateUserSkillParams {
+                id: skill_id.clone(),
+                enabled: Some(false),
+                harnesses: Some(HarnessScope::Only(ids(c))),
+                archived: Some(true),
+            },
+            &who(dev),
+            2,
+        )
+        .unwrap();
+        doc.update_user_instruction(
+            &UpdateUserInstructionParams {
+                id: ins_id.clone(),
+                text: Some(ctl(limits::MAX_INSTRUCTION_CHARS - 1)),
+                archived: Some(true),
+                ..Default::default()
+            },
+            &WorkOutlineActor {
+                kind: WorkOutlineActorKind::User,
+                ..who(dev)
+            },
+            2,
+        )
+        .unwrap();
+    }
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
     assert_server_reseeds_fit(&server);
 
-    // Server reset: the doc re-seeds every row with its clocks.
-    let _ = doc.apply_state(0, true, 0, Vec::new());
+    // Server reset: both re-seed every merged row with its clocks.
+    for doc in [&mut a, &mut b] {
+        let _ = doc.apply_state(0, true, 0, Vec::new());
+    }
     server.clear();
     seq = 0;
-    server_round(&mut server, &mut seq, &mut [&mut doc]);
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
     assert_server_reseeds_fit(&server);
-    let mut fresh = RegistryDoc::new("dev-b");
+    let mut fresh = RegistryDoc::new("dev-c");
     let _ = fresh.apply_state(seq, true, 0, server.values().cloned().collect());
-    assert_eq!(fresh.user_hooks()[0].command.chars().count(), accepted);
-    assert_eq!(
-        fresh.user_skills()[0].files[0].content.as_deref(),
-        Some(content.as_str())
-    );
+    assert_eq!(fresh.user_hooks(), a.user_hooks());
+    assert_eq!(fresh.user_instructions(true), a.user_instructions(true));
+    let skills = fresh.user_skills();
+    assert!(skills[0].complete);
+    assert_eq!(skills, a.user_skills());
 }
 
 /// Review fix 3: a retried create (same operation id, same inputs) after a
@@ -828,4 +980,196 @@ fn user_config_mixed_version_keeps_chunked_skills_whole() {
             assert!(row.fields.contains_key(key), "{} lacks {key}", row.id);
         }
     }
+}
+
+/// Review round 2, A/B/C: B's replacement goes out in several batches. A
+/// has B's files but not B's skill row or put record when it saves its own
+/// replacement. Whichever revision wins, it is complete on every device and
+/// no file of the winner was deleted.
+#[test]
+fn user_config_interleaved_batches_never_delete_a_winning_revision() {
+    for b_wins in [true, false] {
+        let mut a = RegistryDoc::new("dev-a");
+        let mut b = RegistryDoc::new("dev-b");
+        let id = a
+            .put_user_skill(
+                &skill("op-0", vec![file("0.md", "zero".into())]),
+                &user("dev-a"),
+                1,
+            )
+            .unwrap();
+        let mut server = HashMap::new();
+        let mut seq = 0u64;
+        server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+
+        if b_wins {
+            run_ahead(&mut b);
+        } else {
+            run_ahead(&mut a);
+        }
+        let mut pb = skill("op-b", big_files("b", 8));
+        pb.id = Some(id.clone());
+        b.put_user_skill(&pb, &user("dev-b"), 10).unwrap();
+        let b_rev = b.user_skills()[0].revision.clone();
+        let batches = b.take_pushable().len();
+        b.mark_disconnected();
+        assert!(batches >= 2, "a 1 MiB skill spans batches ({batches})");
+        // Only B's first batch (files only) reaches the server and A.
+        push_first(&mut server, &mut seq, &mut b, 1, &mut [&mut a]);
+        let has_b_rows = a
+            .overlay_rows(KIND_USER_SKILL_FILES)
+            .iter()
+            .any(|r| field::<String>(r, "revision").as_deref() == Some(b_rev.as_str()));
+        assert!(has_b_rows, "A holds some of B's rows");
+        assert_ne!(
+            a.user_skills()[0].revision,
+            b_rev,
+            "B's skill row has not arrived"
+        );
+
+        let mut pa = skill("op-a", vec![file("a.md", "from a".into())]);
+        pa.id = Some(id.clone());
+        a.put_user_skill(&pa, &user("dev-a"), 11).unwrap();
+        // A's put deletes none of B's rows.
+        for batch in a.take_pushable() {
+            for op in batch.ops.iter().filter(|o| o.op == OpKind::Delete) {
+                let row = a.authoritative.get(&op.kind).and_then(|m| m.get(&op.id));
+                let rev = row.and_then(|r| field::<String>(r, "revision"));
+                assert_ne!(
+                    rev.as_deref(),
+                    Some(b_rev.as_str()),
+                    "deleted B's {}",
+                    op.id
+                );
+            }
+        }
+        a.mark_disconnected();
+        server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+        server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+
+        let skills = a.user_skills();
+        assert_eq!(skills, b.user_skills());
+        let s = &skills[0];
+        assert!(s.complete, "b_wins={b_wins}: the winner is whole");
+        if b_wins {
+            assert_eq!(s.revision, b_rev);
+            assert_eq!(s.files.len(), 8);
+        } else {
+            assert_eq!(s.files.len(), 1);
+            assert_eq!(s.files[0].content.as_deref(), Some("from a"));
+        }
+        assert_server_reseeds_fit(&server);
+
+        // The next put removes the loser once it is provably superseded.
+        let mut pc = skill("op-c", vec![file("c.md", "c".into())]);
+        pc.id = Some(id);
+        b.put_user_skill(&pc, &user("dev-b"), 20).unwrap();
+        server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+        assert!(a.user_skills()[0].complete);
+        assert_eq!(file_rows(&a).len(), 1, "b_wins={b_wins}");
+    }
+}
+
+/// Review round 2, B: a chunk row that does not name its file, index and
+/// revision, or a file whose size disagrees, reads as incomplete.
+#[test]
+fn user_config_reader_checks_chunks_and_sizes() {
+    let mut doc = RegistryDoc::new("dev-a");
+    let long = "é".repeat(20_000);
+    doc.put_user_skill(&skill("op-1", vec![file("a.md", long)]), &user("dev-a"), 1)
+        .unwrap();
+    assert!(doc.user_skills()[0].complete);
+    let rows: Vec<RegistryRow> = doc
+        .overlay_rows(KIND_USER_SKILL_FILES)
+        .into_iter()
+        .chain(doc.overlay_rows(KIND_USER_SKILLS))
+        .collect();
+    let tamper = |edit: &dyn Fn(&mut RegistryRow)| {
+        let mut rows = rows.clone();
+        for r in &mut rows {
+            edit(r);
+        }
+        let mut other = RegistryDoc::new("dev-x");
+        let _ = other.apply_rows(1, rows);
+        other.user_skills()[0].complete
+    };
+    assert!(tamper(&|_| {}));
+    assert!(!tamper(&|r| {
+        if r.fields.contains_key("chunkOf") {
+            r.fields.insert("chunkIndex".into(), json!(9));
+        }
+    }));
+    assert!(!tamper(&|r| {
+        if r.fields.contains_key("chunkOf") {
+            r.fields.insert("revision".into(), json!("other"));
+        }
+    }));
+    assert!(!tamper(&|r| {
+        if r.fields.contains_key("path") {
+            r.fields.insert("chunkCount".into(), json!(1));
+        }
+    }));
+    assert!(!tamper(&|r| {
+        if r.fields.contains_key("path") {
+            r.fields.insert("size".into(), json!(1));
+        }
+    }));
+}
+
+/// Review round 2, E: after concurrent replacements, retrying either
+/// operation writes nothing, even once a later put superseded it.
+#[test]
+fn user_config_replacement_replay_after_concurrent_puts_is_a_no_op() {
+    let mut a = RegistryDoc::new("dev-a");
+    let mut b = RegistryDoc::new("dev-b");
+    let id = a
+        .put_user_skill(
+            &skill("op-0", vec![file("0.md", "zero".into())]),
+            &user("dev-a"),
+            1,
+        )
+        .unwrap();
+    let mut server = HashMap::new();
+    let mut seq = 0u64;
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+
+    let mut pa = skill("op-a", vec![file("a.md", "from a".into())]);
+    pa.id = Some(id.clone());
+    let mut pb = skill("op-b", vec![file("b.md", "from b".into())]);
+    pb.id = Some(id.clone());
+    a.put_user_skill(&pa, &user("dev-a"), 10).unwrap();
+    b.put_user_skill(&pb, &user("dev-b"), 10).unwrap();
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    let winner = a.user_skills()[0].clone();
+    assert!(winner.complete);
+
+    // Each device retries both operations (a retry may run anywhere).
+    for doc in [&mut a, &mut b] {
+        assert_eq!(doc.put_user_skill(&pa, &user("dev-a"), 30).unwrap(), id);
+        assert_eq!(doc.put_user_skill(&pb, &user("dev-b"), 30).unwrap(), id);
+        assert_eq!(doc.pending_len(), 0);
+    }
+    assert_eq!(a.user_skills()[0], winner);
+
+    // A later put supersedes both; the retries still write nothing.
+    let mut pc = skill("op-c", vec![file("c.md", "newest".into())]);
+    pc.id = Some(id.clone());
+    a.put_user_skill(&pc, &user("dev-a"), 40).unwrap();
+    server_round(&mut server, &mut seq, &mut [&mut a, &mut b]);
+    for doc in [&mut a, &mut b] {
+        assert_eq!(doc.put_user_skill(&pa, &user("dev-a"), 50).unwrap(), id);
+        assert_eq!(doc.put_user_skill(&pb, &user("dev-b"), 50).unwrap(), id);
+        assert_eq!(doc.pending_len(), 0);
+        let s = &doc.user_skills()[0];
+        assert_eq!(s.files[0].content.as_deref(), Some("newest"));
+    }
+    // Different inputs under a used operation id conflict.
+    let mut changed = pa.clone();
+    changed.name = "renamed".into();
+    assert_eq!(
+        a.put_user_skill(&changed, &user("dev-a"), 60)
+            .unwrap_err()
+            .code,
+        WorkOutlineErrorCode::OperationConflict
+    );
 }

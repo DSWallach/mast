@@ -49,23 +49,42 @@ Id: `derive_id(operationId, "userInstruction")`.
 | `harnesses` | `"all"` (default: every harness that supports skills) or a list of harness ids |
 | `revision` | id of the current file set (the manifest) |
 | `fileCount`, `totalSize`, `manifestHash` | files, bytes and hash (sorted path, content hash, mode) of the current revision |
-| `recentOps` | the last 16 operation ids applied, so a retried put writes nothing |
-| `inputsHash` | hash of the creating put, so a retried create writes nothing |
 
 Id: `derive_id(operationId, "userSkill")`.
 
 **Revisions.** A put that changes the file set writes a whole new revision:
-every file (and chunk) row of the revision, the deletes of every other
-revision's rows the writer can see, and last the skill row, whose
+every file (and chunk) row of the revision, then the skill row, whose
 `revision`, `fileCount`, `totalSize` and `manifestHash` are one op with one
-clock. Readers show only the files of the skill row's `revision` and report
-`complete: false` until they all arrived and match `fileCount` and
-`manifestHash`. So two devices replacing one skill at once converge on one
-whole revision (the newer manifest), never a union of both file sets, and
-what readers see never exceeds the caps. The losing revision's rows are
-invisible and are deleted by the next put. A revision id derives from the
-put's operation id, so a revision is never rewritten after it was deleted.
-A put with an unchanged manifest writes only the skill row.
+clock, then the put record (below), then deletes of revisions that are
+provably superseded. Readers show only the files of the skill row's
+`revision` and report `complete: false` until every row arrived, each chunk
+names its file, index and revision, each file's joined content matches its
+`size` and `contentHash`, and the files match `fileCount` and `manifestHash`.
+So two devices replacing one skill at once converge on one whole revision
+(the newer manifest), never a union of both file sets, and what readers see
+never exceeds the caps. A put with an unchanged manifest writes only the
+skill row and the put record.
+
+The revision id derives from the skill id, the operation id and a nonce
+(`{deviceId}/{clock}`), so two writers, or two attempts of one operation,
+never share file or chunk ids.
+
+**Cleanup.** A put deletes only the rows of revisions that are provably
+superseded: the revision its own skill row replaces, revisions this device
+wrote, and revisions whose put record the server has confirmed while the
+confirmed skill row names another revision. A peer's revision whose put
+record has not arrived may still win, so its rows are kept even when some of
+its files are visible. A winning revision that is still syncing reads as
+incomplete and loses no data; losers are removed by a later put.
+
+**Put records.** Each put also writes a `userSkillFiles` row with id
+`derive_id("{skillId}/{operationId}", "userSkillPut")` and fields `putOf`,
+`skillId`, `revision`, `writer` and `inputsHash` (plus provenance). A put
+whose record exists, live or tombstoned, writes nothing (different inputs
+are an `operationConflict`), so a retried replacement can never overwrite
+newer content. Records are separate rows, so concurrent puts never race on a
+shared list. Only a retry after the record's tombstone was garbage collected
+(30 days) could write that operation's revision again.
 
 ### `userSkillFiles`
 
@@ -84,7 +103,7 @@ names the size, for example `Skill "release-notes" is 1.1 MiB (1153434 bytes),
 over the 1.0 MiB (1048576 bytes) limit per skill`.
 
 A registry op is capped at 15,000 UTF-16 units, so a file's content is split
-into chunks of at most 10,000 escaped units, which leaves room for the other
+into chunks of at most 9,000 escaped units, which leaves room for the other
 fields and their clocks (see *Size gate*). The file row holds chunk 0;
 continuation rows of the same kind hold the rest, keyed `{fileId}.{n}` with
 `chunkOf`, `skillId`, `revision`, `chunkIndex`, `content` and the same
@@ -98,9 +117,9 @@ more than one pushed batch.
 
 | field | rule |
 |---|---|
-| `event` | harness-neutral event name, at most 64 characters |
-| `matcher?` | at most 256 characters |
-| `command` | at most 4,000 characters |
+| `event` | harness-neutral event name, at most 64 characters, no control characters |
+| `matcher?` | at most 256 characters, no control characters |
+| `command` | at most 4,000 characters and 6,000 UTF-16 units once JSON-escaped |
 | `timeoutSecs?` | 1 to 3,600 |
 | `enabled` | default true |
 | `harnesses` | `"all"` or a list of harness ids |
@@ -125,11 +144,12 @@ narrows to its creating device.
 - **Creation** is one `upsert` whose id derives from the operation id and
   stores `inputsHash`. A replay with the same inputs returns the id and
   writes nothing, so it never undoes a later edit; different inputs are an
-  `operationConflict`; a tombstoned id is never revived. A skill put on an
-  existing skill whose operation id is in `recentOps` writes nothing.
+  `operationConflict`; a tombstoned id is never revived. A skill put whose
+  put record exists writes nothing (see *Put records*).
 - **Order keys.** Concurrent appends on two devices can share an order key.
-  Placing next to tied keys re-keys the whole list in display order
-  (`(orderKey, id)`) in the same mutation, then places.
+  Placing next to tied keys, or next to a key over 64 characters, re-keys
+  the whole list in display order (`(orderKey, id)`) in the same mutation,
+  then places.
 - **Edits** are `update` ops and stamp `updatedAt`.
 - Every touched row is observed into the local clock first, every op passes
   the size gate before anything is queued, and one mutation is one enqueue.
@@ -142,8 +162,17 @@ than the op that wrote it. A re-seed op over the 15,000-unit cap would be
 rejected by the edge and wedge the queue. So every write is checked twice:
 the op itself, and the row it produces in its re-seed encoding plus a reserve
 of 64 units per field. A write that fails either check is refused
-(`limitExceeded`) and nothing is queued. Import locators are capped at 512
-characters.
+(`limitExceeded`) and nothing is queued.
+
+The gate checks local state, but concurrent edits merge per field on the
+server, so a merged row could hold the largest value of every field. Every
+field is therefore bounded by construction so that even that row fits:
+harness and device lists hold at most 16 ids of 1 to 64 characters from
+`[A-Za-z0-9._:-]`; actor device, chat and message ids are at most 64
+characters; hook commands are at most 6,000 escaped units; hook events,
+matchers and import locators (at most 512 characters) have no control
+characters; order keys over 64 characters are re-keyed; chunks are at most
+9,000 escaped units. The worst-case row of each kind re-seeds under the cap.
 
 ## Edge precondition
 

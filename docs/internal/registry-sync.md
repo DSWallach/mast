@@ -188,9 +188,12 @@ instructions, skills and hooks (D-97). Every row carries `createdBy`,
 the skill row, so concurrent replacements converge on one whole file set;
 file content larger than one op is split into continuation rows of
 `userSkillFiles`; readers verify the hash and show the skill as incomplete
-until every row of its revision has arrived. Writes are size-checked against
-their re-seed encoding (fields plus clocks), so a server reset never produces
-an op over the cap. Only the user actor writes `userInstructions`; the system writes skills and
+until every row of its revision has arrived. A put deletes only revisions
+that are provably superseded, so a peer's in-flight revision is never lost,
+and a per-operation put record makes retries no-ops. Writes are size-checked
+against their re-seed encoding (fields plus clocks), and every field is
+bounded so that even a row merged from concurrent edits re-seeds under the
+cap. Only the user actor writes `userInstructions`; the system writes skills and
 hooks only to apply an import the user approved. Devices advertise
 `user-config-v1`; a peer without it ignores the kinds and, since none of its
 write or delete paths name them, keeps and re-seeds them unchanged. The edge
