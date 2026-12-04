@@ -364,9 +364,13 @@ async fn agents_file_import_approves_skills_and_hooks_and_a_reimport_keeps_the_u
     write(&rig.home().join(".claude/skills/fmt/SKILL.md"), &SKILL.replace("Run the formatter.", "Run cargo fmt."));
     write(&rig.home().join(".claude/settings.json"), &SETTINGS.replace("echo pre", "echo before"));
     let again = rig.prepare();
-    assert_eq!(again.fresh.len(), 2, "{:#?}", again.fresh);
+    // Only the skill and hook were proposed here; the text clauses are still new.
+    let edited: Vec<&Clause> =
+        again.fresh.iter().filter(|c| matches!(c.payload, Payload::Skill(_) | Payload::Hook(_))).collect();
+    assert_eq!(edited.len(), 2, "{:#?}", again.fresh);
+    assert_eq!(again.fresh.len(), fresh.len(), "the edited skill and hook, and the unproposed text clauses");
     assert_eq!(again.source_changed.len(), 2);
-    for clause in &again.fresh {
+    for clause in edited {
         let outcome = rig.propose(clause).unwrap();
         rig.import.review(&rig.service, &rig.host, &outcome.proposal_id, true, now()).unwrap();
     }
