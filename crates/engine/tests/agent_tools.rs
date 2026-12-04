@@ -16479,3 +16479,90 @@ async fn a_nested_manager_reaches_the_live_enclosing_managers_and_its_parent() {
     assert!(deep_up.contains(&successor), "{deep_up:?}");
     assert!(!deep_up.contains(&CHAT.to_owned()), "the superseded holder is not reachable: {deep_up:?}");
 }
+
+// ---- the directive lifetime (T15) ----------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_manager_or_coordinator_sets_the_directive_lifetime_and_only_on_a_cited_user_message() {
+    let (rig, _item) = role_rig("lifetime").await;
+    let manager = build_token(&rig, CHAT);
+    let worker = build_token(&rig, "lifetime-worker");
+    let set = json!({ "level": "space", "days": 14, "sourceMessageId": "u-lifetime", "idempotencyKey": "life" });
+
+    // Workers, Leads and reviewers are read-only.
+    let refused = tool(&rig, worker.token(), "directive_lifetime_set", set.clone()).await.unwrap_err();
+    assert!(
+        refused.contains("not available to this role") || refused.contains("Only David"),
+        "{refused}"
+    );
+    // A Manager needs a verified user message of its own chat.
+    let unverified = tool(&rig, manager.token(), "directive_lifetime_set", set.clone()).await.unwrap_err();
+    assert!(unverified.contains("Not set"), "{unverified}");
+    let mut uncited = set.clone();
+    uncited.as_object_mut().unwrap().remove("sourceMessageId");
+    let uncited = tool(&rig, manager.token(), "directive_lifetime_set", uncited).await.unwrap_err();
+    assert!(uncited.contains("sourceMessageId is required"), "{uncited}");
+    let out_of_range = json!({ "level": "space", "days": 91, "sourceMessageId": "u-lifetime", "idempotencyKey": "far" });
+    assert!(tool(&rig, manager.token(), "directive_lifetime_set", out_of_range).await.is_err());
+
+    // A user directive on the built-in lifetime, then the cited setting re-dates it.
+    let recorded = rig
+        .client
+        .call(
+            methods::PROPOSE_DIRECTIVE,
+            json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "decision",
+                    "text": PM_007, "operationId": "lifetime-pm-007" }),
+        )
+        .await
+        .unwrap();
+    let id = recorded["directiveId"].as_str().unwrap().to_owned();
+    let before = directive(&rig, &id).lapses_at().expect("a dated directive");
+    push_message(&rig, CHAT, "u-lifetime", mast_doc::MessageRole::User, "Make directives last two weeks in this Space.", now_ms());
+    let reply = tool(&rig, manager.token(), "directive_lifetime_set", set.clone()).await.unwrap();
+    assert_eq!((reply["lifetime"].as_str(), reply["source"].as_str()), (Some("14 d"), Some("space")), "{reply}");
+    let after = directive(&rig, &id).lapses_at().unwrap();
+    assert_eq!(after - before, 7 * 24 * 60 * 60 * 1000, "the default row moves to its anchor plus 14 d");
+    // The retry changes nothing.
+    tool(&rig, manager.token(), "directive_lifetime_set", set).await.unwrap();
+    assert_eq!(directive(&rig, &id).lapses_at(), Some(after));
+
+    // Anyone listed may read it.
+    let got = tool(&rig, manager.token(), "directive_lifetime_get", json!({})).await.unwrap();
+    assert_eq!((got["lifetime"].as_str(), got["space"].as_str()), (Some("14 d"), Some("14 d")), "{got}");
+
+    // Acceptance 10: the list and the block show every in-force row's lapse.
+    let list = tool(&rig, manager.token(), "directive_list", json!({})).await.unwrap();
+    let row = &list["inForce"][0];
+    assert_eq!(
+        (row["lapse"].as_str(), row["lapsesAt"].as_i64(), row["lapseBasis"].as_str(), row["lapseSource"].as_str(), row["lifetime"].as_str()),
+        (Some("at"), Some(after), Some("default"), Some("space"), Some("14 d")),
+        "{list}"
+    );
+    let views = rig.core.workspace.directive_views(SPACE, now_ms());
+    let block = mast_proto::directives_render::render_directive_block(
+        &views,
+        None,
+        &mast_proto::directives_render::BlockOptions { project_title: "p", ..Default::default() },
+    )
+    .expect("a block")
+    .text;
+    let stamp = chrono::DateTime::from_timestamp_millis(after).unwrap().format("%Y-%m-%d %H:%M UTC").to_string();
+    assert!(block.contains(&format!("(lapses {stamp})")), "{block}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_orchestrator_with_no_workers_may_not_set_the_directive_lifetime() {
+    let a = answer_rig().await;
+    push_message(&a.rig, CHAT, "u-life", mast_doc::MessageRole::User, "Directives last 3 days.", now_ms());
+    let refused = tool(
+        &a.rig,
+        &a.orchestrator,
+        "directive_lifetime_set",
+        json!({ "level": "space", "days": 3, "sourceMessageId": "u-life", "idempotencyKey": "life" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("Only David"), "{refused}");
+    let got = tool(&a.rig, &a.orchestrator, "directive_lifetime_get", json!({})).await.unwrap();
+    assert_eq!((got["lifetime"].as_str(), got["source"].as_str()), (Some("7 d"), Some("builtin")), "{got}");
+}
