@@ -610,7 +610,12 @@ impl WorkItemDetails {
                 .flex_wrap()
                 .items_start()
                 .gap(px(10.0))
-                .child(ledger_table_scroll(layout.table_min_width(), &table_scroll, table, theme.page_bg()))
+                .child(ledger_table_scroll(
+                    layout.table_min_width(),
+                    &table_scroll,
+                    table,
+                    living_docs_fade_fill(self.panel_surface, theme),
+                ))
                 // The columns follow last frame's width; once this frame is
                 // laid out, redraw if the fit changed (a resize, a pane).
                 .child({
@@ -1422,5 +1427,43 @@ impl WorkItemDetails {
         self.living_docs.ledger = Load::Ready(ledger::sample_reply(LAUNCH, API, now));
         self.living_docs.chosen = Some("repo:docs/plans/v031.md".into());
         cx.notify();
+    }
+}
+
+/// The colour the table's edge fades end in: the surface the table sits on. As
+/// the Item tab the details paint the right pane's fill (`panel_surface`), else
+/// the page background.
+fn living_docs_fade_fill(panel_surface: bool, theme: &Theme) -> gpui::Hsla {
+    if panel_surface {
+        theme.panel_bg()
+    } else {
+        theme.page_bg()
+    }
+}
+
+#[cfg(test)]
+mod fade_fill_tests {
+    use crate::theme::{Appearance, Theme};
+    use crate::ui_style::UiStyle;
+    use mast_theme::{AccentSelection, SurfacePreference};
+
+    use super::living_docs_fade_fill;
+
+    #[test]
+    fn edge_fades_end_in_the_surface_the_table_sits_on() {
+        let pairs = [(Appearance::Light, "mast-light"), (Appearance::Dark, "mast-dark")];
+        for (appearance, id) in pairs {
+            let accent = AccentSelection::ThemeDefault;
+            let base = Theme::for_selection(appearance, id, accent, SurfacePreference::ALL[0]);
+            for style in [UiStyle::MINIMAL, UiStyle::GUIDED] {
+                let theme = base.clone().with_ui_style(style);
+                let layout = style.layout;
+                let item_tab = living_docs_fade_fill(true, &theme);
+                assert_eq!(item_tab, theme.panel_bg(), "{id} {layout:?}: Item tab");
+                assert_ne!(item_tab, theme.page_bg(), "{id} {layout:?}: tinted pane");
+                let page = living_docs_fade_fill(false, &theme);
+                assert_eq!(page, theme.page_bg(), "{id} {layout:?}: page");
+            }
+        }
     }
 }
