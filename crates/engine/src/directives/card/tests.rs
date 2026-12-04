@@ -39,6 +39,7 @@ fn row(
     provisional: bool,
     created_at: i64,
 ) -> DirectiveView {
+    let approved = status == DirectiveStatus::Active && !provisional;
     DirectiveView {
         id: id.into(),
         label: label.into(),
@@ -52,7 +53,7 @@ fn row(
         source,
         status,
         provisional,
-        approved: status == DirectiveStatus::Active && !provisional,
+        approved,
         weight: Default::default(),
         undoable: false,
         overrides: None,

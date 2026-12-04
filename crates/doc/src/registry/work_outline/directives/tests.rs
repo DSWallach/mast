@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use mast_proto::directives::{
     DirectiveAcceptScope, DirectiveDecision, DirectiveDecisionAction, DirectiveScope,
-    DirectiveStatus, text_hash,
+    DirectiveStatus, DirectiveWeight, effective_overrides, text_hash,
 };
 use mast_proto::work_outline::{
     AssignChatToWorkItemParams, CreateWorkItemParams, SetDirectiveAutoAcceptParams, UpdateWorkItemParams,
@@ -840,4 +840,216 @@ mod enforcement {
         directive_id(apply(&mut doc, propose("d-new", "Desktop slots a\u{2013}f.", &[old.as_str()], None)));
         assert!(matches!(doc.directive_refresh("c1", NOW), DirectiveRefresh::Needed { .. }));
     }
+}
+
+// ── ledger v2 (T3): kinds, approval, lapse, Renew, Seen ─────────────────────
+
+const HOUR: i64 = 60 * 60 * 1000;
+const DAY: i64 = 24 * HOUR;
+
+fn propose_kind(op: &str, kind: DirectiveKind, scope: DirectiveScope, overrides: Option<DirectiveOverrides>) -> WorkOutlineMutation {
+    WorkOutlineMutation::ProposeDirective(Box::new(ProposeDirectiveParams {
+        space_id: Some(SPACE.into()),
+        scope,
+        kind,
+        topic: String::new(),
+        text: format!("text of {op}"),
+        source: None,
+        supersedes: Vec::new(),
+        expires_when: None,
+        rationale: None,
+        overrides,
+        operation_id: op.into(),
+    }))
+}
+
+fn user_at(doc: &mut RegistryDoc, mutation: WorkOutlineMutation, at: i64) -> Outcome<WorkOutlineMutateReply> {
+    let device = doc.device_id().to_owned();
+    doc.apply_work_outline_mutation(&mutation, &user(&device), at)
+}
+
+fn view_at(doc: &RegistryDoc, id: &str, at: i64) -> DirectiveView {
+    doc.directive_views(SPACE, at).into_iter().find(|v| v.id == id).unwrap()
+}
+
+#[test]
+fn directive_legacy_kinds_can_no_longer_be_proposed() {
+    let mut doc = doc_with_spaces("dev-a");
+    for kind in [DirectiveKind::Rule, DirectiveKind::Preference, DirectiveKind::Unknown] {
+        let error = apply(&mut doc, propose_kind("op-x", kind, DirectiveScope::space_root(), None)).unwrap_err();
+        assert_eq!(error.code, WorkOutlineErrorCode::Invalid, "{kind:?}");
+    }
+    for (op, kind) in [("f", DirectiveKind::Focus), ("t", DirectiveKind::Task), ("d", DirectiveKind::Decision)] {
+        let id = directive_id(apply(&mut doc, propose_kind(op, kind, DirectiveScope::space_root(), None)));
+        let record = doc.directive_records(SPACE).into_iter().find(|r| r.id == id).unwrap();
+        assert_eq!(record.ledger_version, LEDGER_VERSION_2);
+        assert_eq!(record.kind, kind);
+    }
+    assert!(doc.directive_records(SPACE).len() == 3, "refusals write nothing");
+}
+
+#[test]
+fn directive_override_requires_a_target() {
+    let mut doc = doc_with_spaces("dev-a");
+    let error = apply(&mut doc, propose_kind("o1", DirectiveKind::Override, DirectiveScope::space_root(), None)).unwrap_err();
+    assert_eq!(error.code, WorkOutlineErrorCode::Invalid);
+    // Only an override takes a target.
+    let target = DirectiveOverrides::Text { scope: DirectiveScope::space_root(), quote: "No builds on the laptop".into() };
+    let error = apply(&mut doc, propose_kind("d1", DirectiveKind::Decision, DirectiveScope::space_root(), Some(target.clone())))
+        .unwrap_err();
+    assert_eq!(error.code, WorkOutlineErrorCode::Invalid);
+    // An empty quote or an unknown instruction is refused.
+    let empty = DirectiveOverrides::Text { scope: DirectiveScope::space_root(), quote: "  ".into() };
+    assert!(apply(&mut doc, propose_kind("o2", DirectiveKind::Override, DirectiveScope::space_root(), Some(empty))).is_err());
+    let missing = DirectiveOverrides::Instruction { instruction_id: "no-such-instruction".into() };
+    assert!(apply(&mut doc, propose_kind("o3", DirectiveKind::Override, DirectiveScope::space_root(), Some(missing))).is_err());
+    let id = directive_id(apply(&mut doc, propose_kind("o4", DirectiveKind::Override, DirectiveScope::space_root(), Some(target.clone()))));
+    assert_eq!(view(&doc, &id).overrides, Some(target));
+}
+
+#[test]
+fn directive_agent_override_is_inert_until_approved_then_lapses_24_hours_after_approval() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let target = DirectiveOverrides::Text { scope: DirectiveScope::space_root(), quote: "No builds on the laptop".into() };
+    let id = directive_id(apply_as(
+        &mut doc,
+        &agent("c1"),
+        propose_kind("o1", DirectiveKind::Override, DirectiveScope::space_root(), Some(target)),
+    ));
+    let proposed = view_at(&doc, &id, NOW + HOUR);
+    assert_eq!(proposed.status, DirectiveStatus::Active);
+    assert_eq!(proposed.weight, DirectiveWeight::Inert);
+    assert!(!proposed.has_effect() && !proposed.approved);
+    assert!(effective_overrides(&doc.directive_views(SPACE, NOW + HOUR)).is_empty());
+
+    let approved_at = NOW + 2 * DAY;
+    user_at(&mut doc, review("rv-1", vec![decide(&id, DirectiveDecisionAction::Approve)], None), approved_at).unwrap();
+    let live = view_at(&doc, &id, approved_at + DAY - 1);
+    assert_eq!(live.weight, DirectiveWeight::Override);
+    assert_eq!(live.expires_when, Some(DirectiveExpiry::At { at: approved_at + DAY }));
+    assert!(matches!(view_at(&doc, &id, approved_at + DAY).status, DirectiveStatus::Expired { .. }));
+}
+
+#[test]
+fn directive_agent_cannot_set_an_override_lapse() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let target = DirectiveOverrides::Text { scope: DirectiveScope::space_root(), quote: "No builds".into() };
+    let mut mutation = propose_kind("o1", DirectiveKind::Override, DirectiveScope::space_root(), Some(target));
+    if let WorkOutlineMutation::ProposeDirective(params) = &mut mutation {
+        params.expires_when = Some(DirectiveExpiry::At { at: NOW + 30 * DAY });
+    }
+    assert_eq!(apply_as(&mut doc, &agent("c1"), mutation).unwrap_err().code, WorkOutlineErrorCode::Unauthorized);
+}
+
+#[test]
+fn directive_user_sets_the_override_lapse_when_approving() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let target = DirectiveOverrides::Text { scope: DirectiveScope::space_root(), quote: "No builds".into() };
+    let id = directive_id(apply_as(
+        &mut doc,
+        &agent("c1"),
+        propose_kind("o1", DirectiveKind::Override, DirectiveScope::space_root(), Some(target)),
+    ));
+    let mut decision = decide(&id, DirectiveDecisionAction::Approve);
+    decision.expires_at = Some(NOW + 3 * DAY);
+    user_at(&mut doc, review("rv", vec![decision], None), NOW + HOUR).unwrap();
+    assert_eq!(view_at(&doc, &id, NOW + 2 * HOUR).expires_when, Some(DirectiveExpiry::At { at: NOW + 3 * DAY }));
+    // A lapse in the past is refused.
+    let mut stale = decide(&id, DirectiveDecisionAction::Approve);
+    stale.expires_at = Some(NOW);
+    assert!(user_at(&mut doc, review("rv-2", vec![stale], None), NOW + HOUR).is_err());
+}
+
+#[test]
+fn directive_item_scoped_row_lapses_on_completion() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    let id = directive_id(apply(&mut doc, propose_kind("t1", DirectiveKind::Task, DirectiveScope::work_item(w.clone()), None)));
+    assert_eq!(view(&doc, &id).expires_when, Some(DirectiveExpiry::ItemCompleted { work_item_id: w.clone() }));
+    assert_eq!(view_at(&doc, &id, NOW + 30 * DAY).status, DirectiveStatus::Active, "no time lapse");
+    apply(
+        &mut doc,
+        WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+            work_item_id: w,
+            changes: WorkItemChanges { status: Some(WorkItemStatus::Completed), ..Default::default() },
+            operation_id: "done".into(),
+        }),
+    )
+    .unwrap();
+    assert!(matches!(status(&doc, &id), DirectiveStatus::Expired { .. }));
+}
+
+#[test]
+fn directive_space_root_row_lapses_7_days_after_approval_and_renew_moves_it() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let id = directive_id(apply_as(
+        &mut doc,
+        &agent("c1"),
+        propose_kind("d1", DirectiveKind::Decision, DirectiveScope::space_root(), None),
+    ));
+    let pending = view(&doc, &id);
+    assert_eq!(pending.status, DirectiveStatus::Active, "in force unapproved");
+    assert_eq!(pending.weight, DirectiveWeight::Unapproved);
+    assert_eq!(pending.expires_when, Some(DirectiveExpiry::At { at: NOW + 7 * DAY }));
+
+    let approved_at = NOW + 3 * DAY;
+    user_at(&mut doc, review("rv", vec![decide(&id, DirectiveDecisionAction::Approve)], None), approved_at).unwrap();
+    let lapse = approved_at + 7 * DAY;
+    assert_eq!(view_at(&doc, &id, approved_at).expires_when, Some(DirectiveExpiry::At { at: lapse }));
+    assert_eq!(view_at(&doc, &id, lapse - 1).status, DirectiveStatus::Active);
+    assert!(matches!(view_at(&doc, &id, lapse).status, DirectiveStatus::Expired { .. }));
+
+    user_at(&mut doc, review("renew", vec![decide(&id, DirectiveDecisionAction::Renew)], None), lapse - HOUR).unwrap();
+    assert_eq!(view_at(&doc, &id, lapse).expires_when, Some(DirectiveExpiry::At { at: lapse + 7 * DAY }));
+    assert_eq!(view_at(&doc, &id, lapse).status, DirectiveStatus::Active);
+    // Renew is the user's: agents cannot.
+    let renew = review("renew-agent", vec![decide(&id, DirectiveDecisionAction::Renew)], None);
+    assert_eq!(apply_as(&mut doc, &agent("c1"), renew).unwrap_err().code, WorkOutlineErrorCode::Unauthorized);
+}
+
+#[test]
+fn directive_renew_needs_a_dated_lapse() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    let id = directive_id(apply(&mut doc, propose_kind("t1", DirectiveKind::Task, DirectiveScope::work_item(w), None)));
+    assert!(apply(&mut doc, review("renew", vec![decide(&id, DirectiveDecisionAction::Renew)], None)).is_err());
+}
+
+#[test]
+fn directive_cited_row_is_approved_at_once_and_undoable_until_seen() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let old = directive_id(apply(&mut doc, propose("op-old", "One job per slot a/b/c", &[], None)));
+    let new = directive_id(apply_as(&mut doc, &agent("c1"), propose("op-new", "Use slots a–f", &[&old], Some(cited("c1")))));
+    let fresh = view(&doc, &new);
+    assert!(fresh.approved && !fresh.provisional && fresh.undoable);
+    assert!(matches!(status(&doc, &old), DirectiveStatus::Superseded { .. }));
+    assert_eq!(fresh.expires_when, Some(DirectiveExpiry::At { at: NOW + 7 * DAY }));
+
+    // Seen ends Undo; a later reject is refused (retire instead).
+    apply(&mut doc, review("seen", vec![decide(&new, DirectiveDecisionAction::Seen)], None)).unwrap();
+    assert!(!view(&doc, &new).undoable);
+    assert!(apply(&mut doc, review("undo", vec![decide(&new, DirectiveDecisionAction::Reject)], None)).is_err());
+    assert!(matches!(status(&doc, &old), DirectiveStatus::Superseded { .. }));
+}
+
+#[test]
+fn directive_undo_restores_what_it_replaced() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let old = directive_id(apply(&mut doc, propose("op-old", "One job per slot a/b/c", &[], None)));
+    let new = directive_id(apply_as(&mut doc, &agent("c1"), propose("op-new", "Use slots a–f", &[&old], Some(cited("c1")))));
+    apply(&mut doc, review("undo", vec![decide(&new, DirectiveDecisionAction::Reject)], None)).unwrap();
+    assert!(matches!(status(&doc, &new), DirectiveStatus::Rejected { .. }));
+    assert_eq!(status(&doc, &old), DirectiveStatus::Active);
 }

@@ -1826,3 +1826,5 @@ pub struct CompareDirectiveSetsParams {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod v2_tests;
