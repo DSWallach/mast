@@ -29,9 +29,10 @@
 //! ones in force or pending as v2 rows; a legacy `rule` or `preference` in
 //! force then waits for the user's choice ([`DirectiveView::migration_choice`]):
 //! make it an instruction, keep it as an override, or retire it. Until then
-//! it stays in force (an approved one at approved weight, an agent's or an
-//! import's proposal at unapproved weight) and its lapse is suspended; an
-//! item-scoped one still lapses with its item (D-99).
+//! an approved one stays in force at approved weight with its lapse
+//! suspended (an item-scoped one still lapses with its item, D-99); an
+//! agent's or an import's proposal is in force at unapproved weight and
+//! lapses 7 days after it was recorded.
 //!
 //! Model and rules: `docs/internal/directives.md`. All enums are lenient.
 
@@ -731,11 +732,12 @@ pub struct DirectiveView {
     pub undoable: bool,
     /// Ledger migration (T5, D-98): a legacy `rule` or `preference` in force
     /// that waits for the user's choice (make instruction, keep as override,
-    /// or retire). Until then it stays in force (an approved one at approved
-    /// weight, an agent's or an import's proposal at unapproved weight) with
-    /// its lapse suspended; an item-scoped one still lapses with its item
-    /// (D-99). Approve and Accept all do not answer it, so an approval never
-    /// starts a 7-day clock on a legacy kind.
+    /// or retire). Until then an approved one stays in force at approved
+    /// weight with its lapse suspended (an item-scoped one still lapses with
+    /// its item, D-99); an agent's or an import's proposal is in force at
+    /// unapproved weight and keeps its creation-time lapse. Approve and
+    /// Accept all do not answer it, so an approval never starts a 7-day
+    /// clock on a legacy kind.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub migration_choice: bool,
     /// What an `override` overrides.
@@ -1127,10 +1129,11 @@ pub fn resolve_directives(
         .iter()
         .map(|record| {
             let (base, auto_confirmed_at) = bases[record.id.as_str()];
-            // T5: a migrated legacy rule waits for the user's migration
-            // choice with its lapse suspended; the choice retires it.
-            let expires_when =
-                if record.is_v2() && record.kind.is_legacy() { None } else { effective_expiry(record) };
+            // T5: an approved migrated legacy rule waits for the user's
+            // migration choice with its lapse suspended; the choice retires
+            // it. An unapproved proposal keeps its creation-time lapse.
+            let suspended = record.is_v2() && record.kind.is_legacy() && base == Base::Approved;
+            let expires_when = if suspended { None } else { effective_expiry(record) };
             // D-99: a ledger-v2 row tied to a work item lapses when the item
             // completes, whatever its other lapse (an override's 24 hours).
             let scope_item_completed = record

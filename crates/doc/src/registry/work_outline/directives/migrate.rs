@@ -13,7 +13,7 @@
 //! | v1 row | written |
 //! |---|---|
 //! | in force (approved, confirmed or provisional) | `ledgerVersion: 2`; with no lapse, `itemCompleted` for an item-scoped row, else 7 days from now (D-99) |
-//! | proposed (agent or import) | `ledgerVersion: 2`; the lapse its v1 reading had, 7 days from creation (D-88); none for a legacy rule, which waits for the choice |
+//! | proposed (agent or import) | `ledgerVersion: 2`; the lapse its v1 reading had, 7 days from creation (D-88) (a legacy rule too; it waits for the choice until then) |
 //! | legacy `rule` / `preference` in force | `ledgerVersion: 2`, no lapse of its own (an item-scoped one still lapses with its item, D-99): it waits for the user's choice ([`DirectiveView::migration_choice`]) |
 //! | rejected, expired, superseded | nothing (they keep their v1 reading) |
 //!
@@ -115,10 +115,9 @@ fn migrate_row(
         DirectiveStatus::Proposed => {
             // D-88: in force unapproved now, lapsing when the v1 reading
             // would have rejected it as unreviewed.
-            // A legacy rule's lapse is suspended until the user's choice.
             let due = record.created_at.saturating_add(dlimits::UNREVIEWED_EXPIRY_MS);
             let sooner = matches!(record.expires_when, Some(DirectiveExpiry::At { at }) if at <= due);
-            if !sooner && !record.kind.is_legacy() {
+            if !sooner {
                 lapse = Some(DirectiveExpiry::At { at: due });
             }
         }

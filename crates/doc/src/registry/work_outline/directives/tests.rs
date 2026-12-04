@@ -1692,24 +1692,23 @@ fn a_legacy_rule_is_answered_only_by_a_migration_choice() {
 }
 
 #[test]
-fn an_agent_proposed_legacy_rule_takes_no_lapse_from_an_approval() {
+fn an_unapproved_legacy_proposal_waits_for_the_choice_and_lapses_at_creation_plus_7_days() {
     let mut f = legacy_fixture();
     set_kind(&mut f.doc, &f.proposed, DirectiveKind::Rule);
     f.doc.upsert_device(&peer("dev-b", "desktop", Some(DAY), true)).unwrap();
     f.doc.migrate_directive_ledger(SPACE, NOW).unwrap();
     let mut doc = f.doc;
     let rule = f.proposed;
-    let lapse = None;
+    let due = record(&doc, &rule).created_at + mast_proto::directives::limits::UNREVIEWED_EXPIRY_MS;
+    let lapse = Some(DirectiveExpiry::At { at: due });
     let waiting = view(&doc, &rule);
     assert!(waiting.migration_choice && !waiting.approved && waiting.awaits_review(), "{waiting:?}");
     assert_eq!(waiting.weight, DirectiveWeight::Unapproved, "in force at unapproved weight");
-    assert_eq!(record(&doc, &rule).expires_when, lapse, "its lapse is suspended until the choice");
-    // Past creation + 7 days it is still in force and still waiting.
-    let created = record(&doc, &rule).created_at;
-    let late = view_at(&doc, &rule, created + mast_proto::directives::limits::UNREVIEWED_EXPIRY_MS + DAY);
-    assert!(late.in_force() && late.migration_choice && late.awaits_review(), "{late:?}");
-    // Approve is refused and Accept all leaves it: no approval starts a
-    // 7-day clock on a legacy kind.
+    assert_eq!(record(&doc, &rule).expires_when, lapse, "the proposal keeps its creation-time lapse");
+    assert!(view_at(&doc, &rule, due - 1).migration_choice);
+    assert!(matches!(view_at(&doc, &rule, due).status, DirectiveStatus::Expired { .. }), "it lapses at creation + 7 days");
+    // A plain Approve is refused and Accept all leaves it: no approval
+    // starts a 7-day clock on a legacy kind.
     assert_eq!(
         apply(&mut doc, review("ap-1", vec![choose(&rule, DirectiveDecisionAction::Approve)], None)).unwrap_err().code,
         WorkOutlineErrorCode::Invalid
@@ -1752,18 +1751,17 @@ fn the_migration_preview_writes_nothing() {
 }
 
 #[test]
-fn a_waiting_legacy_rule_ignores_a_stored_lapse() {
-    // A legacy rule migrated with a creation-time `at` (an earlier build
-    // stored one) is still waiting for its choice after that instant.
-    let mut f = legacy_fixture();
-    set_kind(&mut f.doc, &f.proposed, DirectiveKind::Rule);
-    f.doc.upsert_device(&peer("dev-b", "desktop", Some(DAY), true)).unwrap();
-    f.doc.migrate_directive_ledger(SPACE, NOW).unwrap();
-    let due = record(&f.doc, &f.proposed).created_at + mast_proto::directives::limits::UNREVIEWED_EXPIRY_MS;
-    let set = BTreeMap::from([("expiresWhen".to_owned(), json!({"kind": "at", "at": due}))]);
-    f.doc.commit(vec![Planned::update(KIND_DIRECTIVES, &f.proposed, set)], &[]).unwrap();
-    assert!(matches!(record(&f.doc, &f.proposed).expires_when, Some(DirectiveExpiry::At { .. })));
-    let late = view_at(&f.doc, &f.proposed, due + DAY);
+fn an_approved_legacy_rule_awaiting_the_choice_has_no_lapse() {
+    // Migrated with no lapse, and a stored `at` (an earlier build wrote one)
+    // is ignored while it waits for the choice.
+    let (mut doc, rule) = legacy_rule_doc();
+    assert_eq!(record(&doc, &rule).expires_when, None);
+    let far = view_at(&doc, &rule, NOW + 60 * DAY);
+    assert!(far.in_force() && far.approved && far.migration_choice, "{far:?}");
+    let set = BTreeMap::from([("expiresWhen".to_owned(), json!({"kind": "at", "at": NOW + DAY}))]);
+    doc.commit(vec![Planned::update(KIND_DIRECTIVES, &rule, set)], &[]).unwrap();
+    assert!(matches!(record(&doc, &rule).expires_when, Some(DirectiveExpiry::At { .. })));
+    let late = view_at(&doc, &rule, NOW + 2 * DAY);
     assert!(late.in_force() && late.migration_choice && late.awaits_review(), "{late:?}");
     assert_eq!(late.expires_when, None);
 }
