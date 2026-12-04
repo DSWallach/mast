@@ -714,9 +714,21 @@ fn review_schema_matches_serde_types() {
 }
 
 #[test]
-fn review_publish_declares_step_and_highlight_fields_in_both_profiles() {
+fn review_publish_names_step_fields_in_both_profiles() {
     use tool_catalog::ToolCatalogProfile;
-    for profile in [ToolCatalogProfile::Full, ToolCatalogProfile::Compact] {
+    // The compact profile names the step fields in its description; its
+    // schema stays small to fit the per-tool budget.
+    let mut compact = artifact_catalog()
+        .into_iter()
+        .find(|def| def.name == agent_tool_names::REVIEW_PUBLISH)
+        .unwrap();
+    ToolCatalogProfile::Compact.shape(&mut compact);
+    assert_eq!(compact.input_schema["properties"]["review"]["properties"]["summary"]["type"], "string");
+    for field in ["summary", "id", "title", "file", "hunks", "newStart", "newEnd", "what", "why", "risk", "riskNote", "tags", "warnings"] {
+        assert!(compact.description.contains(field), "compact lacks {field}: {}", compact.description);
+    }
+    {
+        let profile = ToolCatalogProfile::Full;
         let mut def = artifact_catalog()
             .into_iter()
             .find(|def| def.name == agent_tool_names::REVIEW_PUBLISH)

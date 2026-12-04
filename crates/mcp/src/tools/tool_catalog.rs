@@ -805,32 +805,6 @@ fn review_schema() -> Value {
        "description": "With prUrl, pr is required. With target, Mast supplies pr when omitted."})
 }
 
-/// The compact `review` schema: every field name a step, highlight and
-/// suggested comment needs, typed, without descriptions, hash fields or the
-/// highlight kind list (C29).
-fn compact_review_schema() -> Value {
-    let string = json!({"type": "string"});
-    let line = json!({"type": "integer"});
-    json!({"type": "object", "properties": {
-        "schema": {"type": "string", "enum": ["mast.review/v1"]},
-        "pr": {"type": "object"},
-        "summary": string,
-        "steps": {"type": "array", "items": {"type": "object", "properties": {
-            "id": string, "title": string, "file": string,
-            "hunks": {"type": "array", "items": {"type": "object", "properties": {"newStart": line, "newEnd": line}, "required": ["newStart", "newEnd"]}},
-            "what": string, "why": string, "risk": {"type": "string", "enum": ["none", "low", "med", "high"]},
-            "riskNote": string, "tags": {"type": "array", "items": string}
-        }, "required": ["id", "title", "file", "hunks", "what", "why", "risk", "riskNote", "tags"]}},
-        "highlights": {"type": "array", "items": {"type": "object", "properties": {
-            "kind": string, "severity": string, "text": string,
-            "anchor": {"type": "object", "properties": {"file": string, "side": {"type": "string", "enum": ["left", "right"]}, "startLine": line, "endLine": line}, "required": ["file", "side", "startLine", "endLine"]}
-        }, "required": ["kind", "severity", "text", "anchor"]}},
-        "questions": {"type": "array", "items": string},
-        "suggestedComments": {"type": "array", "items": {"type": "object", "properties": {"anchor": {"type": "object"}, "body": string, "severity": string}, "required": ["anchor", "body", "severity"]}},
-        "verdictHint": string
-    }, "required": ["schema", "summary", "steps", "highlights", "questions", "suggestedComments"]})
-}
-
 /// Chat diff target tools (agent mode only; `m0-contract.md`, "Amendment:
 /// chat diff targets"). The engine binds for the calling Chat only.
 pub(super) const DIFF_TARGET_TOOLS: [&str; 1] = [agent_tool_names::BIND_CHAT_WORKTREE];
@@ -1287,8 +1261,24 @@ impl ToolCatalogProfile {
                 tool.description = "Read this chat's published review, or null. Select with prUrl or target (kind pr or branch, headSha, repo, base fields); omit both for the latest.";
             }
             agent_tool_names::REVIEW_PUBLISH => {
-                tool.description = "Publish a mast.review/v1 review for target (or prUrl+headSha+review.pr). summary is one string. Anchors off the diff are moved or dropped with warnings.";
-                tool.input_schema["properties"]["review"] = compact_review_schema();
+                // Names the step fields in one line instead of typing them in
+                // the schema (per-tool budget); the first invalid call's error
+                // carries the complete example (C29).
+                tool.description = "Publish a mast.review/v1 review for target (or prUrl+headSha+review.pr). summary: one string. Steps need id, title, file, hunks[{newStart,newEnd}], what, why, risk, riskNote, tags. Off-diff anchors: warnings.";
+                tool.input_schema["properties"]["review"] = json!({
+                    "type": "object",
+                    "properties": {
+                        "schema": {"type": "string", "enum": ["mast.review/v1"]},
+                        "pr": {"type": "object"},
+                        "summary": {"type": "string"},
+                        "steps": {"type": "array", "items": {"type": "object"}},
+                        "highlights": {"type": "array", "items": {"type": "object"}},
+                        "questions": {"type": "array", "items": {"type": "string"}},
+                        "suggestedComments": {"type": "array", "items": {"type": "object"}},
+                        "verdictHint": {"type": "string"}
+                    },
+                    "required": ["schema", "summary", "steps", "highlights", "questions", "suggestedComments"]
+                });
             }
             mast_proto::mast_management::TOOL => {
                 tool.description = "Personal assistant only: view/manage Mast across all Spaces (schedules, sessions, Spaces, devices, outline, settings). Call with {} for guide.";
