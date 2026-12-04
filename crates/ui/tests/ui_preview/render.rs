@@ -208,6 +208,7 @@ pub fn render(
                     shell.into()
                 }
                 "diagram-card" => mast_ui::snapshot::diagram_card_fixture(cx).into(),
+                "role-stripes" => mast_ui::snapshot::role_stripes_fixture(cx).into(),
                 "handoff" => mast_ui::snapshot::handoff_fixture(data_dir, cx).into(),
                 "builds" => mast_ui::snapshot::builds_fixture(data_dir, window, cx).into(),
                 "palette" => mast_ui::snapshot::palette_fixture(data_dir, window, cx).into(),

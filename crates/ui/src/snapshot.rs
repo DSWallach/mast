@@ -1911,6 +1911,39 @@ pub fn diagram_card_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
     crate::artifacts::preview_thumb::snapshot_fixture(cx)
 }
 
+/// Worker, Lead, Manager, Coordinator and Pinned rows side by side with the
+/// Worker colour on, each wearing its role rail as in the outline, so close
+/// role hues can be compared at rail size.
+pub fn role_stripes_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
+    cx.new(|_| RoleStripes)
+}
+
+struct RoleStripes;
+
+impl Render for RoleStripes {
+    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{SharedString, div, prelude::*, px};
+        use mast_theme::RoleColorKey::*;
+        let theme = Theme::of(cx).clone().with_worker_colour(true);
+        let rows = [Worker, Lead, ProjectManager, Coordinator, Pinned].map(|key| {
+            let color = theme.role_strip(key);
+            let rgb = gpui::Rgba::from(color);
+            let byte = |c: f32| (c * 255.0).round() as u8;
+            let hex = format!("#{:02x}{:02x}{:02x}", byte(rgb.r), byte(rgb.g), byte(rgb.b));
+            div()
+                .id(SharedString::from(format!("role-stripe-{key:?}")))
+                .relative()
+                .w(px(280.0))
+                .pl(px(14.0))
+                .py(px(6.0))
+                .bg(theme.surface)
+                .when_some(crate::components::role_accent_strip(color, &theme), |row, strip| row.child(strip))
+                .child(format!("{} · {hex}", key.label()))
+        });
+        div().size_full().p(px(24.0)).flex().flex_col().gap(px(2.0)).bg(theme.bg).text_color(theme.text).children(rows)
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Directives: the review card, the diff view, the item section and the hand-off dialog block
 // ---------------------------------------------------------------------------------------------
