@@ -286,6 +286,9 @@ impl Render for SideChatPane {
         let peer = self.peer;
         let title = self.title(cx);
         let header = crate::surface_chrome::toolbar(&theme)
+            .id("side-chat-header")
+            .role(gpui::Role::Toolbar)
+            .aria_label("Chat beside")
             .debug_selector(|| "side-chat-header".into())
             .child(
                 icon(icons::CHAT_ROUND_LINE)
@@ -294,6 +297,9 @@ impl Render for SideChatPane {
             )
             .child(
                 div()
+                    .id("side-chat-title")
+                    .role(gpui::Role::Heading)
+                    .aria_label(title.clone())
                     .debug_selector(|| "side-chat-title".into())
                     .flex_1()
                     .min_w_0()
@@ -351,6 +357,9 @@ impl Render for SideChatPane {
             .debug_selector(|| "side-chat-send".into())
             .on_click(cx.listener(|this, _, _, cx| this.send(cx)));
         div()
+            .id("side-chat-pane")
+            .role(gpui::Role::Group)
+            .aria_label("Chat beside")
             .size_full()
             .flex()
             .flex_col()

@@ -18,11 +18,9 @@ steps:
       timeout_ms: 10000
     criterion: needs-you-answer-ask.1
     caption: The Ask from Review the workspace is listed under Blocking a worker.
-  - expect:
-      visible: "#needs-you-origin-turn-0"
-      timeout_ms: 10000
-    criterion: needs-you-answer-ask.origin-tail
-    caption: The origin card shows Review the workspace's last turns, read from its own transcript.
+  # The origin card (and its multi-turn tail) needs the panel at 760 px or wider; the panel opens at
+  # 380 px and the driver has no drag step, so the tail is covered by the GPUI test
+  # `the_origin_card_shows_the_origin_chats_last_turns` and the Needs You preview instead.
   - expect:
       visible: "#needs-you-filter-asks"
     caption: The filter strip offers Asks.
