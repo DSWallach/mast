@@ -399,8 +399,11 @@ fn service(rig: &Rig) -> WorkItemLaunchService {
 async fn wait_for(mut predicate: impl FnMut() -> bool, what: &str) {
     // Only a failure bound: every caller waits on a condition, never a duration. It is
     // wide because a loaded run starves background tasks (the hand-off watcher retries on
-    // a one-second tick) for well over the 15 s that once sufficed.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    // a one-second tick) for well over the 15 s that once sufficed, and 60 s still timed
+    // out on a loaded desktop (friction C22). MAST_TEST_WAIT_SCALE (a whole number,
+    // default 1) multiplies the 120 s for slower machines.
+    let scale = std::env::var("MAST_TEST_WAIT_SCALE").ok().and_then(|v| v.parse::<u64>().ok()).filter(|n| *n > 0).unwrap_or(1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120 * scale);
     while !predicate() {
         assert!(
             tokio::time::Instant::now() < deadline,
