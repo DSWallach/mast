@@ -899,7 +899,8 @@ fn the_space_manager_folds_into_the_space_or_is_its_own_row(cx: &mut gpui::TestA
     let row = row_bounds(vcx, own_row).expect("the Space Manager's own row");
     let first = row_bounds(vcx, format!("outline-row-{}", item_key(LAUNCH))).unwrap();
     assert!(row.top() < first.top(), "first under the Space root");
-    assert!(row_bounds(vcx, "outline-rail-space-manager".to_owned()).is_some());
+    // A placeholder Space Manager (no chat yet) is not striped.
+    assert!(row_bounds(vcx, "outline-rail-space-manager".to_owned()).is_none());
     assert!(row_bounds(vcx, "outline-space-manager-s1-state".to_owned()).is_some());
     assert!(row_bounds(vcx, "outline-space-manager-s1-chip".to_owned()).is_some());
 }

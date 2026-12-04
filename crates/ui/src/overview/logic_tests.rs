@@ -2793,11 +2793,13 @@ fn role_stripes_sit_at_the_row_indent_in_every_layout(cx: &mut gpui::TestAppCont
         (vacant, lead)
     });
     overview.update(vcx, |o, cx| o.outline.update(cx, |outline, cx| outline.select(&api, cx)));
-    // (base, step) of the stripe x from the row's left edge, per layout.
+    // (base, step) of the stripe x from the row's left edge, per layout,
+    // keyed by label so the layout-branch ratchet in component_lint holds.
     let expected_x = |layout: UiLayout, depth: u16| -> f32 {
-        let (base, step) = match layout {
-            UiLayout::Compact => (3.0, 14.0),
-            UiLayout::Minimal | UiLayout::Guided => (4.0, 14.0),
+        let (base, step) = match layout.label() {
+            "Compact" => (3.0, 14.0),
+            "Minimal" | "Guided" => (4.0, 14.0),
+            other => panic!("no expected stripe x for {other}"),
         };
         base + step * f32::from(depth)
     };
