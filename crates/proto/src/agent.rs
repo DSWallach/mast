@@ -1627,11 +1627,6 @@ pub mod agent_tools {
         /// Catalog role derived from current engine state. Older engines omit it.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_catalog_role")]
         pub catalog_role: Option<super::AgentRoleProfile>,
-        /// A Worker-catalog chat whose own work item has live child items: its catalog adds
-        /// [`crate::context_slice::ITEM_ORCHESTRATION_TOOL_NAMES`]. Derived at every
-        /// authenticate. Older engines omit it.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        pub item_orchestrator: bool,
     }
 
     fn deserialize_catalog_role<'de, D>(deserializer: D) -> Result<Option<super::AgentRoleProfile>, D::Error>

@@ -612,16 +612,6 @@ impl Tools {
         Ok(self.mast.authenticate().await?.and_then(|origin| origin.catalog_role))
     }
 
-    /// The catalog role and whether the chat is an item orchestrator
-    /// ([`AgentOrigin::item_orchestrator`]).
-    pub(crate) async fn catalog(&self) -> anyhow::Result<(Option<mast_proto::AgentRoleProfile>, bool)> {
-        Ok(self
-            .mast
-            .authenticate()
-            .await?
-            .map_or((None, false), |origin| (origin.catalog_role, origin.item_orchestrator)))
-    }
-
     /// The original tools, plus the Work Outline agent tools when the
     /// engine injected this server with a token.
     pub fn list(&self) -> Vec<ToolDef> {
@@ -762,11 +752,7 @@ impl Tools {
         }
         let origin = self.mast.authenticate().await.map_err(|e| e.to_string())?;
         let origin = origin.as_ref();
-        if !tool_catalog::catalog_visible(
-            origin.and_then(|origin| origin.catalog_role),
-            origin.is_some_and(|origin| origin.item_orchestrator),
-            name,
-        ) {
+        if !tool_catalog::tool_visible(origin.and_then(|origin| origin.catalog_role), name) {
             return Err("tool is not available to this role".into());
         }
         // `create_chat` and `send_message` without a key get one derived from

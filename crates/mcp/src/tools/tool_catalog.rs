@@ -1032,16 +1032,6 @@ pub(crate) fn worker_catalog(role: Option<AgentRoleProfile>) -> bool {
     role == Some(AgentRoleProfile::Worker)
 }
 
-/// [`tool_visible`] for an authenticated chat: a Worker whose own item has
-/// live child items (`item_orchestrator`) also sees the item orchestration
-/// tools, so it runs its items' chats through its own `mast-agent` server.
-pub(crate) fn catalog_visible(role: Option<AgentRoleProfile>, item_orchestrator: bool, name: &str) -> bool {
-    tool_visible(role, name)
-        || (item_orchestrator
-            && worker_catalog(role)
-            && mast_proto::context_slice::ITEM_ORCHESTRATION_TOOL_NAMES.contains(&name))
-}
-
 pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
     if role == Some(AgentRoleProfile::Verifier) {
         return mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&name);

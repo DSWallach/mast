@@ -13,9 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::tools::Tools;
-use crate::tools::tool_catalog::{ToolCatalogProfile, catalog_visible, worker_catalog};
-#[cfg(test)]
-use crate::tools::tool_catalog::tool_visible;
+use crate::tools::tool_catalog::{ToolCatalogProfile, tool_visible, worker_catalog};
 
 /// Protocol revisions this server knows. The client's requested revision
 /// is echoed when it is one of these; otherwise the newest is offered and
@@ -213,7 +211,7 @@ async fn handle_request_with_catalog(
         }
         "ping" => ok_response(id, json!({})),
         "tools/list" => {
-            let Ok((role, orchestrator)) = tools.catalog().await else {
+            let Ok(role) = tools.catalog_role().await else {
                 return error_response(
                     id,
                     CATALOG_UNAVAILABLE,
@@ -221,7 +219,7 @@ async fn handle_request_with_catalog(
                 );
             };
             let mut definitions = tools.list();
-            definitions.retain(|tool| catalog_visible(role, orchestrator, tool.name));
+            definitions.retain(|tool| tool_visible(role, tool.name));
             let profile = if matches!(role, Some(mast_proto::AgentRoleProfile::Worker | mast_proto::AgentRoleProfile::Verifier)) {
                 ToolCatalogProfile::Compact
             } else {
@@ -242,14 +240,14 @@ async fn handle_request_with_catalog(
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return error_response(id, INVALID_PARAMS, "tools/call needs a tool name");
             };
-            let Ok((role, orchestrator)) = tools.catalog().await else {
+            let Ok(role) = tools.catalog_role().await else {
                 return error_response(
                     id,
                     CATALOG_UNAVAILABLE,
                     "Could not authenticate tool catalog",
                 );
             };
-            if !catalog_visible(role, orchestrator, name) || !tools.has(name) {
+            if !tool_visible(role, name) || !tools.has(name) {
                 return error_response(id, INVALID_PARAMS, &format!("unknown tool: {name}"));
             }
             let arguments = params
@@ -383,7 +381,6 @@ mod catalog_tests {
     #[derive(Default)]
     struct CatalogEngine {
         role: Mutex<Option<AgentRoleProfile>>,
-        orchestrator: Mutex<bool>,
     }
 
     #[async_trait::async_trait]
@@ -393,7 +390,6 @@ mod catalog_tests {
                 AUTHENTICATE_METHOD => Ok(RpcReply::Value(json!({
                     "chatId": "child", "runId": "run", "spaceId": "space", "deviceId": "device",
                     "catalogRole": *self.role.lock().unwrap(),
-                    "itemOrchestrator": *self.orchestrator.lock().unwrap(),
                 }))),
                 mast_proto::agent_tools::TOOL_CALL_METHOD => {
                     Ok(RpcReply::Value(json!({"forwarded": true})))
@@ -533,50 +529,6 @@ mod catalog_tests {
         *engine.role.lock().unwrap() = Some(AgentRoleProfile::Worker);
         let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/list", json!({})).await;
         assert!(has_peer(&reply["result"]["tools"], "get_chat"));
-    }
-
-    /// A Worker-catalog chat whose item has child items (a project chat started
-    /// as a worker) runs its items' chats through `mast-agent`: it lists and
-    /// may call create_chat, archive_chat, list_chats and read_subtree. A leaf
-    /// worker keeps the lean list, and neither sees the Manager-only tools.
-    #[tokio::test]
-    async fn an_item_scoped_worker_gets_the_item_orchestration_tools() {
-        let engine = Arc::new(CatalogEngine::default());
-        let tools = agent_tools(engine.clone());
-        let orchestration = ["create_chat", "archive_chat", "list_chats", "interrupt_chat", "wait_for_turn",
-            "work_outline_read_subtree", "list_friction"];
-        *engine.role.lock().unwrap() = Some(AgentRoleProfile::Worker);
-        for orchestrator in [false, true] {
-            *engine.orchestrator.lock().unwrap() = orchestrator;
-            for profile in [ToolCatalogProfile::Full, ToolCatalogProfile::Compact] {
-                let reply = handle_request_with_catalog(&tools, profile, json!(1), "tools/list", json!({})).await;
-                let listed: Vec<&str> = reply["result"]["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|tool| tool["name"].as_str())
-                    .collect();
-                for name in orchestration {
-                    assert_eq!(listed.contains(&name), orchestrator, "{name}, orchestrator {orchestrator}");
-                }
-                for name in ["swap_worker", "quota_status", "hand_off_orchestrator", "work_outline_admin"] {
-                    assert!(!listed.contains(&name), "{name}, orchestrator {orchestrator}");
-                }
-                // Still the Worker list otherwise: whoami, report_to_parent, the build tools.
-                assert!(listed.contains(&"report_to_parent") && listed.contains(&"build_enqueue"));
-            }
-            let call = json!({"name": "work_outline_read_subtree", "arguments": {}});
-            let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/call", call).await;
-            if orchestrator {
-                assert!(reply.get("error").is_none(), "{reply}");
-            } else {
-                assert!(reply["error"]["message"].as_str().unwrap().contains("unknown tool"), "{reply}");
-            }
-        }
-        // The flag widens nothing for another role.
-        *engine.role.lock().unwrap() = Some(AgentRoleProfile::Verifier);
-        let reply = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/list", json!({})).await;
-        assert!(reply["result"]["tools"].as_array().unwrap().iter().all(|tool| tool["name"] != "create_chat"));
     }
 
     #[tokio::test]

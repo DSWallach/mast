@@ -13923,67 +13923,6 @@ async fn a_worker_and_its_reviewer_on_one_item_get_different_catalogs_by_the_cha
     assert_eq!(catalog("the-reviewer").await.as_deref(), Some("verifier"));
 }
 
-/// A chat started as a worker on an item that has child items (a project chat
-/// such as Bugs) runs those items' chats through its own server: once its item
-/// has a live child it is an item orchestrator, and the engine lets it read the
-/// subtree, list friction and launch a chat for a descendant, never for an item
-/// outside its subtree. A leaf worker keeps the Worker list.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_worker_whose_item_has_children_orchestrates_only_its_subtree() {
-    use mast_proto::LaunchRole;
-
-    let (rig, _, item) = build_rig().await;
-    let config = command_config(false, false, SandboxLevel::WorkspaceWrite);
-    rig.core.workspace.create_chat_with_parent("project-chat", Some(SPACE), Some(&rig.core.device_id), Some(config),
-        Some(rig.space_path.clone()), Some(OTHER_CHAT.into())).unwrap();
-    assign_chat(&rig, "assign-project-chat", "project-chat", &item).await;
-    rig.core.workspace.set_chat_launch_role_if_absent("project-chat", LaunchRole::Worker).unwrap();
-    let lease = build_token(&rig, "project-chat");
-    let authenticate = || async {
-        rig.client
-            .call(mast_proto::agent_tools::AUTHENTICATE_METHOD, json!({ "token": lease.token() }))
-            .await
-            .unwrap()
-    };
-
-    // A leaf: the Worker list only.
-    let origin = authenticate().await;
-    assert_eq!(origin["catalogRole"], "worker");
-    assert!(origin.get("itemOrchestrator").is_none(), "{origin}");
-    let refused = tool(&rig, lease.token(), "work_outline_read_subtree", json!({})).await.unwrap_err();
-    assert!(refused.contains("not available to this role"), "{refused}");
-    let sibling = create_item(&rig, "sibling", "Elsewhere", None).await;
-    let refused = tool(&rig, lease.token(), "chat_launch_child_for_item", launch_args("leaf", &sibling, "workspace-write"))
-        .await
-        .unwrap_err();
-    assert!(refused.contains("not available to this role"), "{refused}");
-
-    // A live child item: an item orchestrator over its own subtree.
-    let child = create_item(&rig, "bug", "A bug", Some(&item)).await;
-    let origin = authenticate().await;
-    assert_eq!(origin["catalogRole"], "worker");
-    assert_eq!(origin["itemOrchestrator"], true, "{origin}");
-    let subtree = tool(&rig, lease.token(), "work_outline_read_subtree", json!({})).await.unwrap();
-    assert!(subtree.to_string().contains(&child), "{subtree}");
-    tool(&rig, lease.token(), "list_friction", json!({})).await.unwrap();
-    let launched = tool(&rig, lease.token(), "chat_launch_child_for_item", launch_args("bug-worker", &child, "workspace-write"))
-        .await
-        .unwrap();
-    let worker = launched["chatId"].as_str().unwrap().to_owned();
-    let worker_chat = rig.core.workspace.chat(&worker).unwrap().unwrap();
-    assert_eq!(worker_chat.parent_chat_id.as_deref(), Some("project-chat"));
-    // Reach is unchanged: an item outside its subtree is still refused.
-    let refused = tool(&rig, lease.token(), "chat_launch_child_for_item", launch_args("outside", &sibling, "workspace-write"))
-        .await
-        .unwrap_err();
-    assert!(refused.contains("their own work item, its descendants"), "{refused}");
-    // Still no Manager-only tools.
-    let refused = tool(&rig, lease.token(), "work_outline_set_status", json!({})).await.unwrap_err();
-    assert!(refused.contains("not available to this role"), "{refused}");
-    rig.harness.release.notify_one();
-    rig.core.shutdown().await;
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_coordinator_can_only_narrow_a_child_to_a_review_and_a_replay_keeps_it() {
     let rig = rig().await;

@@ -271,7 +271,6 @@ impl AgentGrant {
             manager_scope_item_id: None,
             space_manager_space_id: None,
             catalog_role: None,
-            item_orchestrator: false,
         }
     }
 }
@@ -1852,7 +1851,7 @@ impl AgentToolsService {
     pub(crate) fn authenticate_tool(&self, params: &AgentToolCallParams) -> Result<AgentOrigin, AgentToolError> {
         let context = self.context(&params.token, Some(params))?;
         let origin = self.origin_for(&context);
-        Self::require_listed_tool(origin.catalog_role, origin.item_orchestrator, &params.tool)?;
+        Self::require_listed_tool(origin.catalog_role, &params.tool)?;
         Ok(origin)
     }
 
@@ -1864,27 +1863,7 @@ impl AgentToolsService {
         origin.manager_scope_item_id = context.manager_scope.clone();
         origin.space_manager_space_id = context.space_manager_space.clone();
         origin.catalog_role = self.catalog_role(context);
-        origin.item_orchestrator = self.item_orchestrator(context, origin.catalog_role);
         origin
-    }
-
-    /// Whether a Worker-catalog chat runs child items: its own live work item
-    /// has at least one live child. Such a chat (a project chat started as a
-    /// worker, say) creates, lists and archives its items' chats; a leaf worker
-    /// keeps the lean list.
-    fn item_orchestrator(&self, context: &CallContext<'_>, role: Option<mast_proto::AgentRoleProfile>) -> bool {
-        if role != Some(mast_proto::AgentRoleProfile::Worker) {
-            return false;
-        }
-        let snapshot = self.work_outline.snapshot(&context.grant.space_id);
-        let Some(item) = crate::work_outline_pr_links::assigned_item(&snapshot, &context.grant.chat_id) else {
-            return false;
-        };
-        snapshot.item(item).is_some_and(|item| {
-            item.child_ids
-                .iter()
-                .any(|child| snapshot.item(child).is_some_and(|child| child.archived_at.is_none()))
-        })
     }
 
     fn catalog_role(&self, context: &CallContext<'_>) -> Option<mast_proto::AgentRoleProfile> {
@@ -2228,26 +2207,12 @@ impl AgentToolsService {
     /// Build and authorize one call context before entering a tool's own checks.
     fn call_context(&self, params: &AgentToolCallParams) -> Result<CallContext<'_>, AgentToolError> {
         let context = self.context(&params.token, Some(params))?;
-        let role = self.catalog_role(&context);
-        let orchestrator = self.item_orchestrator(&context, role);
-        Self::require_listed_tool(role, orchestrator, &params.tool)?;
+        Self::require_listed_tool(self.catalog_role(&context), &params.tool)?;
         Ok(context)
     }
 
     /// A Worker or Verifier may call its listed tools and mast-mcp's internal calls.
-    fn require_listed_tool(
-        role: Option<mast_proto::AgentRoleProfile>,
-        item_orchestrator: bool,
-        tool: &str,
-    ) -> Result<(), AgentToolError> {
-        use mast_proto::context_slice::{ITEM_ORCHESTRATION_ENGINE_CALLS, ITEM_ORCHESTRATION_TOOL_NAMES};
-
-        if item_orchestrator
-            && role == Some(mast_proto::AgentRoleProfile::Worker)
-            && (ITEM_ORCHESTRATION_TOOL_NAMES.contains(&tool) || ITEM_ORCHESTRATION_ENGINE_CALLS.contains(&tool))
-        {
-            return Ok(());
-        }
+    fn require_listed_tool(role: Option<mast_proto::AgentRoleProfile>, tool: &str) -> Result<(), AgentToolError> {
         let listed: &[&str] = match role {
             Some(mast_proto::AgentRoleProfile::Worker) => &mast_proto::context_slice::WORKER_TOOL_NAMES,
             Some(mast_proto::AgentRoleProfile::Verifier) => &mast_proto::context_slice::VERIFIER_TOOL_NAMES,
