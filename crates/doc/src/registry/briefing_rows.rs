@@ -43,7 +43,7 @@ const _: () = assert!(
     (MAX_PARTS + 1) * MAX_ROW_OP_UNITS + MAX_PARTS * (6 * MAX_ROW_ID_CHARS + OP_OVERHEAD_UNITS)
         < MAX_BATCH_UTF16_UNITS
 );
-const _: () = assert!(2 * MAX_PARTS + 1 <= MAX_OPS_PER_BATCH);
+const _: () = assert!(2 * MAX_PARTS < MAX_OPS_PER_BATCH);
 
 const PART_SEPARATOR: char = '#';
 
