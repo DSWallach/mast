@@ -489,46 +489,56 @@ impl Session {
     }
 
     fn pointer(&mut self, locator: &str, button_clicks: &[MouseButton]) -> Result<(), String> {
-        let (_, rect) = self
-            .frame
-            .resolve_with_bounds(locator)
-            .map_err(|e| e.to_string())?;
-        let position = point(
-            px(rect[0] + rect[2] / 2.0),
-            px(rect[1] + rect[3] / 2.0),
-        );
+        let center = |frame: &Frame| -> Result<gpui::Point<gpui::Pixels>, String> {
+            let (_, rect) = frame.resolve_with_bounds(locator).map_err(|e| e.to_string())?;
+            Ok(point(px(rect[0] + rect[2] / 2.0), px(rect[1] + rect[3] / 2.0)))
+        };
+        let mut position = center(&self.frame)?;
         let m = Modifiers::default();
+        for step in pointer_plan(button_clicks) {
+            match step {
+                PointerStep::Move => self.dispatch(PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: m,
+                }))?,
+                // Let the hover settle, then press where the element is now:
+                // a hover can restyle or move it.
+                PointerStep::Settle => {
+                    self.settle();
+                    let moved = center(&self.frame)?;
+                    if moved != position {
+                        position = moved;
+                        self.dispatch(PlatformInput::MouseMove(MouseMoveEvent {
+                            position,
+                            pressed_button: None,
+                            modifiers: m,
+                        }))?;
+                        self.settle();
+                    }
+                }
+                PointerStep::Down(button) => self.dispatch(PlatformInput::MouseDown(MouseDownEvent {
+                    button,
+                    position,
+                    modifiers: m,
+                    click_count: 1,
+                    first_mouse: false,
+                }))?,
+                PointerStep::Up(button) => self.dispatch(PlatformInput::MouseUp(MouseUpEvent {
+                    button,
+                    position,
+                    modifiers: m,
+                    click_count: 1,
+                }))?,
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch(&mut self, input: PlatformInput) -> Result<(), String> {
         self.cx
             .update_window(self.window, |_, w, c| {
-                w.dispatch_event(
-                    PlatformInput::MouseMove(MouseMoveEvent {
-                        position,
-                        pressed_button: None,
-                        modifiers: m,
-                    }),
-                    c,
-                );
-                for button in button_clicks {
-                    w.dispatch_event(
-                        PlatformInput::MouseDown(MouseDownEvent {
-                            button: *button,
-                            position,
-                            modifiers: m,
-                            click_count: 1,
-                            first_mouse: false,
-                        }),
-                        c,
-                    );
-                    w.dispatch_event(
-                        PlatformInput::MouseUp(MouseUpEvent {
-                            button: *button,
-                            position,
-                            modifiers: m,
-                            click_count: 1,
-                        }),
-                        c,
-                    );
-                }
+                w.dispatch_event(input, c);
             })
             .map_err(|e| e.to_string())
     }
@@ -933,4 +943,54 @@ fn validate_render_check_reply(
         }
     }
     Ok(())
+}
+
+/// One stage of a pointer action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PointerStep {
+    Move,
+    /// Draw until the frame is stable, as the platform does between a real
+    /// pointer's arrival and its press, and re-resolve the element.
+    Settle,
+    Down(MouseButton),
+    Up(MouseButton),
+}
+
+/// The stages of moving to an element and pressing `buttons` there. The
+/// window settles after the move and before the first press, and the press
+/// goes to the element's position in the settled frame: entering an element
+/// can restyle it (a Needs You card highlights its row), and with the renderer
+/// on a press dispatched in the same burst as the move was lost, so a collapsed
+/// directive card's Review click did nothing (friction f62de2bd). A user's
+/// pointer always rests over a button for some frames first.
+pub(crate) fn pointer_plan(buttons: &[MouseButton]) -> Vec<PointerStep> {
+    let mut steps = vec![PointerStep::Move];
+    if !buttons.is_empty() {
+        steps.push(PointerStep::Settle);
+    }
+    for button in buttons {
+        steps.push(PointerStep::Down(*button));
+        steps.push(PointerStep::Up(*button));
+    }
+    steps
+}
+
+#[cfg(test)]
+mod pointer_plan_tests {
+    use super::*;
+
+    #[test]
+    fn a_click_settles_after_the_move_and_before_the_press() {
+        use PointerStep::*;
+        assert_eq!(
+            pointer_plan(&[MouseButton::Left]),
+            [Move, Settle, Down(MouseButton::Left), Up(MouseButton::Left)]
+        );
+        assert_eq!(
+            pointer_plan(&[MouseButton::Right]),
+            [Move, Settle, Down(MouseButton::Right), Up(MouseButton::Right)]
+        );
+        // A hover only moves; the settle that follows draws.
+        assert_eq!(pointer_plan(&[]), [Move]);
+    }
 }
