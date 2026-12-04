@@ -110,6 +110,9 @@ steps:
       visible: "#directives-chips"
     caption: The section's summary chips are shown.
   # The section draws only its first rows until expanded, and D-10 is not among them.
+  # Show all sits below the 800 px window, so scroll it into view first.
+  - scroll: { at: "#directives-chips", dy: -400 }
+    caption: Scroll the Directives section into view.
   - click: "#directives-show-all"
     caption: Show every row of the section.
   - expect:
