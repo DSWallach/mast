@@ -32,7 +32,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[2],
-            description: "Spaces: folders on a device. Each chat belongs to one Space, which fixes its host device and working directory. The project field identifies a Space. Your own Space also lists workItems: its projects and top-level items with workItemId and workerDestinationItemId, for work_outline_read_subtree or work_outline_associate_current_chat.",
+            description: "Spaces: folders on a device. Each chat belongs to one Space, which fixes its host device and working directory. The project field identifies a Space. Your own Space also lists workItems (projects and top-level items) to read or associate with.",
             input_schema: json!({ "type": "object", "properties": {} }),
         },
         ToolDef {
@@ -665,7 +665,7 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "The file you wrote: absolute, or relative to your working directory (your worktree, the Space folder, or a temp folder). Not used with `content`." },
-                    "content": { "type": "string", "description": "The whole document as text, instead of a file (for roles that cannot write files, and the Manager status record)." },
+                    "content": { "type": "string", "description": "Whole document as text instead of a file (roles that cannot write files)." },
                     "title": { "type": "string", "description": "Human title, e.g. \"Receiving flow — plan\". Same title + role on the same work item = same artifact." },
                     "kind": { "type": "string", "enum": ["markdown", "html-fragment", "html-page", "mermaid", "image", "options", "decision-sheet", "plan"], "description": "Structured plan JSON uses kind plan; otherwise defaults from the file extension." },
                     "role": { "type": "string", "description": "plan, diagram, state-machine, comparison, or doc (free-form)." },
@@ -1235,10 +1235,18 @@ impl ToolCatalogProfile {
                 tool.description = "Read your item's pinned plan (else nearest ancestor's), answers, comments, picked options, livingDocs. Call at chat start.";
             }
             agent_tool_names::ARTIFACT_READ => {
-                tool.description = "Read any artifact of your Space by id, prefix or mast-artifact: URL; revision optional; long text in slices (offset: nextOffset).";
+                tool.description = "Read any artifact of your Space by id, prefix or mast-artifact: URL; long text in slices (offset: nextOffset).";
+                // The compact catalog is size-bound: the property names say enough.
+                if let Some(properties) = tool.input_schema["properties"].as_object_mut() {
+                    for property in properties.values_mut() {
+                        if let Some(object) = property.as_object_mut() {
+                            object.remove("description");
+                        }
+                    }
+                }
             }
             agent_tool_names::ARTIFACT_GET_DECISIONS => {
-                tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions. Other artifacts: artifact_read.";
+                tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions.";
             }
             agent_tool_names::BRIEFING_READ => {
                 tool.description = "Scheduled-task briefings, needYou count; kind=manager-status|edition. task: one; index:true: run times.";

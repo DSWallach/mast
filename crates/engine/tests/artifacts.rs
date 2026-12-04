@@ -4267,7 +4267,7 @@ async fn an_unassociated_chat_reads_named_items_and_learns_the_way_out() {
         assert!(refused.contains(phrase), "{phrase}: {refused}");
     }
     let propose = tool(&rig, &rig.lone_token, "work_outline_set_status",
-        json!({"status": "done", "idempotencyKey": "s"})).await.unwrap_err();
+        json!({"status": "completed", "idempotencyKey": "s"})).await.unwrap_err();
     assert!(propose.contains("work_outline_associate_current_chat"), "{propose}");
     // An unknown item is still refused.
     assert!(tool(&rig, &rig.lone_token, "work_outline_read_subtree",

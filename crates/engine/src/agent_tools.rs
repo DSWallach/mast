@@ -1301,8 +1301,12 @@ fn outside_workspace_file_link(path: &std::path::Path) -> bool {
 /// False when `path` lies under a sibling of `home` (another user's home
 /// folder in /home or /Users); true otherwise.
 fn not_another_users_home(path: &std::path::Path, home: &std::path::Path) -> bool {
+    // Only a real home directory has user siblings; a temporary HOME's parent does not.
+    const HOMES: [&str; 3] = ["/home", "/Users", "/var/home"];
     match home.parent() {
-        Some(homes) if homes != std::path::Path::new("/") && path.starts_with(homes) => {
+        Some(homes)
+            if HOMES.iter().any(|h| homes == std::path::Path::new(h)) && path.starts_with(homes) =>
+        {
             path.starts_with(home)
         }
         _ => true,
@@ -5748,6 +5752,8 @@ mod tests {
         assert!(not_another_users_home(std::path::Path::new("/home/me/.skills/a.md"), home));
         assert!(!not_another_users_home(std::path::Path::new("/home/other/a.md"), home));
         assert!(not_another_users_home(std::path::Path::new("/home/other"), std::path::Path::new("/root")));
+        let temp_home = std::path::Path::new("/tmp/run/home");
+        assert!(not_another_users_home(std::path::Path::new("/tmp/run/build.log"), temp_home));
     }
 
     #[test]
