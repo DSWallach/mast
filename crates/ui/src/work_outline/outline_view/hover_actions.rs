@@ -53,6 +53,13 @@ impl OutlineView {
         }
     }
 
+    /// Previews: show the row `key` as hovered (`MAST_PREVIEW_HOVER_ROW`).
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn show_snapshot_hovered_row(&mut self, key: String, cx: &mut Context<Self>) {
+        self.hovered_row = Some(key);
+        cx.notify();
+    }
+
     /// ⌘-click on a chat row, or its Open hover action: the chat opens in
     /// the right pane (Minimal, Guided) or as the main window over the dock
     /// (Compact), beside the chat already open.

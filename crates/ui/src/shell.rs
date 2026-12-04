@@ -5257,6 +5257,13 @@ impl Shell {
             self.ensure_overview_page(cx)
                 .update(cx, |page, cx| page.show_snapshot_attention_empty(cx));
         }
+        if let Ok(key) = std::env::var("MAST_PREVIEW_HOVER_ROW") {
+            self.ensure_overview_page(cx)
+                .update(cx, |page, cx| page.show_snapshot_hovered_row(key, cx));
+        }
+        if std::env::var_os("MAST_PREVIEW_VIEW_MENU").is_some() {
+            self.show_snapshot_sidebar_view_menu(cx);
+        }
         if let Ok(manager) = std::env::var("MAST_PREVIEW_MANAGER")
             && matches!(manager.as_str(), "placeholder" | "chat" | "pinned")
         {

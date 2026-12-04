@@ -23,6 +23,16 @@ impl Shell {
         cx.notify();
     }
 
+    /// Previews: View options open (`MAST_PREVIEW_VIEW_MENU`).
+    #[cfg(feature = "snapshot")]
+    pub(in crate::shell) fn show_snapshot_sidebar_view_menu(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_view_menu.open(SidebarViewMenu {
+            active: None,
+            focus: cx.focus_handle(),
+        });
+        cx.notify();
+    }
+
     fn sidebar_view_row_selected(&self, row: SidebarViewRow) -> bool {
         let settings = &self.settings;
         match row {
