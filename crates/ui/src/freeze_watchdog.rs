@@ -248,8 +248,8 @@ impl Drop for UiActionGuard {
 /// The latest [`ui_action`] and its age. Never blocks: `None` if the main
 /// thread holds the lock right now.
 pub fn last_action() -> Option<(&'static str, Duration)> {
-    let guard = LAST_ACTION.try_lock().ok()?;
-    guard.map(|(name, started)| (name, started.elapsed()))
+    let (name, started) = (*LAST_ACTION.try_lock().ok()?)?;
+    Some((name, started.elapsed()))
 }
 
 /// First lines of every non-`sample` capture file.

@@ -300,10 +300,6 @@ pub struct LinuxCapturer {
     logged_no_method: bool,
 }
 
-// SAFETY: `pthread_t` is an opaque handle; it is only passed to
-// `pthread_kill`, which is safe to call from any thread.
-unsafe impl Send for LinuxCapturer {}
-
 impl LinuxCapturer {
     /// Capture the calling thread. Call on the main thread.
     pub fn for_current_thread() -> Self {
