@@ -127,7 +127,7 @@ may discard it when rewriting the options.
 | `wait_for_turn`, `read_chat` | Chats the caller created, plus non-archived chats on items in its subtree or project; `read_chat` also reads the caller and recorded handoff predecessors in scope even after archiving. |
 | `archive_chat` | Chats the caller created; eligible project workers can also be archived. Archiving also cancels the build jobs the chat waits on (a job another chat still waits on only drops this chat), unless a hand-off successor took over. |
 | `send_message` | Chats the caller created or non-archived chats on items in its subtree or project; messaging your own parent via `send_message` is refused and directs you to `report_to_parent`. A non-child target cannot have a wider sandbox. An Ask chat can send a plain note to an Auto chat in the same nearest project using the default delivery or queue mode without waiting. Unknown argument fields now return an error. |
-| `report_to_parent` | Needs a parent chat. Optional `completion` (`testedSha`, `evidence`, and optional `changelogFragmentPath`, `docDeltaPaths`, `artifactRefs`) starts one reviewer for the full diff against the integration base, ending at that commit. The pointers are listed in the reviewer's prompt. Each path must be repo-relative with no `..` (at most 16, 256 bytes each) and each artifact ref must be `mast-artifact:<id>`; an invalid one is dropped on its own and the commit and evidence still count. The reviewer cannot change the reviewed item's status or use final handback for that item. The reply gains `reviewDispatch`. Not combinable with `finalHandback`. |
+| `report_to_parent` | If the parent is missing or archived, Mast tries a live Lead on the work item or its nearest ancestor, then a live Manager on this device. Optional `completion` (`testedSha`, `evidence`, and optional `changelogFragmentPath`, `docDeltaPaths`, `artifactRefs`) starts one reviewer for the full diff against the integration base, ending at that commit. The pointers are listed in the reviewer's prompt. Each path must be repo-relative with no `..` (at most 16, 256 bytes each) and each artifact ref must be `mast-artifact:<id>`; an invalid one is dropped on its own and the commit and evidence still count. The reviewer cannot change the reviewed item's status or use final handback for that item. The reply gains `reviewDispatch`. Not combinable with `finalHandback`. |
 | `hand_off_orchestrator` | Starts a successor on the same work item and transfers worker chats, including idle and archived workers. Use the same `idempotencyKey` to retry. Pass `autoApprove: true` only from an Auto chat. Omitting it keeps the source's approval settings. Pass `false` to turn off Auto. A delegated hand-off also requires the source chat to be on Auto when explicitly requesting Auto. |
 | `list_chats` | Lists reachable chats in the caller’s Space by default, excluding archived chats. Use `project` to select a Space, `all_projects: true` to list across reachable Spaces, or `include_archived: true` to include reachable archived chats. `workers: true` also lists workers in project scope. Each summary includes `autoApprove` and the configured `contextWindow` option, or `null` when no window is configured. |
 | `get_chat` | Reads a reachable chat’s metadata and status, including the same `autoApprove` and `contextWindow` fields. |
@@ -161,6 +161,10 @@ Output goes to the log through the engine, which caps it: at 16 MiB the log move
 If the engine restarts before the command finishes, the run is marked `interrupted` (no exit code is promised) and the chat gets one wake saying so (a run whose exit was recorded while the engine was down wakes with that result instead). The new engine also stops a command it finds still running: its process group gets SIGTERM, then SIGKILL after two seconds, but only when the recorded pid is still that run's wrapper shell. The command's output goes to the engine, so a command that writes after its engine has exited is stopped by SIGPIPE (a background process meant to outlive the engine does not survive that); a run recorded as exit 141 under a dead engine is reported as interrupted, not as a failure. A wake that fails is retried at the next engine start. An archived chat is never woken; its command still runs to the end. A chat that has handed its Manager role over (it has a successor, normally archived by the hand-off) is not the one to wake: its wake goes to the role's current holder along the committed hand-off chain, the same route a user's message takes, once (and not at all when that holder is archived), with a note naming the chat that started the command; a hand-off still completing is retried for about ten seconds, then at the next engine start; `command_status` still answers only the chat that started it, so the successor reads the log.
 Wire compatibility: the tools are new names; an older `mast mcp` binary simply
 does not list them.
+
+Auto-continue applies to chats that own open work. Reviewer, Verifier and
+project-root helper chats are skipped, as are owners with a running child, a
+completion report, or a resolved hand-off request for the assignment.
 
 While a chat has a `run_command` running, Mast sends it no auto-continue
 nudges: its exit wake is coming, so it is waiting rather than stopped. The
@@ -513,8 +517,8 @@ fallback estimates keep their existing diagnostic age and wake warnings but
 cannot authorize dispatch. The call itself still changes no work.
 
 `quota_status` takes no arguments, is listed only
-for Managers and Leads, and the engine refuses it unless the chat currently holds
-a Manager or Lead role whose scope item is not archived. The same call works from
+for Managers, Leads and Coordinators, including release coordinators and
+Coordinator-stamped hand-off successors. The caller needs a live scope item. The same call works from
 a shell as `mast agent-tool quota_status --json '{}'` (`--peer <name>` uses a
 saved pairing).
 
