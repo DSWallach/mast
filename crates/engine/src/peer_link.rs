@@ -1389,6 +1389,24 @@ impl PeerGate {
             .ok_or_else(|| "could not read this device's chats".to_string())
     }
 
+    /// Folders a worktree prune must keep: those of this device's live chats and
+    /// of the Space's build jobs that wait for approval or a slot, or run.
+    /// `None` when either list cannot be read, so nothing is pruned.
+    async fn folders_in_use(&self, space_id: &str) -> Option<Vec<PathBuf>> {
+        let chats = self.first_item(methods::WATCH_CHATS).await?;
+        let jobs = self.first_item_with(methods::WATCH_BUILD_JOBS, serde_json::json!({ "spaceId": space_id })).await?;
+        let live = chats.as_array()?.iter().filter(|row| row.get("archived").and_then(|v| v.as_bool()) != Some(true));
+        let mut folders: Vec<PathBuf> = live
+            .flat_map(|row| ["cwd", "harnessSessionCwd"].map(|key| row.get(key).and_then(|v| v.as_str()).map(PathBuf::from)))
+            .flatten()
+            .collect();
+        let waiting = |row: &&serde_json::Value| matches!(row.get("state").and_then(|v| v.as_str()), Some("awaiting_approval" | "queued" | "running"));
+        folders.extend(
+            jobs.get("jobs")?.as_array()?.iter().filter(waiting).filter_map(|row| row.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from)),
+        );
+        Some(folders)
+    }
+
     /// Chats on this device that are archived (they no longer hold a Lead slot).
     async fn archived_chat_ids(&self) -> Result<HashSet<String>, String> {
         let rows = self.first_item(methods::WATCH_CHATS).await.ok_or("could not read this device's chats")?;
@@ -1783,7 +1801,10 @@ impl PeerGate {
                 let repo = self.space_path(&p.space_id).await.map_err(failed)?;
                 let _slot = GIT_JOBS.acquire().await.map_err(|e| failed(e.to_string()))?;
                 let space_id = p.space_id.clone();
-                let mut reply = tokio::task::spawn_blocking(move || crate::peer_git::apply_bundle(&root, &peer_id, &repo, &p.transfer_id, &p.branch, p.size))
+                let in_use = self.folders_in_use(&space_id).await;
+                let mut reply = tokio::task::spawn_blocking(move || {
+                    crate::peer_git::apply_bundle(&root, &peer_id, &repo, &p.transfer_id, &p.branch, p.size, in_use.as_deref())
+                })
                     .await
                     .map_err(|e| failed(e.to_string()))?
                     .map_err(failed)?;

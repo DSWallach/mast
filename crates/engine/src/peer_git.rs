@@ -348,6 +348,11 @@ fn worktrees(repo: &Path) -> Result<Vec<(PathBuf, Option<String>)>, String> {
 /// Refused when the branch already exists with commits the bundle does not
 /// contain (the device's copy is ahead: fetch it first), or when its worktree
 /// has uncommitted changes to tracked files.
+///
+/// `in_use` lists the folders of this device's live chats and of its build
+/// jobs that are waiting or running; a worktree holding one is never pruned.
+/// `None` (they could not be read) keeps every worktree.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_bundle(
     root: &Path,
     peer_id: &str,
@@ -355,8 +360,18 @@ pub fn apply_bundle(
     transfer_id: &str,
     branch: &str,
     size: u64,
+    in_use: Option<&[PathBuf]>,
 ) -> Result<PeerGitApplyReply, String> {
-    apply_bundle_with(root, peer_id, repo, transfer_id, branch, size, &PeerWorktreePolicy::from_env(), SystemTime::now(), &process_runs_in)
+    let busy = |dir: &Path| in_use.is_none_or(|held| holds_any(dir, held)) || process_runs_in(dir);
+    apply_bundle_with(root, peer_id, repo, transfer_id, branch, size, &PeerWorktreePolicy::from_env(), SystemTime::now(), &busy)
+}
+
+/// Whether `dir` is, or contains, one of `held` (compared after resolving
+/// symlinks where the folder exists).
+fn holds_any(dir: &Path, held: &[PathBuf]) -> bool {
+    let resolve = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let dir = resolve(dir);
+    held.iter().any(|h| resolve(h).starts_with(&dir))
 }
 
 /// How many worktrees one peer may hold on this device and when an unused one
@@ -533,7 +548,7 @@ fn survey_peer_worktrees(
             } else if !git(path, &["status", "--porcelain"]).is_ok_and(|s| s.is_empty()) {
                 Some("uncommitted changes")
             } else if busy(path) {
-                Some("a process is running in it")
+                Some("a live chat, a waiting or running build job, or a process uses it")
             } else {
                 None
             };
@@ -788,6 +803,20 @@ pub fn make_bundle(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_worktree_holding_a_live_chat_or_build_folder_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("peer-wt");
+        let sub = wt.join("crates/engine");
+        std::fs::create_dir_all(&sub).unwrap();
+        let other = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(holds_any(&wt, std::slice::from_ref(&wt)), "a chat at the worktree root");
+        assert!(holds_any(&wt, &[other.clone(), sub]), "a build job in a subfolder");
+        assert!(!holds_any(&wt, &[other, dir.path().to_path_buf()]), "a parent or sibling folder does not hold it");
+        assert!(!holds_any(&wt, &[]));
+    }
+
     fn run(dir: &Path, args: &[&str]) -> String {
         let output = mast_harness::git_command()
             .args(["-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
@@ -861,7 +890,7 @@ mod tests {
         let root = receiver.path().join("transfers");
         let size = upload(&root, "peer-one", "transfer-1", &bundle);
 
-        let first = apply_bundle(&root, "peer-one", &repo, "transfer-1", "feature/x", size).unwrap();
+        let first = apply_bundle(&root, "peer-one", &repo, "transfer-1", "feature/x", size, Some(&[])).unwrap();
         assert_eq!(first.peer_branch, "peer/peerone/feature/x");
         assert_eq!(first.head, run(sender.path(), &["rev-parse", "HEAD"]));
         assert!(Path::new(&first.worktree_path).join("b.txt").exists(), "the worktree holds the sent commit");
@@ -869,7 +898,7 @@ mod tests {
         assert_eq!(run(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]), "main", "the Space's own checkout is untouched");
         assert!(run(&repo, &["for-each-ref", "refs/peer-incoming"]).is_empty(), "the staging ref is gone");
 
-        let again = apply_bundle(&root, "peer-one", &repo, "transfer-1", "feature/x", size).unwrap();
+        let again = apply_bundle(&root, "peer-one", &repo, "transfer-1", "feature/x", size, Some(&[])).unwrap();
         assert_eq!((again.head, again.worktree_path), (first.head, first.worktree_path));
     }
 
@@ -887,7 +916,7 @@ mod tests {
             let bundle = sender.path().join(format!("{transfer}.bundle"));
             run(sender.path(), &["bundle", "create", "-q", bundle.to_str().unwrap(), "refs/heads/work"]);
             let size = upload(&root, "peer-one", transfer, &bundle);
-            apply_bundle(&root, "peer-one", &repo, transfer, "work", size)
+            apply_bundle(&root, "peer-one", &repo, transfer, "work", size, Some(&[]))
         };
         let first = send("transfer-1").unwrap();
 
@@ -925,15 +954,15 @@ mod tests {
         let two = sender.path().join("two.bundle");
         run(sender.path(), &["bundle", "create", "-q", two.to_str().unwrap(), "refs/heads/main", "refs/heads/other"]);
         let size = upload(&root, "peer-one", "transfer-1", &two);
-        assert!(apply_bundle(&root, "peer-one", &repo, "transfer-1", "main", size).unwrap_err().contains("exactly"));
+        assert!(apply_bundle(&root, "peer-one", &repo, "transfer-1", "main", size, Some(&[])).unwrap_err().contains("exactly"));
 
         let one = sender.path().join("one.bundle");
         run(sender.path(), &["bundle", "create", "-q", one.to_str().unwrap(), "refs/heads/main"]);
         let size = upload(&root, "peer-one", "transfer-2", &one);
-        assert!(apply_bundle(&root, "peer-one", &repo, "transfer-2", "other", size).unwrap_err().contains("exactly"), "a ref under another name");
-        assert!(apply_bundle(&root, "peer-one", &repo, "transfer-2", "main", size + 1).unwrap_err().contains("expected"));
-        assert!(apply_bundle(&root, "peer-one", &repo, "transfer-2", "../main", size).is_err());
-        assert!(apply_bundle(&root, "peer-two", &repo, "transfer-2", "main", size).is_err(), "another peer cannot apply this peer's upload");
+        assert!(apply_bundle(&root, "peer-one", &repo, "transfer-2", "other", size, Some(&[])).unwrap_err().contains("exactly"), "a ref under another name");
+        assert!(apply_bundle(&root, "peer-one", &repo, "transfer-2", "main", size + 1, Some(&[])).unwrap_err().contains("expected"));
+        assert!(apply_bundle(&root, "peer-one", &repo, "transfer-2", "../main", size, Some(&[])).is_err());
+        assert!(apply_bundle(&root, "peer-two", &repo, "transfer-2", "main", size, Some(&[])).is_err(), "another peer cannot apply this peer's upload");
 
         assert_eq!(run(&repo, &["branch", "--list", "peer/*"]), "", "no peer branch was written");
         assert_eq!(run(&repo, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
@@ -952,7 +981,7 @@ mod tests {
         let bundle = sender.path().join("out.bundle");
         run(sender.path(), &["bundle", "create", "-q", bundle.to_str().unwrap(), "refs/heads/work"]);
         let size = upload(&root, "peer-one", "transfer-1", &bundle);
-        let applied = apply_bundle(&root, "peer-one", &repo, "transfer-1", "work", size).unwrap();
+        let applied = apply_bundle(&root, "peer-one", &repo, "transfer-1", "work", size, Some(&[])).unwrap();
 
         assert!(make_bundle(&root, "peer-one", &repo, "main", None).unwrap_err().contains("no branch main"), "the Space's own branches are not reachable");
         assert!(make_bundle(&root, "peer-two", &repo, "work", None).unwrap_err().contains("no branch work"), "another peer's branch is not reachable");
@@ -1000,7 +1029,7 @@ mod tests {
         let bundle = sender.path().join("out.bundle");
         run(sender.path(), &["bundle", "create", "-q", bundle.to_str().unwrap(), "refs/heads/work"]);
         let size = upload(&root, "peer-one", "transfer-1", &bundle);
-        let applied = apply_bundle(&root, "peer-one", &repo, "transfer-1", "work", size).unwrap();
+        let applied = apply_bundle(&root, "peer-one", &repo, "transfer-1", "work", size, Some(&[])).unwrap();
         let worktree = PathBuf::from(&applied.worktree_path);
         std::fs::write(worktree.join("w.txt"), "worker\n").unwrap();
         run(&worktree, &["add", "."]);
@@ -1111,7 +1140,7 @@ mod tests {
         let c_path = PathBuf::from(&c.worktree_path);
         let busy_c = |p: &Path| p == c_path;
         let refused = send(&sender, &root, &repo, "d", &policy, in_a_month, &busy_c).unwrap_err();
-        assert!(refused.contains("uncommitted changes") && refused.contains("a process is running in it"), "{refused}");
+        assert!(refused.contains("uncommitted changes") && refused.contains("a live chat, a waiting or running build job, or a process uses it"), "{refused}");
         assert!(Path::new(&b.worktree_path).join("scratch.txt").exists() && c_path.exists());
 
         // Once `c` is idle and free, its worktree is pruned but its unmerged branch is kept.
