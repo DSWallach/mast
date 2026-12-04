@@ -1776,7 +1776,7 @@ async fn user_hand_off_retries_a_failed_role_write_after_restart() {
             false,
         ),
         (
-            "personal-assistant.json",
+            "mast-manager.json",
             "Could not save the Mast Manager hand-off",
             true,
         ),
@@ -15348,7 +15348,7 @@ mod mast_manager {
         const JOURNALED: &str = "mm-journaled-chat";
         let rig = rig_in_data_dir(GatedHarness::default(), |data| {
             std::fs::write(
-                data.join("personal-assistant.json"),
+                data.join("mast-manager.json"),
                 json!({
                     "roles": null, "completedHandoffs": [], "generation": "g1", "enabled": true,
                     "pendingStart": { "key": "mm-crash", "observedGeneration": "g1", "chatId": JOURNALED }
@@ -15685,7 +15685,7 @@ mod mast_manager {
             assert!(rig.core.workspace.chat(&successor).unwrap().is_none_or(|chat| chat.archived), "{case}");
             assert!(!rig.core.workspace.chat(&first).unwrap().unwrap().archived, "{case}: the source is not ended");
             assert_ne!(tokens.mast_manager().get().map(|m| m.chat_id), Some(successor.clone()), "{case}");
-            let path = std::fs::canonicalize(rig._tmp.path()).unwrap().join("data").join("personal-assistant.json");
+            let path = std::fs::canonicalize(rig._tmp.path()).unwrap().join("data").join("mast-manager.json");
             let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
             assert!(!saved["completedHandoffs"].as_array().unwrap().iter().any(|id| id == successor.as_str()), "{case}");
             let got = call(&rig, methods::GET_MAST_MANAGER, json!({})).await.unwrap();
@@ -15867,7 +15867,7 @@ mod mast_manager {
         rig.core.workspace.create_chat(ORPHAN, None, Some(&device), None, None).unwrap();
         rig.core.workspace.persist_registry_now().unwrap();
         // The journal observed a generation something has since moved past.
-        let path = std::fs::canonicalize(rig._tmp.path()).unwrap().join("data").join("personal-assistant.json");
+        let path = std::fs::canonicalize(rig._tmp.path()).unwrap().join("data").join("mast-manager.json");
         std::fs::write(
             &path,
             json!({
