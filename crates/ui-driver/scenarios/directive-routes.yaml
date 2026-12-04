@@ -34,6 +34,8 @@ steps:
     criterion: directive-routes.2
     caption: D-10 is no longer provisional; D-13, an agent proposal, still waits.
   # 3: open the diff of the same project.
+  - scroll: { at: "#directive-card-cb110fa21791f9627f49ae2ac2f60190", dy: -400 }
+    caption: Scroll down to the card's buttons; the open card is taller than the window.
   - click: "#directive-card-open-diff-cb110fa21791f9627f49ae2ac2f60190"
     caption: Open the diff.
   - expect:
