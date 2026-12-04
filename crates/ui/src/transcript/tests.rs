@@ -3366,7 +3366,7 @@ mod user_fold_scroll {
             cx.update_window(window.into(), |_, window, cx| {
                 window.dispatch_event(
                     gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                        position: start + gpui::point(px(90.0), px(0.0)),
+                        position: start + gpui::point(px(125.0), px(0.0)),
                         pressed_button: Some(MouseButton::Left),
                         ..Default::default()
                     }),
