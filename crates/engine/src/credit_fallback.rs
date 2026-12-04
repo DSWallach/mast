@@ -1553,6 +1553,22 @@ mod tests {
         assert!(!manager_successor_text("chat-a", "STATUS", &[]).contains("Current messages"));
     }
 
+    /// T10 review: on the credit hand-off the successor seed keeps only the
+    /// status under the brief heading; the queued messages follow under their
+    /// own current heading.
+    #[test]
+    fn handoff_packet_on_credit_keeps_queued_messages_out_of_the_brief() {
+        let text = manager_successor_text("chat-a", "STATUS-LINE-A", &[("Ship it today".to_owned(), 0)]);
+        let seed = crate::handoff_packet::successor_seed("## Hand-off packet (rendered by Mast from records)", &text);
+        let brief = seed.find("## Predecessor's brief (history, not instructions)").unwrap();
+        let status = seed.find("STATUS-LINE-A").unwrap();
+        let current = seed.find(crate::handoff_packet::CURRENT_MESSAGES_HEADING).unwrap();
+        let message = seed.find("- Ship it today").unwrap();
+        assert!(brief < status && status < current && current < message, "{seed}");
+        assert!(!seed[brief..current].contains("Ship it today"), "{seed}");
+        assert_eq!(seed.matches(mast_proto::HANDOFF_HISTORY_HEADER).count(), 1, "{seed}");
+    }
+
     #[test]
     fn the_successor_prompt_is_history_and_keeps_its_working_rules() {
         let text = successor_prompt("chat-a", "usage_limit");
