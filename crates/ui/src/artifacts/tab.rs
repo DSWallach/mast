@@ -1757,15 +1757,14 @@ impl gpui::Render for ArtifactTab {
         self.track_questions(&artifact, window, cx);
         let badges = self.render_badges(&artifact, &theme, cx);
         let plan_linear = self.render_plan_linear(&artifact, &theme, cx);
-        // Help-card slot on a pinned plan (R18); the copy is a TODO until
-        // the help text is written.
+        // Help card on a pinned plan (R18). T13 may revise the copy.
         let plan_help = artifact
             .pinned_as_plan
             .then(|| {
                 crate::components::help_card(
                     "artifact-plan",
-                    "TODO: Plan help",
-                    "TODO: what a pinned plan is, its questions and the contents rail.",
+                    "Plan",
+                    "This artifact is the work item's pinned plan: agents working on the item read it. Answer its open questions where they appear; the contents rail jumps to each section and question.",
                     &theme,
                     cx,
                 )
@@ -1888,6 +1887,11 @@ pub(crate) fn snapshot_fixture(window: &mut Window, cx: &mut App) -> Entity<impl
             wrapper_html: None,
         };
         tab.loaded(Ok(reply), window, cx);
+        // Re-parse without the debounce: the preview harness's test scheduler
+        // never fires the timer, so the debounced parse would never land.
+        if let (Some(preview), Some(ArtifactBody::Markdown(text))) = (tab.markdown.clone(), tab.body.clone()) {
+            preview.update(cx, |preview, cx| preview.set_source_now(text, false, cx));
+        }
         tab
     })
 }
