@@ -305,7 +305,7 @@ fn template_approval_checks_other_followers_before_writing() {
     for (op, count) in [("budget-large", 5_700), ("budget-rest", 3_000)] {
         run(&mut d, WorkOutlineActorKind::User, WorkOutlineMutation::CreateWorkItemInstruction(
             mast_proto::CreateWorkItemInstructionParams {
-                space_id: SPACE.into(), work_item_id: Some(second.clone()),
+                space_id: SPACE.into(), scope: mast_proto::InstructionScope::WorkItem { work_item_id: second.clone() },
                 text: "x".repeat(count), placement: Default::default(), source: None,
                 operation_id: op.into(),
             },

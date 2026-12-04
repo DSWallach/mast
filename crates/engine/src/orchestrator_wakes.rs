@@ -4517,7 +4517,7 @@ mod hand_off_tests {
 
         let root = tempfile::tempdir().unwrap();
         let core = crate::EngineCore::assemble(
-            root.path(), Arc::new(mast_harness::HarnessRegistry::new()), HarnessId::Mock, None,
+            root.path(), Arc::new(crate::HarnessRegistry::new()), HarnessId::Mock, None,
         ).unwrap();
         let workspace = &core.workspace;
         workspace.create_space("space", &core.device_id, root.path().to_str().unwrap(), None, false).unwrap();

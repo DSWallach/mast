@@ -78,14 +78,19 @@ pub(crate) fn tier_name(tier: ModelTier) -> &'static str {
 /// The failover ladder: the tier a model keeps when failover moves it to
 /// another provider. It is [`crate::model_fit::known_tier`] except on Codex,
 /// where Sol sits with Astra at the top (it is priced and used as a frontier
-/// model) and Terra alone is mid-tier. Model fit and quota costs keep their
-/// own ladder.
+/// model) and Terra alone is mid-tier. Antigravity's Neon and Carbon are
+/// mid- and top-tier respectively. Model fit and quota costs keep their own ladder.
 pub(crate) fn failover_tier(harness: HarnessId, model: &str) -> Option<ModelTier> {
     match harness {
         HarnessId::Codex if model.ends_with("-luna") => Some(ModelTier::Small),
         HarnessId::Codex if model.ends_with("-terra") => Some(ModelTier::Medium),
         HarnessId::Codex if model.ends_with("-sol") || model.ends_with("-astra") => Some(ModelTier::Large),
         HarnessId::Codex => None,
+        HarnessId::Antigravity => match model {
+            "gemini-4-neon" => Some(ModelTier::Medium),
+            "gemini-4-carbon" => Some(ModelTier::Large),
+            _ => None,
+        },
         _ => crate::model_fit::known_tier(harness, model),
     }
 }
