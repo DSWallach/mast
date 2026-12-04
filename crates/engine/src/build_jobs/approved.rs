@@ -386,7 +386,7 @@ impl BuildJobs {
     pub fn check_spec(&self, spec: &FrozenSpec) -> Result<(), String> {
         let host_id = spec.host.clone().unwrap_or_else(|| self.inner.cfg.default_host.clone());
         let Some(profile) = self.inner.cfg.host(&host_id) else {
-            return Err(format!("unknown build host {host_id}"));
+            return Err(self.inner.cfg.unknown_host(&host_id));
         };
         match &profile.kind {
             HostKind::Remote(_) => {

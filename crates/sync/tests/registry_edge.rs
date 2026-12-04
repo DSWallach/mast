@@ -340,3 +340,48 @@ async fn a_standing_role_rotation_converges_through_a_real_registry_do() {
 
 #[path = "../../../test_support/isolation.rs"]
 mod test_isolation;
+
+/// Daily Briefing edge acceptance against the real TS edge: the four
+/// briefing row kinds (new to the edge), a chunked edition with its `#i`
+/// part rows included, are accepted (the push is acknowledged; a rejected
+/// batch would wedge sync) and converge on a fresh device. Run this against
+/// the deployed edge build before advertising `briefing-v1`.
+#[tokio::test]
+#[ignore = "requires a live edge: set MAST_EDGE_WS (e.g. ws://127.0.0.1:27640)"]
+async fn briefing_rows_converge_through_a_real_registry_do() {
+    use mast_proto::briefing::{KIND_BRIEFING_BINDING, KIND_BRIEFING_EDITION, KIND_BRIEFING_FEED, KIND_BRIEFING_SETTINGS};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+
+    let org = format!("org{}", uuid::Uuid::new_v4().simple());
+    let url = edge_url(&org, "alice");
+    let doc_a = Arc::new(Mutex::new(RegistryDoc::new("dev-live-a")));
+    let doc_b = Arc::new(Mutex::new(RegistryDoc::new("dev-live-b")));
+    let ix = |pairs: &[(&str, &str)]| -> BTreeMap<String, Value> {
+        pairs.iter().map(|(k, v)| ((*k).to_owned(), Value::from(*v))).collect()
+    };
+    let big = "line \"quoted\" \\ 🙂\n".repeat(4_000);
+    let rows: Vec<(&str, &str, BTreeMap<String, Value>, Value)> = vec![
+        (KIND_BRIEFING_SETTINGS, "space:sp", ix(&[]), json!({"enabled": true})),
+        (KIND_BRIEFING_BINDING, "dev-live-a/t1", ix(&[("device", "dev-live-a"), ("briefing", "space:sp")]), json!({"t": 1})),
+        (KIND_BRIEFING_FEED, "dev-live-a/t1/2026-12-03/space:sp", ix(&[("device", "dev-live-a"), ("date", "2026-12-03")]), json!({"body": big.clone()})),
+        (KIND_BRIEFING_EDITION, "space:sp/2026-12-03", ix(&[("briefing", "space:sp"), ("date", "2026-12-03")]), json!({"body": big})),
+    ];
+    {
+        let mut doc = doc_a.lock().unwrap();
+        for (kind, id, index, value) in &rows {
+            doc.put_briefing_row(kind, id, index.clone(), value).unwrap();
+        }
+    }
+    let client_a = RegistryClient::connect(&url, doc_a.clone(), "dev-live-a").await.expect("a connects to the real DO");
+    client_a.nudge();
+    wait_until(|| doc_a.lock().unwrap().pending_len() == 0).await;
+    let client_b = RegistryClient::connect(&url, doc_b.clone(), "dev-live-b").await.expect("b connects to the real DO");
+    wait_until(|| {
+        let doc = doc_b.lock().unwrap();
+        rows.iter().all(|(kind, id, _, value)| doc.briefing_row::<Value>(kind, id).ok().flatten().as_ref() == Some(value))
+    })
+    .await;
+    client_a.shutdown().await;
+    client_b.shutdown().await;
+}

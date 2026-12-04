@@ -315,6 +315,71 @@ fn matches_task(artifact: &ArtifactView, wanted: &str, tasks: &[TaskAlias]) -> b
         || artifact.title.eq_ignore_ascii_case(wanted)
 }
 
+/// Whether `word` is a display weekday ("Thu", "thursday").
+fn is_weekday(word: &str) -> bool {
+    const DAYS: [&str; 7] = [
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ];
+    let word = word.trim_end_matches([',', '.']).to_ascii_lowercase();
+    word.len() >= 3 && DAYS.iter().any(|day| day.starts_with(&word))
+}
+
+/// Whether `word` is a display time ("09:30", "9:30", "(09:30)").
+fn is_clock(word: &str) -> bool {
+    let word = word.trim_matches(['(', ')', ',']);
+    let Some((hours, minutes)) = word.split_once(':') else {
+        return false;
+    };
+    (1..=2).contains(&hours.len())
+        && minutes.len() == 2
+        && hours.chars().all(|c| c.is_ascii_digit())
+        && minutes.chars().all(|c| c.is_ascii_digit())
+}
+
+/// `wanted` without the display time labels shown to agents carry
+/// ("Mast overnight watch 09:30", "… Thu 09:30" become "Mast overnight watch").
+fn without_display_time(wanted: &str) -> &str {
+    let mut rest = wanted.trim();
+    let Some((head, last)) = rest.rsplit_once(char::is_whitespace) else {
+        return rest;
+    };
+    if !is_clock(last) {
+        return rest;
+    }
+    rest = head.trim_end();
+    if let Some((head, last)) = rest.rsplit_once(char::is_whitespace)
+        && is_weekday(last)
+    {
+        rest = head.trim_end();
+    }
+    rest
+}
+
+/// The looser match tried only when nothing matches `wanted` exactly: the
+/// display time is dropped and the task name (or results title) need only
+/// start with what is left, ignoring case.
+fn matches_task_loosely(artifact: &ArtifactView, wanted: &str, tasks: &[TaskAlias]) -> bool {
+    let stem = without_display_time(wanted).to_lowercase();
+    if stem.is_empty() {
+        return false;
+    }
+    let title = artifact
+        .title
+        .strip_prefix(RESULTS_TITLE_PREFIX)
+        .unwrap_or(&artifact.title)
+        .trim()
+        .to_lowercase();
+    matches_task(artifact, &stem, tasks)
+        || task_name(artifact, tasks).to_lowercase().starts_with(&stem)
+        || title.starts_with(&stem)
+}
+
 /// The briefings `scope` permits and `trusted` accepts, one per identity (the
 /// newest wins when a task's artifact exists on more than one item), newest
 /// first. `trusted` names an artifact's newest genuine revision; each result
@@ -339,10 +404,24 @@ pub fn select(
         .collect();
     let at = |a: &ArtifactView| a.current().map_or(0, |r| r.at);
     let mut newest: HashMap<String, ArtifactView> = HashMap::new();
-    for artifact in permitted.iter().filter(|a| match query.task {
-        Some(wanted) => matches_task(a, wanted, query.tasks),
-        None => true,
-    }) {
+    let matching: Vec<&ArtifactView> = match query.task {
+        Some(wanted) => {
+            let exact: Vec<&ArtifactView> = permitted
+                .iter()
+                .filter(|a| matches_task(a, wanted, query.tasks))
+                .collect();
+            if exact.is_empty() {
+                permitted
+                    .iter()
+                    .filter(|a| matches_task_loosely(a, wanted, query.tasks))
+                    .collect()
+            } else {
+                exact
+            }
+        }
+        None => permitted.iter().collect(),
+    };
+    for artifact in matching {
         let key = kind.identity(artifact);
         if newest.get(&key).is_none_or(|held| at(artifact) > at(held)) {
             newest.insert(key, artifact.clone());
@@ -656,6 +735,44 @@ mod tests {
             let found = pick(all(), &SpaceScope("s"), &query(Some(wanted))).unwrap();
             assert_eq!(ids(&found), ["a"], "{wanted}");
         }
+    }
+
+    #[test]
+    fn a_label_with_a_display_time_or_other_case_finds_its_task() {
+        let tasks = vec![
+            alias("t1", "Mast overnight stalled-worker watch", "s"),
+            alias("t2", "GitHub digest", "s"),
+        ];
+        let all = || {
+            vec![
+                artifact("a", "t1", "Results: Mast overnight stalled-worker watch", "s", 100),
+                artifact("b", "t2", "Results: GitHub digest", "s", 200),
+            ]
+        };
+        for wanted in [
+            "Mast overnight stalled-worker watch 09:30",
+            "mast overnight stalled-worker watch 9:30",
+            "Mast overnight stalled-worker watch Thu 09:30",
+            "MAST OVERNIGHT",
+            "mast overnight stalled-worker watch (09:30)",
+        ] {
+            let q = query(Some(wanted)).tasks(&tasks);
+            assert_eq!(
+                ids(&pick(all(), &SpaceScope("s"), &q).unwrap()),
+                ["a"],
+                "{wanted}"
+            );
+        }
+        let q = query(Some("Nightly 09:30")).tasks(&tasks);
+        let err = pick(all(), &SpaceScope("s"), &q).unwrap_err();
+        assert!(
+            err.message.contains("Mast overnight stalled-worker watch")
+                && err.message.contains("GitHub digest"),
+            "{}",
+            err.message
+        );
+        assert_eq!(without_display_time("Watch Thursday 21:05"), "Watch");
+        assert_eq!(without_display_time("Release 2.0"), "Release 2.0");
     }
 
     #[test]

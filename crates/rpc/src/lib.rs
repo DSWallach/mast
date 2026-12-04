@@ -749,6 +749,10 @@ pub mod methods {
     pub const CLOSE_CHAT_WORKTREE: &str = "CloseChatWorktree";
     // Project Actions are private state on the device that owns the project.
     pub const SCHEDULED_TASKS: &str = "ScheduledTasks";
+    /// Daily Briefing settings and task bindings (`BriefingRequest`).
+    /// `setBinding` must reach the task's execution device; nothing is
+    /// bound implicitly (D-82).
+    pub const BRIEFING: &str = "Briefing";
     pub const LIST_PROJECT_ACTIONS: &str = "ListProjectActions";
     pub const PROJECT_DOCUMENT_INVENTORY: &str = "ProjectDocumentInventory";
     pub const READ_PROJECT_DOCUMENT_INVENTORY: &str = "ReadProjectDocumentInventory";

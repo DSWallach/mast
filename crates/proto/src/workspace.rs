@@ -182,6 +182,20 @@ pub mod capabilities {
     /// `ExemptLivingDocCommit` and `CheckLivingDocDrift`. Clients hide those
     /// actions for a host without it.
     pub const LIVING_DOCS_LEDGER_V1: &str = "living-docs-ledger-v1";
+    /// The host reads and writes Daily Briefing rows (`briefingSettings`,
+    /// `briefingBinding`, `briefingFeed`, `briefingEdition`; see
+    /// [`crate::briefing`]). Peers without it are listed in a task's Briefing
+    /// field as "needs update". Not in [`CURRENT`] until the writer and
+    /// assembler land: advertising it earlier would promise rows nobody writes.
+    pub const BRIEFING_V1: &str = "briefing-v1";
+
+    /// Whether this build writes Daily Briefing rows at all: only once
+    /// [`BRIEFING_V1`] is advertised in [`CURRENT`], so a build that lands
+    /// before the edge is verified syncs no briefing rows.
+    pub fn briefing_enabled() -> bool {
+        CURRENT.contains(&BRIEFING_V1)
+    }
+
     /// The host knows the Space Manager role (`spaceManager` role rows,
     /// `SetSpaceManagerEnabled`, `StartSpaceManager`,
     /// `SetSpaceManagerBulkConfirmation`). A Space Manager launch is never

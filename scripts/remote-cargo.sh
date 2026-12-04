@@ -2,6 +2,20 @@
 # Start a detached command on a remote build host and wait for it through an exit marker.
 # Never matches processes by command line; liveness is the job's own pid file, checked against the
 # process start time recorded with it so a reused pid is not mistaken for the job.
+#
+# POSIX sh (dash, or bash 4+ as sh). macOS /bin/sh and /bin/bash are bash 3.2, which cannot parse the
+# here-documents inside $(...) below ("syntax error near unexpected token ;;"), so under bash < 4 this
+# runs itself again with a newer bash (Homebrew's) or stops with a clear message. The build queue runs
+# it as `sh remote-cargo.sh`, so the shebang alone would not help.
+if [ -n "${BASH_VERSION:-}" ] && [ "${BASH_VERSINFO:-0}" -lt 4 ]; then
+    for rc_bash in ${REMOTE_CARGO_BASH:-} /opt/homebrew/bin/bash /usr/local/bin/bash; do
+        if [ -x "$rc_bash" ] && "$rc_bash" -c '[ "${BASH_VERSINFO:-0}" -ge 4 ]' 2>/dev/null; then
+            exec "$rc_bash" --posix "$0" "$@"
+        fi
+    done
+    echo "remote-cargo.sh: needs a POSIX sh or bash 4+; this is bash $BASH_VERSION (macOS /bin/sh). Install a newer bash (brew install bash) or set REMOTE_CARGO_BASH." >&2
+    exit 2
+fi
 set -eu
 
 usage() {
@@ -18,6 +32,7 @@ Usage:
   scripts/remote-cargo.sh status <host> <name>
   scripts/remote-cargo.sh stop <host> <name>
   scripts/remote-cargo.sh fence <host> <name>
+  scripts/remote-cargo.sh audit <host> <remote worktree> <slot> [entries]
 --checkout: create or move <remote worktree> to commit <sha> of <repo> as part of the start, under the slot
 lock and only once the slot is idle, so no other start (from any machine) can move it between the checkout
 and the job. It writes ~/Work/mast-slot-<slot>.env (CARGO_TARGET_DIR ~/<target dir>, CARGO_INCREMENTAL
@@ -25,6 +40,15 @@ and the job. It writes ~/Work/mast-slot-<slot>.env (CARGO_TARGET_DIR ~/<target d
 fence: settle a start whose answer was lost. Prints "fenced" when the job has not started and now never
 will, "started" when its runner claimed it, "exit <code>" for a process result, or "infrastructure <reason>"
 for a wrapper failure or ambiguous shell exit. The name stays used either way.
+Checkout guard: --checkout (start and select) is the only way a slot checkout moves; every move is
+named in the checkout's HEAD reflog ("remote-cargo start <name> slot=<slot>: moving from X to Y") and
+appended to ~/Work/mast-slot-checkouts.log. While a job runs in a linked git worktree its runner holds
+that worktree's index.lock ("remote-cargo <name> ..."), so a raw git checkout, switch or reset --hard
+there fails. The runner records HEAD and the newest reflog entry at the start, looks again every
+REMOTE_CARGO_WATCH_SECS (15) and at the end, and a change stops the job and makes its result
+"infrastructure slot-moved" ("slot checkout changed mid-job (was X, now Y)" in the log and the
+completion receipt, which records checkout=unchanged|moved|unwatched). audit prints a slot's guard, job
+file and recent HEAD moves, marking the ones remote-cargo did not make.
 select: runs the listing command in the slot checkout and counts its non-blank stdout lines, under the slot
 lock and after --checkout; refuses a failing command, zero tests, a count other than <expected>, or a busy
 slot when it has to check out. start --selected <n> records that count.
@@ -41,12 +65,23 @@ lacks disk. f, g and h are retired. The script does not classify jobs.
 --admit: concurrent slots. Only the slots in REMOTE_CARGO_SLOTS (default a b c d e; f, g, h are retired), each in ~/Work/mast-wt-build-<slot> with CARGO_TARGET_DIR
 ~/Work/mast-target-<slot>, and CARGO_INCREMENTAL from the slot env (--checkout <0|1>; 0 when the env is missing or leaves it unset, outside slot a), and CARGO_BUILD_JOBS, NEXTEST_TEST_THREADS and RUST_TEST_THREADS default to 6 (a-d: 4 slots x 6 = 24 cores) when the slot env sets none. Refuses when REMOTE_CARGO_MAX_JOBS (6)
 jobs already run, when free disk on the filesystem of the slot's CARGO_TARGET_DIR (symlinks followed, not $HOME) after reserving 10 GiB per running job whose target is on that same filesystem is under 15 GiB, or when
-MemAvailable less 1 GiB per running job (D-112; was 2 GiB) is under 4 GiB. It shares the device lock, so it excludes
+MemAvailable less 1 GiB per running job (D-112; was 2 GiB) is under 4 GiB. Below the 50 GiB planning target an
+--admit start first prunes its own idle slot under the slot and dir locks (desktop-auto-prune.py --slot --admit:
+incremental caches, stale profiles and surplus build units, debug/ only below the floor; REMOTE_CARGO_PRUNE, default
+~/.local/libexec/mast/desktop-auto-prune.py), then measures again; it refuses only below the floor and warns below
+the target. Another admitted start for a slot that is being pruned fails at once (slot <s> busy: ... is pruning). When an --admit or --quiet-window job ends, after its exit marker, the runner runs the same script
+with --slot --job-end, which trims the shared sccache dir to its cap and, when the volume is under the prune
+trigger, prunes the slot's incremental caches, stale profiles and build units the job did not use (debug/ only below
+the critical level), under the slot and checkout dir locks. Every job gets SCCACHE_CACHE_SIZE=20G unless its slot
+env sets one. A cargo clean in a slot whose
+target is a symlink runs against the resolved directory, and the runner restores the link (and the emptied
+directory) if the job removed it. It shares the device lock, so it excludes
 --device-serial jobs, and it holds the quiet-window lock shared. --quiet-window: same slot policy; needs an
 idle host and takes both locks exclusively. Every start, with or without an option, holds the quiet-window
 lock shared, so no start runs during a window. The options cannot be combined.
 <name> is [A-Za-z0-9._-]+ and is single-use; <slot> is [A-Za-z0-9_-]+ (a-e). The command after
-`--` must be a `cargo` command and runs verbatim. Files on the host:
+`--` must be a `cargo` command, or scripts/run_release_tests.sh (the release gate run, from the
+worktree), and runs verbatim. Files on the host:
 /tmp/<name>.log|.pid|.start|.claim|.exit.
 Exit codes (wait): 0 job ok, 1 job failed, 2 unknown job/usage, 124 timeout, 125 job died
 without an exit marker, 255 ssh failure. start/status: 0 ok, 1 refused/not running.
@@ -109,6 +144,95 @@ alive() {
     [ -s "/tmp/$1.start" ] || return 0
     [ "$(starttime "$p")" = "$(cat "/tmp/$1.start")" ]
 }
+# Slot checkout guard. While a job runs in a linked git worktree (every slot checkout is one), its
+# runner holds that worktree's index.lock with "remote-cargo <name> ..." in it, so a raw git checkout,
+# switch, reset --hard/--mixed, merge, stash or commit there fails ("Unable to create .../index.lock:
+# File exists"); git status, rev-parse and build-revision.sh still work. Only remote-cargo writes or
+# removes a guard, and only under the slot lock or as the job's own runner.
+# guard_file <dir>: the index.lock path of a linked worktree; fails for a main checkout or a non-repo.
+guard_file() {
+    gd=$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null) || return 1
+    gc=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+    [ "$gd" != "$gc" ] || return 1
+    printf '%s/index.lock\n' "$gd"
+}
+# guard_clear <dir>: succeed when the checkout has no guard, or only one whose job is over (removed
+# here, and logged). Otherwise print why and fail: a running job's guard (another slot name aliasing
+# this checkout) or a lock git itself holds.
+guard_clear() {
+    gf=$(guard_file "$1") || return 0
+    [ -e "$gf" ] || return 0
+    gl=$(cat "$gf" 2>/dev/null || true)
+    case $gl in
+    "remote-cargo "*)
+        gj=${gl#remote-cargo }; gj=${gj%% *}
+        if [ -n "$gj" ] && [ ! -e "/tmp/$gj.exit" ] && alive "$gj"; then
+            echo "refused: slot checkout $1 is held by running job $gj"; return 1
+        fi
+        rm -f "$gf"
+        checkout_log "stale-guard-cleared dir=$1 job=$gj" ;;
+    *)
+        echo "refused: a git operation holds $gf (not a remote-cargo guard); if no git process runs in $1, remove the file"
+        return 1 ;;
+    esac
+}
+# guard_release <file> <name>: remove a guard only while it is still this job's.
+guard_release() {
+    [ -n "$1" ] && [ -e "$1" ] || return 0
+    gl=$(cat "$1" 2>/dev/null || true)
+    case $gl in ("remote-cargo $2 "*) rm -f "$1" ;; esac
+}
+physical() {
+    if [ -d "$1" ]; then (cd "$1" && pwd -P); else
+        up=$(cd "$(dirname "$1")" 2>/dev/null && pwd -P) || return 0
+        printf '%s/%s\n' "$up" "$(basename "$1")"
+    fi
+}
+# dir_lock <dir>: take the lock of one slot checkout directory on descriptor 4, keyed by its physical
+# path, so two slot names (or two hosts' profiles) that point at the same directory cannot check it out
+# or start in it at the same time. The slot lock is per slot NAME; this one is per directory. Take it
+# after the slot lock (always in that order). Its git commands keep it, like the slot lock.
+dir_lock() {
+    dl=$(physical "$1"); [ -n "$dl" ] || dl=$1
+    dlf=${REMOTE_CARGO_DIR_LOCK_PREFIX:-/tmp/remote-cargo-dir-}$(printf %s "$dl" | cksum | cut -d" " -f1).lock
+    exec 4> "$dlf" && flock -w "${REMOTE_CARGO_DIR_LOCK_WAIT:-20}" 4
+}
+# head_check <repo> <dir> <sha>: succeed when the checkout's HEAD is the full commit <sha> names; else
+# print "slot checkout not at requested sha (want X, have Y)" and fail.
+head_check() {
+    hw=$(git -C "$1" rev-parse --verify -q "$3^{commit}" 2>/dev/null) || hw=$3
+    hh=$(git -C "$2" rev-parse HEAD 2>/dev/null) || hh=unknown
+    [ "$hw" = "$hh" ] && return 0
+    echo "slot checkout $2 not at requested sha (want $hw, have $hh)"; return 1
+}
+# checkout_log <fields>: one attribution line per slot checkout move, for tracing who moved what when.
+checkout_log() {
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "${REMOTE_CARGO_CHECKOUT_LOG:-$HOME/Work/mast-slot-checkouts.log}" 2>/dev/null || true
+}
+# slot_checkout <repo> <dir> <sha> <slot> <name> <via>: the one place a slot checkout is created or
+# moved. Callers hold the slot lock and have checked the slot idle. The reflog entry names the job
+# ("remote-cargo <via> <name> slot=<slot>: moving from X to Y"), so an entry that starts with
+# "checkout:" or "reset:" in a slot's reflog was made by hand. Prints why on failure.
+slot_checkout() {
+    srepo=$1 sdir=$2 ssha=$3 sslot=$4 sname=$5 svia=$6
+    # Hooks, the fsmonitor daemon and background maintenance are off so nothing outlives git holding
+    # the slot lock; the launcher's other lock descriptors are not passed on.
+    slotgit() {
+        git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false "$@" >/dev/null 2>&1 6>&- 7>&- 8>&-
+    }
+    [ -e "$srepo/.git" ] || { echo "no repository at $srepo on this host"; return 1; }
+    git -C "$srepo" cat-file -e "$ssha^{commit}" 2>/dev/null || { echo "commit $ssha is not on this host; push the branch to it first"; return 1; }
+    if [ ! -e "$sdir/.git" ]; then
+        slotgit -C "$srepo" worktree add --detach "$sdir" "$ssha" || { echo "could not create the slot checkout $sdir"; return 1; }
+    fi
+    guard_clear "$sdir" || return 1
+    sold=$(git -C "$sdir" rev-parse HEAD 2>/dev/null || echo none)
+    # Always, even when HEAD already names the commit: an interrupted checkout can leave tracked
+    # files that differ from it. Unchanged files are not rewritten.
+    GIT_REFLOG_ACTION="remote-cargo $svia $sname slot=$sslot: moving from $sold to $ssha" \
+        slotgit -C "$sdir" checkout --detach --force "$ssha" || { echo "could not check out $ssha in $sdir"; return 1; }
+    checkout_log "slot=$sslot dir=$sdir from=$sold to=$(git -C "$sdir" rev-parse HEAD 2>/dev/null) job=$sname via=$svia"
+}
 EOF
 )
 
@@ -137,7 +261,8 @@ quietlock=${REMOTE_CARGO_QUIET_LOCK:-/tmp/remote-cargo-quiet.lock}
 admitlock=${REMOTE_CARGO_ADMIT_LOCK:-/tmp/remote-cargo-admit.lock}
 devlock=${REMOTE_CARGO_DEVICE_LOCK:-/tmp/remote-cargo-device.lock}
 busy() { [ -n "$1" ] && [ ! -e "/tmp/$1.exit" ] && alive "$1"; }
-fail() { echo "$1"; rm -f "$f.pid"; exit 1; }
+guardf=
+fail() { echo "$1"; [ -z "$guardf" ] || guard_release "$guardf" "$name"; rm -f "$f.pid"; exit 1; }
 # holder <file>: the first word of a holder file when that job is still running, else "unknown".
 holder() { h=$(cut -d' ' -f1 "$1" 2>/dev/null || true); if busy "$h"; then echo "$h"; else echo unknown; fi; }
 # conf <VAR> <default>: a limit from the environment or from ~/Work/mast-remote-cargo.conf (POSIX sh).
@@ -169,12 +294,6 @@ fsinfo() {
     df -Pk "$fp" 2>/dev/null | awk -v d="$fdev" 'NR == 2 && $4 ~ /^[0-9]+$/ { print d, $4, $6 }'
 }
 # physical <path>: the physical path of a directory, or of its parent when it does not exist yet.
-physical() {
-    if [ -d "$1" ]; then (cd "$1" && pwd -P); else
-        up=$(cd "$(dirname "$1")" 2>/dev/null && pwd -P) || return 0
-        printf '%s/%s\n' "$up" "$(basename "$1")"
-    fi
-}
 if [ -e "$f.log" ] || [ -e "$f.exit" ] || [ -e "$f.claim" ]; then echo "name in use: $name"; exit 1; fi
 (set -C; echo $$ > "$f.pid") 2>/dev/null || { echo "name in use: $name"; exit 1; }
 for helper in flock setsid nohup sh mv; do
@@ -239,11 +358,13 @@ if ! flock $qopt -w "${REMOTE_CARGO_QUIET_WAIT:-10}" 6; then
     if [ "$mode" = quiet ]; then fail "refused: quiet window needs an idle host: running jobs hold $quietlock"; fi
     fail "refused: a quiet window is open ($(holder "$quietlock.holder")): $quietlock is held exclusively"
 fi
-if [ "$mode" != - ]; then
-    # Admission is serialized so two launchers cannot both count a free place; it is released
-    # once this job's slot file is written.
-    exec 7> "$admitlock"
-    if ! flock -w 10 7; then fail "admission lock timeout"; fi
+# admission <may prune>: count the running jobs, measure the slot target's filesystem and memory,
+# and refuse what does not fit. Projected free is the filesystem's free space less a reservation for
+# every running job whose target is on it. With <may prune> = 1 (an --admit start, first look) a
+# projection below the 50 GiB planning target is not refused or warned about yet: need_prune is set,
+# and once the start holds the slot and dir locks it prunes the slot's own build output and calls
+# this again with 0, which refuses below the 15 GiB floor and warns below the planning target.
+admission() {
     read -r fsdev avail fsmnt <<EOF_FS
 $(fsinfo "$slot")
 EOF_FS
@@ -269,41 +390,74 @@ EOF_FS
     fi
     case $avail in ('' | *[!0-9]*) fail "refused: cannot resolve or measure the filesystem of the slot $slot target ~/Work/mast-target-$slot (dangling link, unmounted disk or df failure)" ;; esac
     proj=$((avail - samefs * reserve))
-    if [ "$proj" -lt 15728640 ]; then
-        fail "refused: $((avail / 1048576)) GiB free on $fsmnt (slot $slot target), $((proj / 1048576)) GiB after reserving for $samefs running job(s) on it, below the 15 GiB floor"
+    need_prune=0
+    if [ "$1" = 1 ] && [ "$proj" -lt 52428800 ]; then
+        need_prune=1
+    elif [ "$proj" -lt 15728640 ]; then
+        fail "refused: $((avail / 1048576)) GiB free on $fsmnt (slot $slot target), $((proj / 1048576)) GiB after reserving for $samefs running job(s) on it, below the 15 GiB floor${pruned:+ (after pruning slot $slot's own build output)}"
+    elif [ "$proj" -lt 52428800 ]; then
+        echo "warning: $((proj / 1048576)) GiB projected free on $fsmnt (slot $slot target), below the 50 GiB planning target"
     fi
-    if [ "$proj" -lt 52428800 ]; then echo "warning: $((proj / 1048576)) GiB projected free on $fsmnt (slot $slot target), below the 50 GiB planning target"; fi
     mem=$(awk '/^MemAvailable:/ { print $2 }' "${REMOTE_CARGO_MEMINFO:-/proc/meminfo}" 2>/dev/null || true)
     case $mem in ('' | *[!0-9]*) echo "warning: cannot read MemAvailable; the memory check was skipped" ;; (*)
         if [ $((mem - running * jobmem)) -lt "$minmem" ]; then
             fail "refused: MemAvailable $((mem / 1024)) MiB, less $((running * jobmem / 1024)) MiB reserved for $running running job(s), is below the floor"
         fi ;;
     esac
+}
+need_prune=0 pruned=
+if [ "$mode" != - ]; then
+    # Admission is serialized so two launchers cannot both count a free place; it is released
+    # once this job's slot file is written (or while this start prunes its own slot, see below).
+    exec 7> "$admitlock"
+    if ! flock -w 10 7; then fail "admission lock timeout"; fi
+    if [ "$mode" = admit ]; then admission 1; else admission 0; fi
+    # A start that is pruning this slot (below) holds its slot lock for minutes with the admission
+    # lock let go. Waiting on that slot lock here would hold the admission lock and time out every
+    # other start, so this one fails fast. The marker names the pruning launcher; a dead one is stale.
+    if read -r pname ppid 2>/dev/null < "${pfx}$slot.pruning" && kill -0 "$ppid" 2>/dev/null; then
+        fail "slot $slot busy: start $pname is pruning its build output"
+    fi
 fi
 exec 9> "${pfx}$slot.lock"
 if ! flock -w 10 9; then echo "slot $slot lock timeout"; rm -f "$f.pid"; exit 1; fi
 old=$(cat "$slotf" 2>/dev/null || true)
 if busy "$old"; then echo "slot $slot busy: $old"; rm -f "$f.pid"; exit 1; fi
+# Held until the runner has published its pid and start time, so no other slot name can check this
+# directory out, or clear its guard as stale, between this checkout and the job owning the guard.
+if ! dir_lock "$dir"; then echo "slot $slot lock timeout: another slot name is starting in $dir"; rm -f "$f.pid"; exit 1; fi
 # A fence that arrived while this launcher waited: do not touch the slot.
 [ ! -e "$f.claim" ] || fail "refused: the start of $name was fenced off"
+if [ "$need_prune" = 1 ]; then
+    # Below the planning target: the slot is idle and its slot and dir locks are held, so prune its
+    # own build output (desktop-auto-prune.py --admit: incremental caches, stale profiles and
+    # surplus build units toward the planning target, debug/ too only below the floor), then measure everything again. The
+    # admission lock is let go meanwhile so other starts are not held up; the second look counts
+    # whatever they started.
+    echo "$name $$" > "${pfx}$slot.pruning"
+    exec 7>&-
+    pr=${REMOTE_CARGO_PRUNE:-$HOME/.local/libexec/mast/desktop-auto-prune.py}
+    echo "note: $((proj / 1048576)) GiB projected free on $fsmnt (slot $slot target), below the 50 GiB planning target: pruning slot $slot's own build output first"
+    if [ -f "$pr" ] && command -v python3 >/dev/null 2>&1; then
+        (exec 6>&- 8>&-; python3 "$pr" --slot "$slot" --admit \
+            --goal-kib $((52428800 + samefs * reserve)) --floor-kib $((15728640 + samefs * reserve))) > /dev/null 2>&1 \
+            || echo "note: the admission prune of slot $slot failed (see desktop-auto-prune.log)"
+        pruned=1
+    else
+        echo "note: no prune script at $pr; measuring again without pruning"
+    fi
+    exec 7> "$admitlock"
+    if ! flock -w 30 7; then rm -f "${pfx}$slot.pruning"; fail "admission lock timeout"; fi
+    rm -f "${pfx}$slot.pruning"
+    admission 0
+fi
 if [ "$sha" != - ]; then
     # The slot is idle and its lock (descriptor 9) is held from the check above until this job's
     # name is in the slot file, so nothing can move the checkout under a job.
-    repo=$HOME/$repo
-    [ -e "$repo/.git" ] || fail "no repository at $repo on this host"
-    git -C "$repo" cat-file -e "$sha^{commit}" 2>/dev/null || fail "commit $sha is not on this host; push the branch to it first"
-    # These git commands keep descriptor 9: if this launcher is killed, the slot stays locked until
-    # they finish, so no later start can build a tree that one of them is still rewriting. Hooks,
-    # the fsmonitor daemon and background maintenance are off so nothing outlives them with the lock.
-    slotgit() {
-        git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false "$@" >/dev/null 2>&1 6>&- 7>&- 8>&-
-    }
-    if [ ! -e "$dir/.git" ]; then
-        slotgit -C "$repo" worktree add --detach "$dir" "$sha" || fail "could not create the slot checkout $dir"
-    fi
-    # Always, even when HEAD already names the commit: an interrupted checkout can leave tracked
-    # files that differ from it. Unchanged files are not rewritten.
-    slotgit -C "$dir" checkout --detach --force "$sha" || fail "could not check out $sha in $dir"
+    # The git commands keep descriptor 9: if this launcher is killed, the slot stays locked until
+    # they finish, so no later start can build a tree that one of them is still rewriting.
+    # Only the slot lock may outlive a killed launcher: the substitution drops the others first.
+    msg=$(exec 6>&- 7>&- 8>&-; slot_checkout "$HOME/$repo" "$dir" "$sha" "$slot" "$name" start) || fail "$msg"
     mkdir -p "$HOME/Work" || fail "infrastructure slot-env"
     envf=$HOME/Work/mast-slot-$slot.env
     marker='# managed by mast build_jobs'
@@ -314,13 +468,27 @@ if [ "$sha" != - ]; then
     fi
     [ ! -e "$f.claim" ] || fail "refused: the start of $name was fenced off"
 fi
+# Guard a linked-worktree checkout for the job's life (see guard_file); the runner releases it.
+if gtry=$(guard_file "$dir"); then
+    msg=$(exec 6>&- 7>&- 8>&-; guard_clear "$dir") || fail "$msg"
+    (set -C; echo "remote-cargo $name slot=$slot owner=$owner since=$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$gtry") 2>/dev/null \
+        || fail "refused: could not take the checkout guard $gtry (a git operation started in $dir)"
+    guardf=$gtry
+fi
+# With the guard held, the checkout must still be the commit asked for: anything else would build
+# the wrong tree under a receipt that looks right.
+want=
+if [ "$sha" != - ]; then
+    msg=$(head_check "$HOME/$repo" "$dir" "$sha") || fail "infrastructure slot-checkout-mismatch: $msg"
+    want=$(git -C "$dir" rev-parse HEAD)
+fi
 echo "$owner" > "$f.owner"
 echo "$name" > "$slotf"
 if [ "$mode" = quiet ]; then echo "$name quiet" > "$quietlock.holder"; fi
 exec 9>&- 7>&-
-setsid nohup sh -c '
-name=$1 slot=$2 dir=$3 mode=$4
-shift 4
+RC_DIR_LOCK=${dlf-} setsid nohup sh -c '
+name=$1 slot=$2 dir=$3 mode=$4 guardf=$5 want=$6
+shift 6
 f=/tmp/$name
 # Claim the job. The launcher claims it as abandoned when this runner is too late, so a late
 # runner exits here instead of running a job nobody waits for.
@@ -329,10 +497,81 @@ f=/tmp/$name
 trap : TERM
 echo $$ > "$f.pid.tmp" && mv "$f.pid.tmp" "$f.pid"
 wrapper_path=$PATH
+# Slot checkout watch: HEAD and the newest HEAD reflog entry at the start. Any change while the job
+# runs (a checkout, reset or update-ref, even back to the same commit) invalidates it: a watcher looks
+# every REMOTE_CARGO_WATCH_SECS (15) and stops the job, and the runner looks once more at the end.
+head0=$(git -C "$dir" rev-parse HEAD 2>/dev/null) || head0=
+# The launcher checked HEAD against the requested commit under the guard; a move since then counts.
+[ -z "$want" ] || [ -z "$head0" ] || head0=$want
+# Untracked files present at the start (git clean -fd removes them without touching the index or the
+# guard). The end check reports any that are gone; ignored files such as build output are not listed.
+[ -z "$head0" ] || git -C "$dir" ls-files --others --exclude-standard > "$f.untracked" 2>/dev/null || :
+rlog=$(git -C "$dir" rev-parse --path-format=absolute --git-path logs/HEAD 2>/dev/null) || rlog=
+last0=$(tail -n 1 "$rlog" 2>/dev/null) || last0=
+moved() {
+    [ -n "$head0" ] || return 1
+    [ ! -e "$f.moved" ] || return 0
+    now=$(git -C "$dir" rev-parse HEAD 2>/dev/null) || now=unknown
+    last=$(tail -n 1 "$rlog" 2>/dev/null) || last=
+    [ "$now" != "$head0" ] || [ "$last" != "$last0" ] || return 1
+    {
+        echo "slot checkout changed mid-job (was $head0, now $now) in $dir; the result is invalid"
+        echo "HEAD reflog entries since the job started (old new who epoch tz action):"
+        if [ -n "$last0" ]; then awk -v l="$last0" "f { print } \$0 == l { f = 1 }" "$rlog"; else cat "$rlog"; fi
+    } > "$f.moved.tmp" 2>/dev/null && mv "$f.moved.tmp" "$f.moved"
+}
+# cleaned: the end check for untracked files removed while the job ran (git clean and the like).
+cleaned() {
+    [ -n "$head0" ] && [ ! -e "$f.moved" ] && [ -s "$f.untracked" ] || return 1
+    gone=$(cd "$dir" 2>/dev/null && while IFS= read -r p; do [ -e "$p" ] || [ -L "$p" ] || echo "$p"; done < "$f.untracked")
+    [ -n "$gone" ] || return 1
+    {
+        echo "slot checkout changed mid-job (was $head0, now untracked files removed: $(printf "%s\n" "$gone" | grep -c .)) in $dir; the result is invalid"
+        echo "untracked files present at the start and gone at the end (git clean or another tool):"
+        printf "%s\n" "$gone" | head -n 20
+    } > "$f.moved.tmp" 2>/dev/null && mv "$f.moved.tmp" "$f.moved"
+}
+# rstart <pid>: a process start time, to tell this runner from a later process with its pid.
+rstart() {
+    if [ -r "/proc/$1/stat" ]; then
+        s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+        rp=")"
+        ( set -- ${s##*"$rp" }; eval "echo \${20}" )
+    else
+        ps -o lstart= -p "$1" 2>/dev/null | tr -s " "
+    fi
+}
+wpid=
+if [ -n "$head0" ]; then
+    (
+        rst=$(rstart $$)
+        while sleep "${REMOTE_CARGO_WATCH_SECS:-15}"; do
+            # A runner killed with SIGKILL cannot stop this watcher: leave once it is gone.
+            { kill -0 $$ 2>/dev/null && [ "$(rstart $$)" = "$rst" ]; } || exit 0
+            if moved; then kill -s TERM -- "-$$" 2>/dev/null; exit 0; fi
+        done
+    ) 6>&- 8>&- < /dev/null > /dev/null 2>&1 &
+    wpid=$!
+fi
+# Stop the watcher, take the last look, and release the checkout guard of this job.
+finish_checkout() {
+    if [ -n "$wpid" ]; then kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null; wpid=; fi
+    moved || cleaned || true
+    rm -f "$f.untracked"
+    if [ -n "$guardf" ] && [ -e "$guardf" ]; then
+        case $(cat "$guardf" 2>/dev/null) in ("remote-cargo $name "*) rm -f "$guardf" ;; esac
+    fi
+}
 PATH=$HOME/.cargo/bin:$PATH
+# tally <ERE>: the count of <ERE> (passed, failed, ...) the run reported. A nextest run counts only
+# its last "Summary [...]" line: its FAIL lines repeat in the final summary, and captured test output
+# can hold "test result" lines of its own. A plain cargo test run sums the per-binary "test result:"
+# lines, and only lines that start with it.
 tally() {
+    s=$(grep -aE "^ *Summary \[" "$f.log" 2>/dev/null | tail -n 1)
+    [ -n "$s" ] || s=$(grep -aE "^test result:" "$f.log" 2>/dev/null)
     t=0
-    for n in $(grep -aE "test result|Summary" "$f.log" 2>/dev/null | grep -aoE "[0-9]+ ($1)([;,. ]|\$)" | cut -d" " -f1); do t=$((t + n)); done
+    for n in $(printf "%s\n" "$s" | grep -aoE "[0-9]+ ($1)([;,. )]|\$)" | cut -d" " -f1); do t=$((t + n)); done
     echo $t
 }
 # The completion receipt lands before the exit marker, so a finished job always has one. Create-once
@@ -341,12 +580,27 @@ write_done() {
     {
         echo "name=$name"; echo "slot=$slot"; echo "finished_epoch=$(date +%s)"; echo "exit=$1"
         echo "passed=$(tally passed)"; echo "failed=$(tally failed)"; echo "skipped=$(tally "ignored|skipped")"
+        echo "timed_out=$(tally "timed out")"
+        echo "head_start=${head0:-none}"
+        if [ -e "$f.moved" ]; then echo "checkout=moved"; echo "cargo_exit=${cargo_rc:-none}"; echo "moved=$(head -n 1 "$f.moved")"
+            case $(sed -n 2p "$f.moved") in
+            (untracked*) by="untracked files removed (git clean or another tool)" ;;
+            (*) by=$(tail -n +3 "$f.moved" | tail -n 1 | cut -f 2-) ;;
+            esac
+            echo "moved_by=${by:-unknown (no HEAD reflog entry since the start)}"
+        elif [ -n "$head0" ]; then echo "checkout=unchanged"; else echo "checkout=unwatched"; fi
     } > "$f.done.tmp" && { ln "$f.done.tmp" "$f.done" 2>/dev/null || true; }
     rm -f "$f.done.tmp"
 }
 save_result() {
-    write_done "$1"
-    printf "%s\n" "$1" > "$f.exit.tmp" &&
+    finish_checkout
+    r=$1
+    if [ -e "$f.moved" ]; then
+        { echo; cat "$f.moved"; } >> "$f.log" 2>/dev/null
+        case $r in (infrastructure*) ;; (*) cargo_rc=$r; r="infrastructure slot-moved" ;; esac
+    fi
+    write_done "$r"
+    printf "%s\n" "$r" > "$f.exit.tmp" &&
         PATH=$wrapper_path mv "$f.exit.tmp" "$f.exit"
 }
 setup_failed() { save_result "infrastructure $setup"; }
@@ -372,8 +626,54 @@ run_logged() {
             : "${CARGO_BUILD_JOBS:=6}" "${NEXTEST_TEST_THREADS:=6}" "${RUST_TEST_THREADS:=6}"
             export CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS
         fi
+        # sccache evicts least recently used entries down to this size. A server reads the size when
+        # it starts and counts only its own writes, so the five per-slot servers sharing one cache
+        # dir do not hold it to one cap on their own: desktop-auto-prune.py trims the whole dir to
+        # the cap at every job end and every timer run. A slot env that sets its own size keeps it.
+        : "${SCCACHE_CACHE_SIZE:=20G}"
+        export SCCACHE_CACHE_SIZE
+        # An sccache server outlives the job that starts it and is shared by every job on its port,
+        # so it must never inherit a job TMPDIR (below). Start it here, if it is not running yet,
+        # with a fixed one; when it already runs, --start-server fails and changes nothing.
+        case ${RUSTC_WRAPPER:-} in
+        (*sccache*)
+            setup=sccache
+            sc_tmp=$HOME/.cache/sccache-tmp
+            mkdir -p "$sc_tmp" || exit 1
+            TMPDIR=$sc_tmp "$RUSTC_WRAPPER" --start-server < /dev/null > /dev/null 2>&1 3>&- 4>&- 6>&- 7>&- 8>&- 9>&- || :
+            ;;
+        esac
+        # Test fixtures go under the slot target, not /tmp: a full engine run creates enough fixture
+        # directories to exhaust the /tmp inodes. The TMPDIR of a slot is <target>/rc-tmp, one per slot
+        # and never removed: an sccache server a job starts outlives it and keeps the TMPDIR it was
+        # started with, so a per-job directory removed at job end broke every later compile through
+        # that server ("sccache: Failed to create temp dir"). Fixtures a test leaks (a killed or
+        # panicked run) are cleared after a day.
+        # Only in a target that already exists (links followed): never create the target, which
+        # through a dangling link would write onto whatever disk is under the missing mount.
+        if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -d "$CARGO_TARGET_DIR" ]; then
+            setup=tmpdir
+            TMPDIR=$CARGO_TARGET_DIR/rc-tmp
+            mkdir -p "$TMPDIR" || exit 1
+            find "$TMPDIR" -mindepth 1 -maxdepth 1 -mtime +1 -exec rm -rf {} + 2>/dev/null || :
+            printf "%s\n" "$TMPDIR" > "$f.tmpdir"
+            export TMPDIR
+        fi
         setup=cwd
         cd "$dir" || exit 1
+        # A symlinked slot target (mast-target-a..c point at /mnt/rust-builds): record the link so
+        # the runner can put it back if the job removes it, and run a cargo clean against the
+        # directory it resolves to, so the build output goes and the link stays (cargo clean
+        # through a link deletes the link and leaves the output).
+        if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -L "$CARGO_TARGET_DIR" ]; then
+            treal=$(readlink -f "$CARGO_TARGET_DIR") || treal=
+            printf "%s\n%s\n%s\n" "$CARGO_TARGET_DIR" "$(readlink "$CARGO_TARGET_DIR")" "$treal" > "$f.tlink"
+            if [ -n "$treal" ] && is_clean "$@"; then
+                echo "remote-cargo: cargo clean runs against $treal, the directory the slot target link $CARGO_TARGET_DIR points at"
+                CARGO_TARGET_DIR=$treal
+                export CARGO_TARGET_DIR
+            fi
+        fi
         if [ -z "${MAST_USAGE_BUILD_REVISION:-}" ] && [ -f scripts/build-revision.sh ]; then
             MAST_USAGE_BUILD_REVISION=$(sh scripts/build-revision.sh) || MAST_USAGE_BUILD_REVISION=
             [ -n "$MAST_USAGE_BUILD_REVISION" ] && export MAST_USAGE_BUILD_REVISION
@@ -384,19 +684,68 @@ run_logged() {
         exec "$@"
     ) 8>&- 6>&- >&5 2>&1 5>&-
     rc=$?
+    relink
+    # A cargo clean empties the target, rc-tmp with it: make it again for the sccache server that
+    # may hold it as its TMPDIR (see run_logged), only where the target itself still exists.
+    if [ -s "$f.tmpdir" ]; then
+        jt=$(cat "$f.tmpdir")
+        case $jt in (*/rc-tmp) [ -d "${jt%/rc-tmp}" ] && mkdir -p "$jt" ;; esac
+        rm -f "$f.tmpdir"
+    fi
     # Keep numeric process markers readable by earlier wrappers.
     [ -e "$f.exit" ] || save_result "$rc"
     return 0
 }
+# is_clean cargo <args>: whether the cargo subcommand is clean (after a +toolchain and global options).
+is_clean() {
+    shift
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+        (+* | -*=*) ;;
+        (--color | --config | -Z | -C) [ "$#" -ge 2 ] && shift ;;
+        (-*) ;;
+        (*) [ "$1" = clean ]; return ;;
+        esac
+        shift
+    done
+    return 1
+}
+# relink: put back a slot target link the job removed, pointing where it did at the start, and make
+# its directory again when a cargo clean removed it (mkdir without -p: never into a bare mount point).
+relink() {
+    [ -s "$f.tlink" ] || return 0
+    { read -r tlnk; read -r tdest; read -r treal; } < "$f.tlink"
+    rm -f "$f.tlink"
+    if [ -n "$treal" ] && [ ! -e "$treal" ] && mkdir "$treal" 2>/dev/null; then
+        echo "remote-cargo: made $treal again (emptied by the job)" >> "$f.log"
+    fi
+    if [ -n "$tlnk" ] && [ -n "$tdest" ] && [ ! -L "$tlnk" ] && [ ! -e "$tlnk" ] && ln -s "$tdest" "$tlnk" 2>/dev/null; then
+        echo "remote-cargo: restored the slot target link $tlnk -> $tdest (the job removed it)" >> "$f.log"
+    fi
+}
 if ! run_logged "$@" 5>"$f.log"; then
     save_result "infrastructure log"
 fi
-' sh "$name" "$slot" "$dir" "$mode" "$@" > /dev/null 2>&1 < /dev/null &
+# The result is out (exit marker written). For a slot job, prune the slot while it is free:
+# desktop-auto-prune.py --job-end trims the shared sccache dir to its cap and, when the volume is
+# under the prune trigger, deletes the slot'"'"'s incremental caches, stale profiles and build units
+# this job did not use (debug/ only below the critical level). It takes the slot lock and then the
+# checkout dir lock (RC_DIR_LOCK) itself, without waiting, and moves output aside under them: a
+# start that already holds them prunes on admission instead. The quiet-window and device locks are
+# let go first, so the job holds them no longer than before.
+if [ "$mode" != - ]; then
+    exec 6>&- 8>&-
+    pr=${REMOTE_CARGO_PRUNE:-$HOME/.local/libexec/mast/desktop-auto-prune.py}
+    if [ -f "$pr" ] && command -v python3 >/dev/null 2>&1; then
+        python3 "$pr" --slot "$slot" --job-end "$name" ${RC_DIR_LOCK:+--dir-lock "$RC_DIR_LOCK"} > /dev/null 2>&1 < /dev/null || :
+    fi
+fi
+' sh "$name" "$slot" "$dir" "$mode" "$guardf" "$want" "$@" 4>&- > /dev/null 2>&1 < /dev/null &
 i=0
 while [ "$(cat "$f.pid")" = "$$" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
 if [ "$(cat "$f.pid")" = "$$" ]; then
     if (set -C; echo abandoned > "$f.claim") 2>/dev/null; then
-        echo "infrastructure runner did not start"; rm -f "$f.pid" "$slotf"; exit 1
+        echo "infrastructure runner did not start"; guard_release "$guardf" "$name"; rm -f "$f.pid" "$slotf"; exit 1
     fi
     # The runner claimed the job just now: give it a moment to publish its pid.
     i=0
@@ -407,6 +756,8 @@ if [ "$(cat "$f.pid")" = "$$" ]; then
     fi
 fi
 starttime "$(cat "$f.pid")" > "$f.start.tmp" && mv "$f.start.tmp" "$f.start"
+# The runner now counts as alive, so its guard is safe from guard_clear: free the directory.
+exec 4>&-
 # The target the runner's cargo uses: the slot env's, else the slot default (as in run_logged).
 if [ -z "${tgt:-}" ]; then
     tgt=$(if [ -f "$HOME/Work/mast-slot-$slot.env" ]; then . "$HOME/Work/mast-slot-$slot.env" >/dev/null 2>&1 || true; else CARGO_TARGET_DIR=$HOME/Work/mast-target-$slot; fi; printf %s "${CARGO_TARGET_DIR-}") || tgt=
@@ -414,7 +765,7 @@ fi
 {
     echo "name=$name"; echo "slot=$slot"; echo "target=${tgt:-${CARGO_TARGET_DIR:-unset}}"
     echo "sha=$(git -C "$dir" rev-parse HEAD 2>/dev/null || echo unknown)"
-    echo "pid=$(cat "$f.pid")"; echo "started_epoch=$(date +%s)"; echo "selected=$selected"; echo "command=$*"
+    echo "pid=$(cat "$f.pid")"; echo "started_epoch=$(date +%s)"; echo "selected=$selected"; echo "guard=${guardf:-none}"; echo "command=$*"
 } > "$f.receipt.tmp" && mv "$f.receipt.tmp" "$f.receipt"
 echo "started $name pid $(cat "$f.pid") slot $slot log $f.log"
 EOF
@@ -426,7 +777,7 @@ f=/tmp/$name
 if [ ! -e "$f.pid" ] && [ ! -e "$f.exit" ]; then echo "unknown job: $name"; exit 2; fi
 report() {
     if [ -f "$f.log" ]; then
-        grep -aE '^error|^ *FAIL |FAILED|panicked' "$f.log" | cut -c1-200 | head -n 26 || true
+        grep -aE '^error|^ *FAIL |FAILED|panicked|^slot checkout changed' "$f.log" | cut -c1-200 | head -n 26 || true
         grep -aE 'test result|Summary' "$f.log" | cut -c1-200 | tail -n 4 || true
         echo "--- tail"
         tail -n 5 "$f.log" | cut -c1-200
@@ -464,16 +815,10 @@ flock -w 10 9 || { echo "refused: slot $slot lock timeout"; exit 1; }
 if [ "$sha" != - ]; then
     old=$(cat "$pfx$slot.job" 2>/dev/null || true)
     if [ -n "$old" ] && [ ! -e "/tmp/$old.exit" ] && alive "$old"; then echo "refused: slot $slot busy: $old"; exit 1; fi
-    repo=$HOME/$repo
-    [ -e "$repo/.git" ] || { echo "refused: no repository at $repo on this host"; exit 1; }
-    git -C "$repo" cat-file -e "$sha^{commit}" 2>/dev/null || { echo "refused: commit $sha is not on this host"; exit 1; }
-    slotgit() {
-        git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false "$@" >/dev/null 2>&1
-    }
-    if [ ! -e "$dir/.git" ]; then
-        slotgit -C "$repo" worktree add --detach "$dir" "$sha" || { echo "refused: could not create the slot checkout $dir"; exit 1; }
-    fi
-    slotgit -C "$dir" checkout --detach --force "$sha" || { echo "refused: could not check out $sha in $dir"; exit 1; }
+    # Held through the listing: no start under another slot name can move this directory meanwhile.
+    dir_lock "$dir" || { echo "refused: slot $slot lock timeout: another slot name is starting in $dir"; exit 1; }
+    msg=$(slot_checkout "$HOME/$repo" "$dir" "$sha" "$slot" - select) || { echo "refused: ${msg#refused: }"; exit 1; }
+    msg=$(head_check "$HOME/$repo" "$dir" "$sha") || { echo "refused: $msg"; exit 1; }
 fi
 [ -d "$dir" ] || { echo "refused: no such directory on host: $dir"; exit 1; }
 out=$(mktemp "${TMPDIR:-/tmp}/rc-select.XXXXXX") || { echo "infrastructure select"; exit 1; }
@@ -486,6 +831,9 @@ if ! ( cd "$dir" || exit 1
 fi
 n=$(grep -c . "$out" || true)
 rm -f "$out"
+if [ "$sha" != - ]; then
+    msg=$(head_check "$HOME/$repo" "$dir" "$sha") || { echo "refused: the checkout moved during the listing: $msg"; exit 1; }
+fi
 if [ "$n" -eq 0 ]; then echo "refused: the selection lists zero tests"; exit 1; fi
 if [ "$expected" != - ] && [ "$n" != "$expected" ]; then echo "refused: selection lists $n tests, expected $expected"; exit 1; fi
 echo "selected $n"
@@ -495,6 +843,25 @@ EOF
 # receipt <name>: print the start and completion receipts. consume <name> <who>: print the completion
 # receipt once and durably mark it consumed (create-once via ln, so a replay or a second wake sees
 # "already consumed" with exit 3 and nothing is delivered twice).
+# audit <dir> <slot> <entries>: who holds and who moved a slot checkout.
+AUDIT=$(cat <<'EOF'
+dir=$1 slot=$2 n=$3
+case $dir in (/*) ;; (*) dir=$HOME/$dir ;; esac
+[ -d "$dir" ] || { echo "no such directory on host: $dir"; exit 2; }
+gf=$(guard_file "$dir") || gf=
+if [ -n "$gf" ] && [ -e "$gf" ]; then echo "guard: $(cat "$gf")"; else echo "guard: none"; fi
+echo "job file: $(cat "${REMOTE_CARGO_SLOT_PREFIX:-/tmp/remote-cargo-slot-}$slot.job" 2>/dev/null || echo none)"
+echo "HEAD moves, newest first (! = not made by remote-cargo):"
+git -C "$dir" reflog -n "$n" --date=iso-strict --format="%gd %h %gs" 2>/dev/null | while IFS= read -r line; do
+    case $line in (*" remote-cargo "*) echo "  $line" ;; (*) echo "! $line" ;; esac
+done
+lf=${REMOTE_CARGO_CHECKOUT_LOG:-$HOME/Work/mast-slot-checkouts.log}
+echo "checkout log $lf, slot $slot:"
+grep -F " slot=$slot " "$lf" 2>/dev/null | tail -n "$n" | sed "s/^/  /"
+exit 0
+EOF
+)
+
 RECEIPT=$(cat <<'EOF'
 f=/tmp/$1
 [ -e "$f.receipt" ] || [ -e "$f.done" ] || { echo "unknown job: $1"; exit 2; }
@@ -648,8 +1015,12 @@ start)
     shift
     valid "$slot" '' && valid "$name" . || usage
     # The host runs what follows `--`, and an approval rule can only match the text of this call,
-    # so the script itself keeps that to cargo.
-    [ "$1" = cargo ] || { echo "only a cargo command runs on the build host" >&2; exit 2; }
+    # so the script itself keeps that to cargo, plus the release-test runner checked out in the
+    # worktree (it runs only cargo and the repository's own scripts, like `cargo run` would).
+    case $1 in
+    cargo | scripts/run_release_tests.sh) ;;
+    *) echo "only a cargo command (or scripts/run_release_tests.sh) runs on the build host" >&2; exit 2 ;;
+    esac
     run_remote "$host" "$START" "$dir" "$slot" "$name" "$device" "$mode" "$repo" "$sha" "$target" "$incr" "$owner" "$selected" "$@"
     ;;
 wait)
@@ -680,6 +1051,13 @@ select)
     shift
     [ "$1" = cargo ] || { echo "only a cargo command runs on the build host" >&2; exit 2; }
     run_remote "$host" "$SELECT" "$dir" "$slot" "$expected" "$repo" "$sha" "$@"
+    ;;
+audit)
+    [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || usage
+    valid "$2" '' || usage
+    entries=${3:-20}
+    case $entries in '' | *[!0-9]* | 0) usage ;; esac
+    run_remote "$host" "$AUDIT" "$1" "$2" "$entries"
     ;;
 receipt)
     [ "$#" -eq 1 ] || usage

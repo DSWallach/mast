@@ -1205,6 +1205,9 @@ fn source_label(reading: &ProbeReading, ordinal: usize) -> Option<String> {
 pub(crate) struct RerouteWhy {
     /// The pinned provider still fits under its hard cap with a fresh reading.
     pub pinned_fits: bool,
+    /// The pinned provider fits and is under the soft cap, so balancing is
+    /// the only reason to move it.
+    pub pinned_below_soft: bool,
     pub detail: String,
 }
 
@@ -2178,6 +2181,7 @@ impl QuotaBroker {
         let current_eligible = current_before.is_some_and(|c| eligible.contains(&c));
         let below_soft_exists = eligible.iter().any(|&p| can_dispatch(p) && below_soft(p));
         let pinned_fits = can_dispatch(pinned);
+        let pinned_below_soft = pinned_fits && below_soft(pinned);
         let decision = self.decide_locked(&mut state, cfg.policy, pinned, model, cost, now, eligible);
         let Decision::Dispatch(to) = decision else {
             return (decision, None);
@@ -2232,7 +2236,7 @@ impl QuotaBroker {
             Self::figures_locked(&state, to),
             Self::figures_locked(&state, pinned),
         );
-        (decision, Some(RerouteWhy { pinned_fits, detail }))
+        (decision, Some(RerouteWhy { pinned_fits, pinned_below_soft, detail }))
     }
 
     /// What decides whether `provider` can take a launch: no reading, sign-in,
@@ -4449,7 +4453,9 @@ mod tests {
         // Codex becomes current; a Claude-pinned preview moves but Claude fits.
         let _ = b.preview_launch_explained(Provider::Codex, None, 0.02, &Provider::ALL);
         let (_, why) = b.preview_launch_explained(Provider::ClaudeCode, None, 0.02, &Provider::ALL);
-        assert!(why.expect("moved").pinned_fits);
+        let why = why.expect("moved");
+        // Claude at 30% fits and is under the 78% soft cap: only balancing moved it.
+        assert!(why.pinned_fits && why.pinned_below_soft, "{why:?}");
         // Other launches fill Claude before the reviewer's turn is admitted.
         b.reserve(Provider::ClaudeCode, 0.6);
         // Real admission of the reviewer on its own harness: held, no reservation.

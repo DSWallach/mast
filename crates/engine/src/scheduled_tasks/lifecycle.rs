@@ -22,7 +22,9 @@ impl ScheduledTasks {
         };
         self.0
             .store
-            .write_run(run, changed_at.filter(|_| needs_action))
+            .write_run(run, changed_at.filter(|_| needs_action))?;
+        self.0.briefing_nudge.notify_one();
+        Ok(())
     }
 
     pub(super) fn reconcile_followups(&self, now: i64) -> Result<(), EngineError> {

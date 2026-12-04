@@ -17,7 +17,7 @@ use mast_proto::{
     SandboxLevel, StandingRoleModel, resolve_layers,
 };
 
-const CONTEXT_WINDOW_OPTION: &str = "contextWindow";
+pub(crate) const CONTEXT_WINDOW_OPTION: &str = "contextWindow";
 
 /// A window size as a catalog spells it: `272000`, `200k`, `1M`.
 fn parse_window(text: &str) -> Option<u64> {

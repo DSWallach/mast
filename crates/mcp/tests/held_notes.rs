@@ -156,11 +156,15 @@ async fn a_hold_with_wait_or_an_explicit_mode_is_rejected() {
     core.shutdown().await;
 }
 
-/// H10
+/// H10, C04: a hold without a key gets one derived from the call, the chat
+/// and the turn, so a same-turn retry still holds one copy.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_hold_without_an_operation_id_is_rejected() {
+async fn a_hold_without_a_key_derives_one_per_turn() {
     let (core, tools, worker, _tmp) = rig().await;
-    assert!(tools.call("send_message", hold_args(&worker, None)).await.is_err());
-    assert!(core.doc_host.open(&worker).unwrap().doc().read_queue().unwrap().is_empty());
+    let sent = tools.call("send_message", hold_args(&worker, None)).await.unwrap();
+    assert_eq!(sent["sent"]["delivery"], "held");
+    tools.call("send_message", hold_args(&worker, None)).await.unwrap();
+    let rows = core.doc_host.open(&worker).unwrap().doc().read_queue().unwrap();
+    assert_eq!(rows.len(), 1, "a same-turn retry holds one row");
     core.shutdown().await;
 }

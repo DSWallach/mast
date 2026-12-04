@@ -569,7 +569,7 @@ mod tests {
         assert_eq!(service.auto_archive_workers(now).unwrap(), 0);
         mutate(WorkOutlineMutation::SetWorkerAutomation(mast_proto::work_outline::SetWorkerAutomationParams {
             space_id: "space".into(), field: None, worker_worktrees: false, merged_pr_completion: None,
-            archive_workers_after_days: Some(3), operation_id: "enable-archive".into(),
+            archive_workers_after_days: Some(3), user_mast_mcp_in_chats: None, operation_id: "enable-archive".into(),
         }));
         let sessions = crate::SessionsEngine::new("device".into(),
             std::sync::Arc::new(crate::RunJournal::open(directory.path().join("journal")).unwrap()),
@@ -657,7 +657,7 @@ mod tests {
         assert_eq!(service.auto_archive_workers(now).unwrap(), 0);
         mutate(WorkOutlineMutation::SetWorkerAutomation(mast_proto::work_outline::SetWorkerAutomationParams {
             space_id: "space".into(), field: None, worker_worktrees: false, merged_pr_completion: None,
-            archive_workers_after_days: Some(3), operation_id: "enable-archive".into(),
+            archive_workers_after_days: Some(3), user_mast_mcp_in_chats: None, operation_id: "enable-archive".into(),
         }));
         assert_eq!(service.auto_archive_workers(now).unwrap(), 1);
         assert!(!workspace.chat("solo").unwrap().unwrap().archived);

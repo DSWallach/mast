@@ -5,9 +5,10 @@ cd "$(dirname "$0")/.."
 
 # Cargo tree has no --profile option. Normal and build edges, across targets,
 # describe the installed build without including development dependencies.
-# After reviewing an intentional graph change, regenerate the baseline with:
+# Workspace paths become <workspace> and workspace crates lose their version, so a release bump
+# does not change the graph. After reviewing an intentional graph change, regenerate the baseline:
 # cargo tree -p mast --target all -e normal,build -f '{p} [{f}]' --locked |
-#   python3 -c 'import os,sys; sys.stdout.write(sys.stdin.read().replace(os.getcwd(), "<workspace>"))' > scripts/installed-dependency-tree.txt
+#   python3 -c "$normalize" > scripts/installed-dependency-tree.txt   (normalize as defined below)
 tree_file="$(mktemp "${TMPDIR:-/tmp}/mast-installed-tree.XXXXXX")"
 symbol_file="$(mktemp "${TMPDIR:-/tmp}/mast-installed-symbols.XXXXXX")"
 trap 'rm -f "$tree_file" "$symbol_file"' EXIT
@@ -20,9 +21,12 @@ for package in packages:
             if dependency["name"] == "mast-ui-driver" and dependency["kind"] != "dev":
                 sys.exit(package["name"] + " has a non-dev dependency on mast-ui-driver")
 '
+normalize='import os, re, sys
+text = sys.stdin.read().replace(os.getcwd(), "<workspace>")
+sys.stdout.write(re.sub(r" v[0-9][^ ]* \(<workspace>/", " (<workspace>/", text))'
 cargo tree -p mast --target all -e normal,build -f '{p} [{f}]' --locked |
-  python3 -c 'import os,sys; sys.stdout.write(sys.stdin.read().replace(os.getcwd(), "<workspace>"))' > "$tree_file"
-if grep -E 'mast-ui-driver v|\[([^]]*,)?(snapshot|test-support|ui-driver(-hooks)?)(,|])' "$tree_file"; then
+  python3 -c "$normalize" > "$tree_file"
+if grep -E 'mast-ui-driver( v| \()|\[([^]]*,)?(snapshot|test-support|ui-driver(-hooks)?)(,|])' "$tree_file"; then
   echo 'installed dependency graph contains driver or test features' >&2
   exit 1
 fi

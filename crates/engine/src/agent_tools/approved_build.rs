@@ -308,7 +308,18 @@ impl AgentToolsService {
                     .as_deref()
                     .and_then(full_sha)
                     .ok_or_else(|| AgentToolError::invalid("retry needs sha, the full 40-hex commit"))?;
-                let operation = context.operation_id(arguments)?;
+                // An omitted key also takes this commit's approved build
+                // rows: a retry of the same call replays until a build has
+                // moved on, then retrying again is a new retry.
+                let rows = jobs
+                    .approved_builds_for_item(&args.item)
+                    .map_err(Self::store_error)?
+                    .into_iter()
+                    .filter(|row| row.sha == sha && row.suite_id == suite_id)
+                    .map(|row| format!("{}:{}:{}", row.id, row.generation, row.updated_at))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let operation = context.state_operation_id(mast_proto::agent_tools::tools::APPROVED_BUILD_CONTROL, arguments, &[&rows])?;
                 match jobs
                     .retry_approved(&args.item, &sha, &suite_id, &context.grant.chat_id, &operation)
                     .map_err(Self::store_error)?
