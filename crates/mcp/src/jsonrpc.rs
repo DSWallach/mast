@@ -785,7 +785,8 @@ mod catalog_tests {
         // the total serialized tool-declaration payload approaches ~38-39 KB.
         // Every role's compact catalog must stay comfortably below that ceiling
         // while exposing the exact same tool names as Claude Code and Codex.
-        const ANTIGRAVITY_TOTAL_BUDGET_BYTES: usize = 33_000;
+        // 33.5 KB since the compact descriptions name their required fields (C09).
+        const ANTIGRAVITY_TOTAL_BUDGET_BYTES: usize = 33_500;
         const PER_TOOL_BUDGET_BYTES: usize = 1_200;
 
         let roles: [(Option<AgentRoleProfile>, &[&str]); 6] = [
