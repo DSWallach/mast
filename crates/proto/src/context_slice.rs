@@ -59,6 +59,30 @@ pub const WORKER_TOOL_NAMES: [&str; 27] = [
     tools::APPROVED_BUILD_VERDICT,
 ];
 
+/// What a Worker chat whose own work item has live child items adds to the Worker list: it
+/// runs those items' chats. Reach is unchanged: `create_chat` with `workItemId` starts chats
+/// only for the caller's item and its descendants, and the chat tools reach the caller's
+/// children and item subtree, as they do for every chat.
+pub const ITEM_ORCHESTRATION_TOOL_NAMES: [&str; 7] = [
+    "create_chat",
+    "archive_chat",
+    "list_chats",
+    "interrupt_chat",
+    "wait_for_turn",
+    tools::READ_SUBTREE,
+    tools::LIST_FRICTION,
+];
+
+/// Engine calls `mast-mcp` makes while serving [`ITEM_ORCHESTRATION_TOOL_NAMES`]
+/// (`create_chat` and `archive_chat`); the engine lets an item orchestrator make them, and each
+/// one checks its own scope.
+pub const ITEM_ORCHESTRATION_ENGINE_CALLS: [&str; 4] = [
+    tools::CLAIM_CHILD_CHAT,
+    tools::LAUNCH_CHILD_CHAT,
+    tools::QUEUE_CHILD_CHAT_TURN,
+    tools::CHAT_ARCHIVE,
+];
+
 /// Verifiers (reviewers and auditors) read and review: they publish a review, follow command
 /// runs and background work, and may read the builds of chats on their own work item. They
 /// cannot start commands or builds, start or message chats, or change the Work Outline.
