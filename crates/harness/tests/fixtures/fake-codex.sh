@@ -123,6 +123,16 @@ case "$turnline" in
   ;;
 
 
+*scenario:native-agent-files*)
+  # D-90 canary: leave the launch argv, env and the wire lines in the cwd
+  # (the test's worktree) for the test to search.
+  printf '%s\0' "$@" > .canary-argv
+  env > .canary-env
+  printf '%s\n%s\n' "$thread_line" "$turnline" > .canary-wire
+  emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
+  emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
+  ;;
+
 *scenario:context-profile*)
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   escaped_thread=$(printf '%s' "$thread_line" | sed 's/"/\\"/g')

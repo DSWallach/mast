@@ -281,6 +281,11 @@ impl Harness for CursorHarness {
     // listing (the cursor-agent TUI's slash commands are client-side only),
     // so the trait's empty default is the honest answer, not a gap.
 
+    /// The Cursor SDK has no switch for `.cursor/rules` or `AGENTS.md`.
+    fn reads_native_agent_files(&self) -> bool {
+        true
+    }
+
     fn instruction_support(&self) -> crate::InstructionSupport {
         instructions::support()
     }

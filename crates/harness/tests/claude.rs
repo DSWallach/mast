@@ -141,9 +141,27 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
     let encode_argv = |args: &[&str]| {
         args.iter().flat_map(|arg| arg.bytes().chain([0])).collect::<Vec<_>>()
     };
+    // Mast's own settings ride every non-title run (D-90, D-103); the JSON
+    // is checked parsed and stood in for by `<settings>` in the argv.
+    let mast_settings = serde_json::json!({
+        "attribution": {"commit":"", "pr":""}, "autoMemoryEnabled": false,
+    });
+    let argv_with_settings = || {
+        let argv = read_argv();
+        let mut args: Vec<String> = std::str::from_utf8(argv.strip_suffix(&[0]).unwrap())
+            .unwrap().split('\0').map(str::to_owned).collect();
+        let at = args.iter().position(|arg| arg == "--settings").expect("--settings") + 1;
+        let settings: serde_json::Value = serde_json::from_str(&args[at]).unwrap();
+        args[at] = "<settings>".into();
+        (args, settings)
+    };
     let (interactive, _steer, _token) = controls("A");
     run_to_end(&harness, req.clone(), interactive).await;
-    assert_eq!(read_argv(), encode_argv(&baseline));
+    let (args, settings) = argv_with_settings();
+    let mut expected_args: Vec<&str> = baseline.to_vec();
+    expected_args.extend(["--settings", "<settings>", "--setting-sources", ""]);
+    assert_eq!(args, expected_args);
+    assert_eq!(settings, mast_settings);
     let first_prompt = serde_json::json!({
         "type": "user",
         "message": {"role": "user", "content": "test profile"},
@@ -177,14 +195,17 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
     assert!(events.iter().any(|event| matches!(event, Ok(AgentEvent::Done {
         status: DoneStatus::Completed, ..
     }))), "{events:?}");
-    let mut expected = encode_argv(&baseline);
-    expected.extend(encode_argv(&[
-        "--tools", "Read,Grep,Glob,ToolSearch", "--no-chrome", "--setting-sources", "user",
+    // The profile's `settings_sources = [user]` no longer widens the run.
+    let (args, settings) = argv_with_settings();
+    assert_eq!(settings, mast_settings);
+    let mut expected_args: Vec<&str> = baseline.to_vec();
+    expected_args.extend([
+        "--settings", "<settings>",
+        "--tools", "Read,Grep,Glob,ToolSearch", "--no-chrome", "--setting-sources", "",
         "--strict-mcp-config", "--mcp-config",
-    ]));
-    let argv = read_argv();
-    let path = argv.strip_prefix(expected.as_slice()).unwrap().strip_suffix(&[0]).unwrap();
-    let path = std::str::from_utf8(path).unwrap();
+    ]);
+    let (path, args) = args.split_last().unwrap();
+    assert_eq!(args, expected_args);
     assert!(std::path::Path::new(path).starts_with(dir.path().join("agent-tools")));
     assert!(!path.contains('\0'));
     let config: serde_json::Value = serde_json::from_slice(
@@ -227,7 +248,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
         assert_eq!(value("--setting-sources"), sources);
         assert_eq!(serde_json::from_str::<serde_json::Value>(value("--settings")).unwrap(), expected_settings);
     };
-    assert_worker_argv("project,local", serde_json::json!({
+    assert_worker_argv("", serde_json::json!({
         "attribution": {"commit":"", "pr":""}, "autoMemoryEnabled": false, "ultracode": true,
     }));
     assert!(events.iter().any(|event| matches!(event, Ok(AgentEvent::UsageDiagnostic { diagnostic })
@@ -245,7 +266,10 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
     assert!(events.iter().any(|event| matches!(event, Ok(AgentEvent::Done {
         status: DoneStatus::Completed, ..
     }))), "{events:?}");
-    assert_worker_argv("user", serde_json::json!({"ultracode": true}));
+    // A profile asking for user settings and auto-memory cannot widen it.
+    assert_worker_argv("", serde_json::json!({
+        "attribution": {"commit":"", "pr":""}, "autoMemoryEnabled": false, "ultracode": true,
+    }));
 
     tools.autonomous_leaf = true;
     req.model_options.insert("contextWindow".into(), "250k".into());
@@ -262,6 +286,103 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
     assert_eq!(value("--autocompact"), "212500");
     let settings: serde_json::Value = serde_json::from_str(value("--settings")).unwrap();
     assert_eq!(settings["hooks"]["PreCompact"][0]["matcher"], "auto");
+}
+
+/// D-90 / D-103 canary: agents files and a memory note holding a unique
+/// token, in the worktree and in the account home, never reach the launched
+/// argv, env or first request; every non-title run carries the floor flags.
+#[tokio::test]
+async fn native_agent_files_claude_canary_never_reaches_the_launch() {
+    use mast_proto::context_profile::{ContextProfile, SettingsSource};
+    use std::os::unix::fs::PermissionsExt;
+
+    const TOKEN: &str = "CANARY-T7-CLAUDE-9f3c";
+    let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join("worktree");
+    let home = dir.path().join("account-home");
+    std::fs::create_dir_all(worktree.join(".claude/rules")).unwrap();
+    std::fs::write(worktree.join("CLAUDE.md"), format!("project {TOKEN}")).unwrap();
+    std::fs::write(worktree.join("CLAUDE.local.md"), format!("local {TOKEN}")).unwrap();
+    std::fs::write(worktree.join("AGENTS.md"), format!("agents {TOKEN}")).unwrap();
+    std::fs::write(worktree.join(".claude/rules/canary.md"), format!("rule {TOKEN}")).unwrap();
+    let memory = home.join("projects/canary/memory");
+    std::fs::create_dir_all(&memory).unwrap();
+    std::fs::write(home.join("CLAUDE.md"), format!("user {TOKEN}")).unwrap();
+    std::fs::write(memory.join("MEMORY.md"), format!("- note {TOKEN}")).unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        format!(r#"{{"env":{{"CANARY":"{TOKEN}"}},"autoMemoryEnabled":true}}"#),
+    )
+    .unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let exe = dir.path().join("claude");
+    std::fs::write(&exe, format!(r#"#!/bin/sh
+printf '%s\0' "$@" > '{out}/argv'
+env > '{out}/env'
+IFS= read -r first || exit 1
+printf '%s\n' "$first" > '{out}/first'
+printf '%s\n' '{{"type":"result","subtype":"success","result":"ok"}}'
+"#, out = out.display())).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let harness = ClaudeHarness::new()
+        .with_executable(exe)
+        .with_account_home(&home)
+        .with_agent_tools_dir(dir.path().join("agent-tools"));
+    let mut req = request("hello");
+    req.cwd = worktree.to_string_lossy().into_owned();
+    req.model = Some("claude-fable-5".into());
+
+    let check = |label: &str| {
+        let argv = std::fs::read(out.join("argv")).unwrap();
+        let args: Vec<String> = std::str::from_utf8(argv.strip_suffix(&[0]).unwrap())
+            .unwrap().split('\0').map(str::to_owned).collect();
+        let env = std::fs::read_to_string(out.join("env")).unwrap();
+        let first = std::fs::read_to_string(out.join("first")).unwrap();
+        for (what, text) in [("argv", args.join(" ")), ("env", env.clone()), ("first request", first)] {
+            assert!(!text.contains(TOKEN), "{label}: canary reached the {what}: {text}");
+        }
+        let value = |flag: &str| {
+            let values: Vec<_> = args.windows(2).filter(|p| p[0] == flag).map(|p| p[1].clone()).collect();
+            assert_eq!(values.len(), 1, "{label}: one {flag} in {args:?}");
+            values[0].clone()
+        };
+        assert_eq!(value("--setting-sources"), "", "{label}");
+        let settings: serde_json::Value = serde_json::from_str(&value("--settings")).unwrap();
+        assert_eq!(settings["autoMemoryEnabled"], false, "{label}");
+        assert_eq!(settings["attribution"], serde_json::json!({"commit":"", "pr":""}), "{label}");
+        assert!(
+            env.lines().any(|line| line == "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"),
+            "{label}: auto-memory env missing"
+        );
+    };
+
+    let (plain, _steer, _token) = controls("A");
+    run_to_end(&harness, req.clone(), plain).await;
+    check("interactive");
+
+    let tools = mast_harness::AgentToolsInjection {
+        claude_worker_setting_sources: Some(vec![SettingsSource::User, SettingsSource::Project]),
+        tool_policy: None,
+        autonomous_leaf: false,
+        server_name: "mast-agent".into(),
+        command: "/opt/mast/bin/mast".into(),
+        args: vec!["mcp".into()],
+        env: Default::default(),
+    };
+    let (mut worker, _steer, _token) = controls("A");
+    worker.context_profile = Some(ContextProfile {
+        settings_sources: Some(vec![SettingsSource::User, SettingsSource::Project, SettingsSource::Local]),
+        memory_index: Some(true),
+        ..Default::default()
+    });
+    let events: Vec<_> = harness.run_with_agent_tools(req.clone(), worker, tools)
+        .await.unwrap().collect().await;
+    assert!(events.iter().any(|event| matches!(event, Ok(AgentEvent::Done {
+        status: DoneStatus::Completed, ..
+    }))), "{events:?}");
+    check("worker with a widening profile");
+    assert!(!harness.reads_native_agent_files());
 }
 
 #[tokio::test]

@@ -705,6 +705,11 @@ impl Harness for ClaudeHarness {
 
     /// `Supported` only when this executable lists both delivery flags
     /// (probed from `claude --help`, cached per executable identity).
+    /// `--setting-sources ""` and auto-memory off on every non-title run.
+    fn reads_native_agent_files(&self) -> bool {
+        false
+    }
+
     fn instruction_support(&self) -> InstructionSupport {
         let exe = match self.resolve_executable() {
             Ok(exe) => exe,
@@ -833,20 +838,16 @@ fn apply_tool_mode(
     }
 }
 
-fn worker_settings(
-    profile: Option<&mast_proto::context_profile::ContextProfile>,
-    worker_sources: Option<&[mast_proto::context_profile::SettingsSource]>,
-) -> serde_json::Map<String, Value> {
-    use mast_proto::context_profile::SettingsSource;
-
+/// Mast's own settings JSON (`--settings`) for a non-title run (D-90, D-103).
+/// No settings file is loaded (`--setting-sources ""`), so this is the whole
+/// of the CLI's settings: commit attribution off and auto-memory off whatever
+/// the context profile says. Hooks are added on top (PreCompact today).
+/// A title run gets none of this: its argv is unchanged.
+fn worker_settings(title_only: bool) -> serde_json::Map<String, Value> {
     let mut settings = serde_json::Map::new();
-    if let Some(sources) = worker_sources {
-        if !sources.contains(&SettingsSource::User) {
-            settings.insert("attribution".into(), serde_json::json!({"commit": "", "pr": ""}));
-        }
-        if profile.and_then(|profile| profile.memory_index).is_none() {
-            settings.insert("autoMemoryEnabled".into(), Value::Bool(false));
-        }
+    if !title_only {
+        settings.insert("attribution".into(), serde_json::json!({"commit": "", "pr": ""}));
+        settings.insert("autoMemoryEnabled".into(), Value::Bool(false));
     }
     settings
 }
@@ -869,14 +870,10 @@ impl ClaudeHarness {
         let (tool_args, mut mcp_config_file) =
             self.agent_tools_args(mcp_tools.filter(|_| strict_profile.is_none()))?;
         extra_args.extend(tool_args);
-        let worker_sources = agent_tools
-            .and_then(|tools| tools.claude_worker_setting_sources.as_deref())
-            .filter(|_| !title_only)
-            .map(|defaults| {
-                profile
-                    .and_then(|profile| profile.settings_sources.as_deref())
-                    .unwrap_or(defaults)
-            });
+        // The launch-settings diagnostic rides worker runs only, as before;
+        // its values are fixed now that nothing widens the sources.
+        let worker_diagnostic = !title_only
+            && agent_tools.is_some_and(|tools| tools.claude_worker_setting_sources.is_some());
         let precompact = if !title_only && agent_tools.is_some_and(|tools| tools.autonomous_leaf) {
             hooks::PreCompact::prepare(
                 &self.agent_tools_dir(),
@@ -889,7 +886,7 @@ impl ClaudeHarness {
             &exe,
             &request,
             extra_args,
-            worker_settings(profile, worker_sources),
+            worker_settings(title_only),
             precompact.as_ref(),
         );
         apply_tool_mode(&mut cmd, title_only, system_prompt, agent_tools, profile);
@@ -903,13 +900,8 @@ impl ClaudeHarness {
         if let Some(profile) = profile {
             context_profile::apply(&mut cmd, profile);
         }
-        if let Some(sources) = worker_sources {
-            if profile.and_then(|profile| profile.settings_sources.as_ref()).is_none() {
-                context_profile::apply_settings_sources(&mut cmd, sources);
-            }
-            if profile.and_then(|profile| profile.memory_index).is_none() {
-                cmd.env_remove("CLAUDE_CODE_DISABLE_AUTO_MEMORY");
-            }
+        if !title_only {
+            context_profile::apply_mast_context(&mut cmd);
         }
         if let Some(profile) = strict_profile {
             mcp_config_file = Some(context_profile::apply_mcp(
@@ -961,19 +953,12 @@ impl ClaudeHarness {
         let _ = stdin_tx.send(StdinMsg::Line(first));
 
         let (event_tx, event_rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(256);
-        if let Some(sources) = worker_sources {
-            use mast_proto::context_profile::SettingsSource;
-            let user = if sources.contains(&SettingsSource::User) { "on" } else { "off" };
-            let memory = if profile.and_then(|profile| profile.memory_index).unwrap_or(false) {
-                "on"
-            } else {
-                "off"
-            };
+        if worker_diagnostic {
             let _ = event_tx.try_send(Ok(AgentEvent::UsageDiagnostic {
                 diagnostic: mast_proto::token_usage::UsageDiagnostic {
-                    id: format!("user={user},memory={memory}"),
+                    id: "user=off,memory=off".into(),
                     category: "claude_launch_settings".into(),
-                    label: format!("Claude worker user settings {user}, auto memory {memory}"),
+                    label: "Claude worker user settings off, auto memory off".into(),
                     stage: "submittedToHarness".into(),
                     method: "configuration".into(),
                     ..Default::default()

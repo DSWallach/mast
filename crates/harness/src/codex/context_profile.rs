@@ -40,8 +40,10 @@ pub(super) fn apply(params: &mut Map<String, Value>, profile: &ContextProfile) {
         config["features.apps"] = json!(false);
         config["features.plugins"] = json!(false);
     }
-    if let Some(enabled) = profile.memory_index {
-        params.entry("config").or_insert_with(|| json!({}))["features.memories"] = json!(enabled);
+    // D-90 / D-103: memories stay off on every run (`thread_start_params`);
+    // a profile cannot turn them back on.
+    if profile.memory_index == Some(true) {
+        tracing::info!("context profile memory_index ignored: Mast runs Codex with memories off");
     }
     if profile.settings_sources.is_some() {
         warn_unmapped(HarnessId::Codex, "settings_sources");
@@ -114,11 +116,13 @@ mod tests {
     fn profile_controls_tools_without_losing_existing_thread_overrides() {
         let profile = ContextProfile {
             capabilities: Some(vec![Capability::Shell, Capability::Web]),
-            memory_index: Some(false),
+            memory_index: Some(true),
             ..Default::default()
         };
-        let mut params =
-            Map::from_iter([("config".into(), json!({"model_context_window": 100000}))]);
+        let mut params = Map::from_iter([(
+            "config".into(),
+            json!({"model_context_window": 100000, "features.memories": false}),
+        )]);
         apply(&mut params, &profile);
         let config = &params["config"];
         assert_eq!(config["features.shell_tool"], true);

@@ -2058,3 +2058,19 @@ fn spawned_opencode_server_identifies_the_client_as_mast() {
     let args: Vec<_> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     assert_eq!(args, ["serve", "--port", "4242", "--hostname", "127.0.0.1"]);
 }
+
+#[test]
+fn native_agent_files_opencode_server_skips_the_claude_code_fallback() {
+    let cmd = serve_command(std::path::Path::new("/opt/opencode"), 4242, "pw");
+    let value = cmd
+        .as_std()
+        .get_envs()
+        .find(|(k, _)| *k == "OPENCODE_DISABLE_CLAUDE_CODE")
+        .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+    assert_eq!(value.as_deref(), Some("1"));
+    assert!(mast_harness_reads_native(&OpencodeHarness::new()));
+}
+
+fn mast_harness_reads_native(harness: &dyn crate::Harness) -> bool {
+    harness.reads_native_agent_files()
+}

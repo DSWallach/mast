@@ -1,6 +1,6 @@
 use mast_proto::{
     HarnessId,
-    context_profile::{Capability, ContextProfile, SettingsSource},
+    context_profile::{Capability, ContextProfile},
 };
 use std::{
     ffi::OsString,
@@ -104,6 +104,9 @@ pub(super) fn tools_for(capabilities: &[Capability]) -> Vec<&'static str> {
 }
 
 /// Everything but `--tools`, which `claude_tools_arg` emits for the run.
+/// `settings_sources` and `memory_index` cannot widen a Mast run (D-90,
+/// D-103): [`apply_mast_context`] always loads no settings file and keeps
+/// auto-memory off, so a profile asking for more is logged and ignored.
 pub(super) fn apply(cmd: &mut Command, profile: &ContextProfile) {
     if let Some(capabilities) = &profile.capabilities {
         cmd.arg(if capabilities.contains(&Capability::Browser) {
@@ -112,27 +115,25 @@ pub(super) fn apply(cmd: &mut Command, profile: &ContextProfile) {
             "--no-chrome"
         });
     }
-    if let Some(sources) = &profile.settings_sources {
-        apply_settings_sources(cmd, sources);
-    }
-    if let Some(enabled) = profile.memory_index {
-        cmd.env(
-            "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
-            if enabled { "0" } else { "1" },
+    if profile.settings_sources.as_ref().is_some_and(|sources| !sources.is_empty()) {
+        tracing::info!(
+            "context profile settings_sources ignored: Mast runs Claude Code with no settings files"
         );
+    }
+    if profile.memory_index == Some(true) {
+        tracing::info!("context profile memory_index ignored: Mast runs Claude Code with auto-memory off");
     }
 }
 
-pub(super) fn apply_settings_sources(cmd: &mut Command, sources: &[SettingsSource]) {
-    let sources: Vec<_> = sources
-        .iter()
-        .map(|source| match source {
-            SettingsSource::User => "user",
-            SettingsSource::Project => "project",
-            SettingsSource::Local => "local",
-        })
-        .collect();
-    cmd.arg("--setting-sources").arg(sources.join(","));
+/// The D-90 / D-103 floor for every non-title Claude Code run: no user,
+/// project or local settings (so no `CLAUDE.md`, `CLAUDE.local.md` or
+/// `.claude/rules`) and no auto-memory. Verified on Claude Code 2.1.336
+/// (F-13): an empty `--setting-sources` stops the `CLAUDE.md` family but not
+/// the memory index; either `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` or
+/// `autoMemoryEnabled: false` stops that, and Mast sets both.
+pub(super) fn apply_mast_context(cmd: &mut Command) {
+    cmd.arg("--setting-sources").arg("");
+    cmd.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
 }
 
 #[cfg(test)]
@@ -150,7 +151,8 @@ mod tests {
     }
 
     #[test]
-    fn profile_sets_native_tools_sources_and_memory() {
+    fn worker_settings_profile_cannot_widen_sources_or_memory() {
+        use mast_proto::context_profile::SettingsSource;
         let mut command = Command::new("claude");
         apply(
             &mut command,
@@ -161,24 +163,18 @@ mod tests {
                     Capability::Unknown("future".into()),
                 ]),
                 servers: Some(vec![]),
-                settings_sources: Some(vec![SettingsSource::Project, SettingsSource::Local]),
-                memory_index: Some(false),
+                settings_sources: Some(vec![SettingsSource::User, SettingsSource::Project]),
+                memory_index: Some(true),
                 ..Default::default()
             },
         );
+        apply_mast_context(&mut command);
         let args: Vec<_> = command.as_std().get_args().collect();
         assert_eq!(
             tools_for(&[Capability::Edit, Capability::Search]).join(","),
             "Read,Edit,Write,Grep,Glob"
         );
-        assert_eq!(
-            args,
-            [
-                "--no-chrome",
-                "--setting-sources",
-                "project,local",
-            ]
-        );
+        assert_eq!(args, ["--no-chrome", "--setting-sources", ""]);
         assert_eq!(
             command
                 .as_std()
