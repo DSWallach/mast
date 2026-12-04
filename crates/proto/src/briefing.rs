@@ -749,7 +749,7 @@ pub struct BriefingEditionReply {
 
 /// One section's runs on the edition day (oldest first, at most
 /// [`limits::MAX_FEED_RUNS`]) and the older runs the feed only counted.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SectionRuns {
     pub task: TaskRef,
