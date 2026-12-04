@@ -15,7 +15,6 @@ use crate::running_chats::{self, Entry, Input, Row, RunState, Section, SectionKi
 /// Fixed shortcut, listed in the `?` reference.
 pub(crate) const TOGGLE_RUNNING_CHATS_COMBO: &str = "mod-alt-r";
 const CARD_WIDTH: f32 = 440.0;
-const LIST_MAX_HEIGHT: f32 = 460.0;
 /// The card never shrinks below this, even in a very short window.
 const CARD_MIN_HEIGHT: f32 = 240.0;
 
@@ -642,24 +641,17 @@ impl Shell {
         let snapshot = self.running_snapshot(cx);
         self.running.selected =
             running_chats::reconcile(&snapshot, self.running.selected.as_deref());
-        // The card fits the window below its anchor (8 px margin each side);
-        // the chat list is what shrinks, so the key hints and the Guided
-        // strip with its Dismiss stay on screen.
+        // The card fits the window below its anchor (8 px margin each side).
+        // Everything between the headline and the key hints scrolls as one
+        // body, so the Guided help never squeezes the chat list to nothing
+        // and the strip is reached by scrolling rather than clipped.
         let card_max_height = (window.viewport_size().height
             - self.running.position.y
             - px(16.0))
         .max(px(CARD_MIN_HEIGHT));
         let selected = self.running.selected.clone();
 
-        let mut list = div()
-            .id("running-list")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .max_h(px(LIST_MAX_HEIGHT))
-            .overflow_y_scroll()
-            .track_scroll(&self.running.scroll);
+        let mut list = div().id("running-list").flex().flex_col().flex_none();
         if snapshot.sections.is_empty() {
             list = list.child(
                 div()
@@ -675,6 +667,27 @@ impl Shell {
         }
         let builds = self.render_builds_block(&theme, cx);
         let has_builds = builds.is_some();
+        let body = div()
+            .id("running-body")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.running.scroll)
+            .children(
+                crate::components::explainer(&crate::guided_help::RUNNING, &theme, cx)
+                    .map(|explainer| div().px(px(8.0)).child(explainer)),
+            )
+            // Builds come first (R10): the queue is the popover's busiest
+            // question, then restarts, interruptions and the chat list.
+            .children(builds)
+            .children(self.render_restart_banner(&snapshot, &theme, cx))
+            .children(self.render_interrupted_block(&theme, cx))
+            .when(has_builds, |body| body.child(running_group_header(&theme, "Chats")))
+            .child(list)
+            // The Guided What / How / Use strip for the status surfaces.
+            .children(crate::components::learn_strip(&crate::guided_help::STATUS, &theme, cx));
         let card = popover::popover_card(&theme)
             .w(px(CARD_WIDTH))
             .max_h(card_max_height)
@@ -689,6 +702,7 @@ impl Shell {
             }))
             .child(
                 div()
+                    .flex_none()
                     .px(px(8.0))
                     .py(px(6.0))
                     .text_size(crate::typography::ui_rems(12.0))
@@ -696,23 +710,8 @@ impl Shell {
                     .text_color(theme.text_muted)
                     .child(SharedString::from(snapshot.headline())),
             )
-            .children(
-                crate::components::explainer(&crate::guided_help::RUNNING, &theme, cx)
-                    .map(|explainer| div().px(px(8.0)).child(explainer)),
-            )
-            // Builds come first (R10): the queue is the popover's busiest
-            // question, then restarts, interruptions and the chat list.
-            .children(builds)
-            .children(self.render_restart_banner(&snapshot, &theme, cx))
-            .children(self.render_interrupted_block(&theme, cx))
-            .when(has_builds, |card| card.child(running_group_header(&theme, "Chats")))
-            .child(list)
-            .child(running_key_hints(&theme))
-            // The Guided What / How / Use strip for the status surfaces.
-            .children(
-                crate::components::learn_strip(&crate::guided_help::STATUS, &theme, cx)
-                    .map(|strip| div().flex_none().child(strip)),
-            );
+            .child(body)
+            .child(div().flex_none().child(running_key_hints(&theme)));
         Some(popover::menu_at(
             "running-chats",
             self.running.position,

@@ -351,7 +351,7 @@ None of them adds a layout branch outside `ui_style`. Sizes use the help card's 
 
 **Keys.** The text names a key by its combo in braces, such as `{mod-k}`. `guided_help::fill_keys` spells it at render with `settings::badge_combo`, so it reads ⌘K on macOS and Ctrl+K on Linux, matching the app's own key legends. The running popover's key hints use the same helper.
 
-**Running popover.** With the Running explainer and the Status strip, the popover's card is capped to the window below its anchor. The chat list is what shrinks and scrolls, so the key hints and the strip, with its Dismiss, stay on screen. Preview screen `running-full` shows it with a full list.
+**Running popover.** The popover's card is capped to the window below its anchor. The headline and the key hints stay fixed. Everything between them (the Running explainer, Builds, notices, the chat list and the Status strip) scrolls as one body, so the help never squeezes the list to nothing and is never clipped. Preview screen `running-full` shows it with a full list.
 
 **Where they are.**
 
