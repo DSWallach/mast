@@ -26,10 +26,10 @@ use serde_json::Value;
 
 /// Whether `command args…` starts the Mast MCP server.
 pub fn is_mast_mcp_command<S: AsRef<str>>(command: &str, args: &[S]) -> bool {
-    let stem = Path::new(command.trim())
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or_default();
+    // Split on both separators: a config can hold a Windows path whatever the host.
+    let name = command.trim().rsplit(['/', '\\']).next().unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
     matches!(stem, "mast" | "zeron") && args.first().is_some_and(|arg| arg.as_ref() == "mcp")
 }
 
@@ -164,6 +164,8 @@ mod tests {
         assert!(!is_mast_mcp_command("/usr/bin/mast", &[] as &[&str]));
         assert!(!is_mast_mcp_command("npx", &["mast", "mcp"]));
         assert!(!is_mast_mcp_command("/usr/bin/mastodon", &["mcp"]));
+        assert!(is_mast_mcp_command("C:/Mast/Mast.EXE", &["mcp"]));
+        assert!(!is_mast_mcp_command("C:\\Tools\\mast-helper.exe", &["mcp"]));
     }
 
     #[test]
