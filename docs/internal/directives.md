@@ -137,7 +137,7 @@ In the same batch it re-dates every default-basis row in force that resolves thr
 
 - A row in force with no basis gets one. An override is `explicit`. Otherwise, when `at - 7 d` equals its creation, approval or a T5 migration revision time, it is `default` with that anchor; the date the row read as is written alongside, so a v1-device approval keeps its date. Any other date is `explicit`.
 - A default-basis row whose `at` differs from anchor + the resolved lifetime is re-stamped.
-- While a recently seen paired device lacks `directive-lifetime-v1`, its writes are read for what they meant. An approval that stored `approval + 7 d` re-anchors at the approval. A Renew that stored `anchor + lifetime + 7 d` re-anchors at the date it renewed from.
+- While a recently seen paired device lacks `directive-lifetime-v1`, its writes are read for what they meant. An approval that stored `approval + 7 d` re-anchors at the approval. A Renew that stored `anchor + lifetime + 7 d` re-anchors at the date it renewed from. Only the reconcile applies this reading, never `setDirectiveLifetime`: when the lifetime is cut from 14 d to 7 d, a row at `anchor + 14 d` would look like a legacy Renew.
 
 The pass is idempotent: a second run writes nothing.
 

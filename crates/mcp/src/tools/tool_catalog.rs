@@ -1104,9 +1104,9 @@ pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
                     | AgentRoleProfile::SpaceManager
             )
         ),
-        // D3: Leads, workers and reviewers read the lifetime; only a
-        // Manager or Coordinator sets it (the engine checks the role and the
-        // cited message).
+        // D3: only a Manager or Coordinator sets the lifetime (the engine
+        // checks the role and the cited message). Leads read it; the Worker
+        // and Verifier catalogs carry neither tool (token budget).
         agent_tool_names::DIRECTIVE_LIFETIME_SET => {
             matches!(role, None | Some(AgentRoleProfile::Manager))
         }

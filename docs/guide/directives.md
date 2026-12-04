@@ -51,7 +51,7 @@ You can set the lifetime, from 1 hour to 90 days, in three places. The most spec
 2. The Space.
 3. Globally, for every Space.
 
-With none of these set, the lifetime is 7 days. The setting in the app is pending. Until it arrives, ask a Manager or Coordinator in chat: it can set the lifetime only on your own message asking for it, and Leads, workers and reviewers can only read it.
+With none of these set, the lifetime is 7 days. The setting in the app is pending. Until it arrives, ask a Manager or Coordinator in chat: it can set the lifetime only on your own message asking for it. Leads can read the lifetime but not change it; workers and reviewers can do neither.
 
 When you change the lifetime, every directive in force that is on the lifetime moves to its start plus the new lifetime. The start is when it was recorded, approved or renewed. A directive whose new date has already passed lapses. These keep their date:
 

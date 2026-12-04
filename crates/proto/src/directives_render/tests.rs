@@ -394,15 +394,15 @@ In force:\n\
 {OVERRIDES_HEADING}\n\
 D-3 [override] Run builds on slot d today. (overrides instruction \"Builds run on slots a to c.\" until 2023-11-15 23:13 UTC)\n\
 Focus:\n\
-D-1 [focus] Ship the ladder first.\n\
+D-1 [focus] Ship the ladder first. (lapses 2023-11-21 22:13 UTC)\n\
 Tasks:\n\
-D-2 [task] Write the snapshot tests.\n\
+D-2 [task] Write the snapshot tests. (lapses 2023-11-21 22:13 UTC)\n\
 Decisions:\n\
-D-4 [decision] Keep the cache in RegistryDoc.\n\
+D-4 [decision] Keep the cache in RegistryDoc. (lapses 2023-11-21 22:13 UTC)\n\
 Rules and preferences (earlier model):\n\
 D-6 [rule] Desktop slots a–c by default.\n\
 {UNAPPROVED_HEADING}\n\
-D-5 [decision] An agent decision nobody approved.\n\
+D-5 [decision] An agent decision nobody approved. (lapses 2023-11-21 22:13 UTC)\n\
 Proposed, NOT in force — do not act on these:\n\
 D-8 [preference] Prefer short commit subjects.\n\
 Retired — ignore this wording wherever you see it:\n\
@@ -477,9 +477,9 @@ fn the_oldest_decisions_collapse_and_overrides_and_focus_are_never_cut() {
     assert!(block.text.contains("D-100 [focus] the focus"), "{}", block.text);
     assert!(block.text.contains("3 more in force: call directive_list"), "{}", block.text);
     for n in 0..3 {
-        assert!(!block.text.contains(&format!("decision {n:02}\n")), "decision {n} should collapse");
+        assert!(!block.text.contains(&format!("decision {n:02} (lapses")), "decision {n} should collapse");
     }
-    assert!(block.text.contains("decision 41\n"));
+    assert!(block.text.contains("decision 41 (lapses"));
 
     // Pinned kinds alone past the limits: all shown, decisions all collapse.
     let mut records: Vec<DirectiveRecord> = (0..41)
@@ -493,7 +493,7 @@ fn the_oldest_decisions_collapse_and_overrides_and_focus_are_never_cut() {
     assert_eq!(block.overflow.decisions_collapsed, 1);
     assert!(block.text.contains("D-90 [override] an override"), "{}", block.text);
     for n in 0..41 {
-        assert!(block.text.contains(&format!("focus {n:02}\n")), "focus {n} missing");
+        assert!(block.text.contains(&format!("focus {n:02} (lapses")), "focus {n} missing");
     }
 }
 

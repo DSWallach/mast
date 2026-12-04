@@ -269,7 +269,11 @@ impl RegistryDoc {
                     self.lifetime_levels_with(space_id, item.as_deref(), pending).resolved.ms
                 });
                 let mut anchor = stored_anchor;
-                if legacy_peers {
+                // Only the reconcile reads a legacy peer's writes: while a
+                // setting changes, a row at `anchor + old lifetime` can equal
+                // `anchor + new lifetime + 7 d` (14 d to 7 d) without being a
+                // legacy Renew.
+                if legacy_peers && pending.is_none() {
                     match &record.approval {
                         Some(approval)
                             if approval.at > anchor && current == approval.at.saturating_add(dlimits::LAPSE_MS) =>
