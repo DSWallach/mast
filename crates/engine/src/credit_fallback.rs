@@ -1376,6 +1376,8 @@ impl CreditFallback {
                 self.mark(&terminal_swap_key(&key));
             }
             self.host.kick_drains();
+            // A drain the started swap refused armed no retry: the source runs its own rows now.
+            self.host.forward_handed_off_queue_soon(chat);
             return Err(blocker);
         }
         let replacement = key.starts_with(&swap_request_prefix(chat, true));
@@ -1397,6 +1399,8 @@ impl CreditFallback {
             return Ok(SwapOutcome::Scheduled);
         }
         self.host.kick_drains();
+        // What reached the source while the swap held its turn goes to the successor.
+        self.host.forward_handed_off_queue_soon(chat);
         self.finished_swap(chat, &base, false)
     }
 }
