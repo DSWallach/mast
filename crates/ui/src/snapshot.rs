@@ -728,6 +728,14 @@ pub fn running_full_fixture(data_dir: PathBuf, window: &mut Window, cx: &mut App
     )
 }
 
+/// `running_full_fixture` with the popover's body scrolled to its end: the
+/// end of the chat list and, in Guided, the Status strip.
+pub fn running_full_end_fixture(data_dir: PathBuf, window: &mut Window, cx: &mut App) -> Entity<crate::shell::Shell> {
+    let shell = running_full_fixture(data_dir, window, cx);
+    shell.update(cx, |shell, _| shell.fixture_snapshot_running_end());
+    shell
+}
+
 /// Construct an artifact pane with local, in-memory fixture content.
 pub fn artifact_fixture(window: &mut Window, cx: &mut App) -> Entity<impl Render + use<>> {
     crate::artifacts::tab::snapshot_fixture(window, cx)

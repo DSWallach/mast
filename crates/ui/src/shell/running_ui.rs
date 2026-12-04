@@ -848,6 +848,13 @@ impl Shell {
         self.toggle_running_chats(window, cx);
     }
 
+    /// Preview: the popover's body scrolled to its end, so the Guided Status
+    /// strip below the chat list shows.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn fixture_snapshot_running_end(&mut self) {
+        self.running.scroll.scroll_to_bottom();
+    }
+
     /// "New build installed" with the restart controls. Only exists while a
     /// newer build is waiting; with none there is no restart UI at all.
     fn render_restart_banner(
