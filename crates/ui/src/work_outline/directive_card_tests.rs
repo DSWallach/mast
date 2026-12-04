@@ -149,7 +149,11 @@ fn harness_unopened(
 ) -> (Harness, &mut VisualTestContext) {
     cx.update(|cx| {
         gpui_base::init(cx);
-        cx.set_global(Theme::default());
+        // These tests click rows anywhere in the card, so they lift the R13 cap;
+        // a_long_card_stops_at_the_cap_with_open_diff_inside checks the cap itself.
+        let mut theme = Theme::default();
+        theme.ui_style.tokens.needs_card_max_h = 100_000.0;
+        cx.set_global(theme);
     });
     let rows = Arc::new(Mutex::new(ledger()));
     let calls: Calls = Arc::default();
