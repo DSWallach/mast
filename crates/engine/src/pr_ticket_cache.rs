@@ -2939,4 +2939,61 @@ mod tests {
             "gh search prs must return parseable JSON, even if empty"
         );
     }
+
+    /// A fake GraphQL answer for every `nI: pullRequest(number: N)` alias.
+    fn answer_numbers(query: &str) -> crate::github_batch::GhOutput {
+        let mut repo = serde_json::Map::new();
+        for i in 0..crate::github_batch::MAX_TARGETS_PER_CALL {
+            let alias = format!("n{i}: pullRequest(number: ");
+            if let Some(at) = query.find(&alias) {
+                let digits: String = query[at + alias.len()..].chars().take_while(char::is_ascii_digit).collect();
+                let number: u64 = digits.parse().unwrap();
+                repo.insert(format!("n{i}"), serde_json::json!({
+                    "number": number, "state": "OPEN",
+                    "url": format!("https://github.com/acme/zeron/pull/{number}"),
+                }));
+            }
+        }
+        crate::github_batch::tests::ok(serde_json::json!({"data": {"r0": repo}}))
+    }
+
+    #[tokio::test]
+    async fn a_sweep_of_many_pull_request_urls_costs_one_gh_call() {
+        use crate::github_batch::{DEFAULT_HOST, PrBatcher, reset_gate_for_test, tests::FakeGh};
+        reset_gate_for_test(DEFAULT_HOST);
+        let gh = FakeGh::new(answer_numbers);
+        let cache = PrTicketCache::with_batcher(PrBatcher::new(gh.clone()));
+        let keys: Vec<PrKey> =
+            (1..=12).map(|n| PrKey::Url(format!("https://github.com/Acme/Zeron/pull/{n}"))).collect();
+        let results = cache.lookup_prs(keys).await;
+        assert_eq!(gh.calls(), 1, "12 PR URLs in one repository: one batched call");
+        assert_eq!(results.len(), 12);
+        for (key, lookup) in &results {
+            let PrKey::Url(url) = key else { panic!("url key") };
+            let PrLookup::Found(status) = lookup else { panic!("found: {lookup:?}") };
+            assert!(url.ends_with(&format!("/{}", status.number)));
+        }
+        assert_eq!(cache.pending_pr_count_for_test(), 0);
+        reset_gate_for_test(DEFAULT_HOST);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_sweep_defers_its_keys_without_retrying() {
+        use crate::github_batch::{DEFAULT_HOST, PrBatcher, blocked_for, reset_gate_for_test, tests::{FakeGh, rate_limited}};
+        reset_gate_for_test(DEFAULT_HOST);
+        let gh = FakeGh::new(|_| rate_limited(900));
+        let cache = PrTicketCache::with_batcher(PrBatcher::new(gh.clone()));
+        let keys: Vec<PrKey> =
+            (1..=5).map(|n| PrKey::Url(format!("https://github.com/acme/zeron/pull/{n}"))).collect();
+        assert!(cache.lookup_prs(keys).await.is_empty(), "no result is stored for a limited host");
+        assert_eq!(cache.pending_pr_count_for_test(), 5, "every key waits for the reset");
+        assert!(blocked_for(DEFAULT_HOST).is_some());
+        // Later sweeps skip the PR keys while the host is blocked.
+        for _ in 0..3 {
+            cache.sweep_once().await;
+        }
+        assert_eq!(gh.calls(), 1, "one call, then backoff: no retries");
+        assert_eq!(cache.pending_pr_count_for_test(), 5);
+        reset_gate_for_test(DEFAULT_HOST);
+    }
 }

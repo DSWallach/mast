@@ -878,4 +878,61 @@ pub(crate) mod tests {
         let answers = batcher.fetch(&HashMap::from([(repo(host), vec![Target::Number(1)])]), Fields::Summary).await;
         assert!(!answers[&repo(host)].as_ref().unwrap().found);
     }
+
+    #[test]
+    fn checkout_repository_comes_from_the_branch_remote_without_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        let git = main.join(".git");
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            git.join("config"),
+            "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:Acme/Zeron.git\n\
+             [remote \"fork\"]\n\turl = https://github.com/me/zeron\n[branch \"feat/x\"]\n\tremote = fork\n\
+             [branch \"local\"]\n\tremote = .\n",
+        )
+        .unwrap();
+        // A linked worktree: `.git` file → worktree git dir → commondir.
+        let linked = dir.path().join("linked");
+        let wt_git = git.join("worktrees/linked");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(linked.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+
+        assert_eq!(repo_for_checkout(&main, "main"), Some(RepoId::new("github.com", "acme", "zeron")));
+        assert_eq!(repo_for_checkout(&main, "feat/x"), Some(RepoId::new("github.com", "me", "zeron")));
+        assert_eq!(repo_for_checkout(&main, "local"), Some(RepoId::new("github.com", "acme", "zeron")));
+        assert_eq!(repo_for_checkout(&linked, "feat/x"), Some(RepoId::new("github.com", "me", "zeron")));
+
+        // Includes and URL rewrites only git resolves; other hosts keep the gh path.
+        std::fs::write(git.join("config"), "[includeIf \"gitdir:~/w/\"]\n\tpath = x\n[remote \"origin\"]\n\turl = https://github.com/a/b\n").unwrap();
+        assert_eq!(repo_for_checkout(&main, "main"), None);
+        std::fs::write(git.join("config"), "[url \"git@github.com:\"]\n\tinsteadOf = gh:\n[remote \"origin\"]\n\turl = gh:a/b\n").unwrap();
+        assert_eq!(repo_for_checkout(&main, "main"), None);
+        std::fs::write(git.join("config"), "[remote \"origin\"]\n\turl = https://ghe.example.com/a/b\n").unwrap();
+        assert_eq!(repo_for_checkout(&main, "main"), None);
+        // No origin and two remotes: ambiguous.
+        std::fs::write(git.join("config"), "[remote \"a\"]\n\turl = https://github.com/a/b\n[remote \"c\"]\n\turl = https://github.com/c/d\n").unwrap();
+        assert_eq!(repo_for_checkout(&main, "main"), None);
+        assert_eq!(repo_for_checkout(dir.path(), "main"), None);
+    }
+
+    #[test]
+    fn head_selection_matches_gh_pr_view() {
+        let pr = |number: u64, owner: &str, state: &str, updated: &str| {
+            serde_json::json!({"number": number, "state": state, "updatedAt": updated,
+                "headRepositoryOwner": {"login": owner}})
+        };
+        let candidates = vec![
+            pr(1, "acme", "MERGED", "2026-12-03T00:00:00Z"),
+            pr(2, "someone", "OPEN", "2026-12-04T00:00:00Z"),
+            pr(3, "Acme", "OPEN", "2026-12-01T00:00:00Z"),
+            pr(4, "acme", "OPEN", "2026-12-02T00:00:00Z"),
+        ];
+        assert_eq!(select_head_pr(&candidates, "acme").unwrap()["number"], 4, "open first, newest, fork heads ignored");
+        assert_eq!(select_head_pr(&candidates[..1], "acme").unwrap()["number"], 1, "a closed PR still shows");
+        assert!(select_head_pr(&candidates[1..2], "acme").is_none());
+    }
 }

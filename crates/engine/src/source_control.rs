@@ -1332,6 +1332,86 @@ printf '%s\n' '[{"number":90,"title":"Host-resolved pull request","url":"https:/
         assert_eq!(pull_request.head_ref, "feature/status");
     }
 
+    /// The real runner, counting every process it starts.
+    #[derive(Default)]
+    struct CountingRunner {
+        runs: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ProcessRunner for CountingRunner {
+        async fn run(&self, request: ProcessRequest) -> Result<ProcessOutput, ProcessRunError> {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            SystemProcessRunner.run(request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn inspection_is_reused_until_the_checkout_git_files_change() {
+        let temp = tempfile::tempdir().expect("fixture tempdir");
+        let checkout = temp.path().join("checkout");
+        std::fs::create_dir_all(&checkout).expect("checkout directory");
+        run_git(&checkout, &["init", "-q", "-b", "main"]);
+        run_git(&checkout, &["checkout", "-q", "-b", "feature/status"]);
+        run_git(&checkout, &["remote", "add", "origin", "https://github.com/acme/zeron.git"]);
+        let runner = Arc::new(CountingRunner::default());
+        let resolver = ChangeRequestResolver::with_parts(runner.clone(), None);
+        let runs = || runner.runs.load(std::sync::atomic::Ordering::SeqCst);
+
+        let first = resolver.inspect_checkout(&checkout).await.expect("inspect");
+        let after_first = runs();
+        assert!(after_first > 0);
+        for _ in 0..5 {
+            assert_eq!(resolver.inspect_checkout(&checkout).await.expect("cached"), first);
+        }
+        assert_eq!(runs(), after_first, "unchanged checkout: no git processes");
+
+        // A branch switch rewrites HEAD: inspect again.
+        run_git(&checkout, &["checkout", "-q", "-b", "other"]);
+        let switched = resolver.inspect_checkout(&checkout).await.expect("re-inspect");
+        assert_eq!(switched.branch.local_branch, "other");
+        assert!(runs() > after_first);
+        let after_switch = runs();
+
+        // A remote change rewrites the config: inspect again.
+        run_git(&checkout, &["remote", "set-url", "origin", "https://github.com/someone/else.git"]);
+        let moved = resolver.inspect_checkout(&checkout).await.expect("re-inspect");
+        assert_eq!(moved.branch.owner.as_deref(), Some("someone"));
+        assert!(runs() > after_switch);
+    }
+
+    #[tokio::test]
+    async fn due_checkouts_in_one_repository_resolve_with_one_graphql_call() {
+        use crate::github_batch::{PrBatcher, reset_gate_for_test, tests::{FakeGh, ok}};
+        reset_gate_for_test("github.com");
+        let gh = FakeGh::new(|query| {
+            let mut repo = serde_json::Map::new();
+            repo.insert("defaultBranchRef".into(), serde_json::json!({"name": "main"}));
+            for t in 0..8u64 {
+                if query.contains(&format!("h{t}:")) {
+                    repo.insert(
+                        format!("h{t}"),
+                        serde_json::json!({"nodes": [pull_request(100 + t, "OPEN", "acme", &format!("feat/{t}"), "2026-12-04T00:00:00Z")]}),
+                    );
+                }
+            }
+            ok(serde_json::json!({"data": {"r0": repo}}))
+        });
+        let resolver = ChangeRequestResolver::with_parts(
+            FakeProcessRunner::with_responses([]),
+            Some(Arc::new(PrBatcher::new(gh.clone()))),
+        );
+        let sources: Vec<CheckoutSourceContext> =
+            (0..8).map(|t| source(&format!("feat/{t}"), "acme", None)).collect();
+        let results = resolver.resolve_github_sources(&sources).await;
+        assert_eq!(gh.calls(), 1, "eight checkouts, one repository: one call");
+        for (t, result) in results.into_iter().enumerate() {
+            let pr = result.expect("resolved").expect("pull request");
+            assert_eq!(pr.number, 100 + t as u64);
+        }
+        reset_gate_for_test("github.com");
+    }
+
     #[tokio::test]
     async fn git_inspector_uses_origin_without_upstream_in_a_multi_remote_checkout() {
         let temp = tempfile::tempdir().expect("fixture tempdir");
