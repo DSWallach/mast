@@ -8802,7 +8802,8 @@ async fn item_orchestration_needs_the_coordinator_role_a_manager_grants() {
     use mast_proto::agent_tools::{AUTHENTICATE_METHOD, TOOL_CALL_METHOD};
 
     let (rig, manager) = lead_rig().await;
-    let item = lead_item(&rig, "Bugs", None, json!({ "ownedPaths": ["crates/bugs/**"] })).await;
+    // A worker's item: an implementer spec that wants a report.
+    let item = lead_item(&rig, "Bugs", None, json!({ "requiredReport": true, "ownedPaths": ["crates/bugs/**"] })).await;
     let bug = lead_item(&rig, "A bug", Some(&item), json!({ "ownedPaths": ["crates/bugs/a/**"] })).await;
     let elsewhere = lead_item(&rig, "Elsewhere", None, json!({ "ownedPaths": ["crates/else/**"] })).await;
     let tokens = rig.core.sessions.agent_tokens();
