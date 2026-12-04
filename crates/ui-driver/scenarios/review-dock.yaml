@@ -9,9 +9,7 @@ steps:
   - open: { chat: "Review the workspace" }
     caption: Open Review the workspace, which has a review walkthrough.
   - key: "mod-r"
-    caption: Open the right sidebar.
-  - click: "button[name='Review']"
-    caption: Select the Review tab.
+    caption: Open the right sidebar; the chat's review opens on the Review tab.
   - click: "#review-placement"
     caption: Open the review full width.
   - expect:
