@@ -3588,13 +3588,20 @@ impl DocHost {
             let owned = delivered.is_none()
                 && tokens.pending_handoffs.automatic_intents().iter().any(|intent| intent.source == source);
             if owned || tokens.manager_status().test_hook("handoff_queue_forward", source) {
+                tracing::debug!(chat = %source, rows = mine.len(), "queue forward held by a pending automatic hand-off");
                 return QueueForward::Held;
             }
         }
         // A superseded chat has a successor even when the registry cannot show
         // it yet, so a broken chain waits (rows stay visible and queued).
-        let Ok(chain) = self.committed_handoff_chain(source) else { return QueueForward::Retry };
-        let Some(target) = chain.last().filter(|_| chain.len() > 1) else { return QueueForward::Retry };
+        let Ok(chain) = self.committed_handoff_chain(source) else {
+            tracing::debug!(chat = %source, "queue forward retries: the hand-off chain cannot be read");
+            return QueueForward::Retry;
+        };
+        let Some(target) = chain.last().filter(|_| chain.len() > 1) else {
+            tracing::debug!(chat = %source, "queue forward retries: no committed successor yet");
+            return QueueForward::Retry;
+        };
         let Ok(target_handle) = self.open(target) else { return QueueForward::Retry };
         // Source before successor: the order every send across a hand-off takes.
         let _target = target_handle.drain_lock.lock().await;
@@ -3604,6 +3611,7 @@ impl DocHost {
             .map_or(true, |commands| commands.iter().any(|command| command.status == SessionCommandStatus::Pending))
         {
             lock(&self.inner.forward_waiters).entry(target.clone()).or_default().insert(source.to_owned());
+            tracing::debug!(chat = %source, successor = %target, "queue forward waits for the successor's pending command");
             self.test_hook("queue_forward_waits", source);
             return QueueForward::Retry;
         }
@@ -3690,6 +3698,7 @@ impl DocHost {
             tracing::warn!(chat = %source, %error, "the successor could not save a forwarded message yet");
             return QueueForward::Retry;
         }
+        tracing::debug!(chat = %source, successor = %target, moved = moved.len(), "queue forwarded to the successor");
         for id in moved {
             if let Err(error) = self.remove_queued_row(handle, &id) {
                 tracing::warn!(chat = %source, %error, "a forwarded message could not be removed from the previous chat yet");
@@ -4024,6 +4033,7 @@ impl DocHost {
         }
         let attempt = handle.forward_failures.fetch_add(1, Ordering::AcqRel).min(3);
         let delay = std::time::Duration::from_secs((1u64 << attempt).min(MAX_DELAY_SECS));
+        tracing::debug!(chat = %handle.chat_id, ?delay, "queue forward retry armed");
         let host = self.clone();
         let handle = handle.clone();
         self.spawn_worker(async move {
@@ -5836,6 +5846,7 @@ impl DocHost {
         }
         let _delivery = handle.delivery_lock.lock().await;
         if !self.recover_queued_steers(handle, &sessions) {
+            tracing::debug!(chat = %handle.chat_id, "queue drain stopped: a queued steer could not be recovered");
             return;
         }
         self.recover_interrupted_deliveries(handle);
