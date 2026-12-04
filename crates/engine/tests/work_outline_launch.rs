@@ -11917,10 +11917,18 @@ async fn a_later_approval_reaches_the_live_successor_as_a_new_revision_without_a
     assert!(section.block.contains(&new.label));
     assert!(section.block.contains(mast_proto::directives_render::UNAPPROVED_HEADING) && section.block.contains(PROPOSAL_TEXT));
 
-    // David approves the agent's directive; nothing about the successor is restarted.
+    // David approves the agent's directive and the proposals the status
+    // migration made at the hand-off; nothing about the successor is restarted.
+    let mut decisions = vec![json!({ "directiveId": proposal, "action": "approve" })];
+    for view in workspace.directive_views(SPACE, chrono::Utc::now().timestamp_millis()) {
+        if view.unapproved() && view.id != proposal {
+            decisions.push(json!({ "directiveId": view.id, "action": "approve" }));
+        }
+    }
+    assert_eq!(decisions.len(), 3, "the agent's proposal, the migrated goal and the migrated decision");
     rig.client.call(
         methods::REVIEW_DIRECTIVES,
-        json!({ "spaceId": SPACE, "decisions": [{ "directiveId": proposal, "action": "approve" }], "operationId": "approve-proposal" }),
+        json!({ "spaceId": SPACE, "decisions": decisions, "operationId": "approve-proposal" }),
     ).await.unwrap();
     continue_chat(&rig, &successor, "live-next-turn", "Next step").await.unwrap();
     wait_for(|| workspace.selected_instruction_revision(&successor).is_some_and(|pin| pin.revision_id != before.revision_id), "the refreshed revision").await;
