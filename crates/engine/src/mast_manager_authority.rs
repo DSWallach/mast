@@ -89,7 +89,26 @@ pub fn refuse_send(
     let Some(target) = workspace.chat(target_chat_id).ok().flatten() else {
         return Ok(());
     };
+    refuse_older_peer(workspace, &source, &target.device_id, "receive messages from the Mast Manager. Nothing was sent")?;
     check_message(workspace, &source, &target)
+}
+
+/// Refuse when `device_id` is a paired peer that predates
+/// [`mast_proto::capabilities::MAST_MANAGER_ENVELOPE_V1`]: it would not read
+/// the Mast Manager's envelope, so the user is told to update it. A device
+/// with no record is left to the ordinary routing errors.
+pub fn refuse_older_peer(workspace: &WorkspaceHost, source: &Chat, device_id: &str, to: &str) -> Result<(), String> {
+    if device_id.is_empty() || device_id == source.device_id {
+        return Ok(());
+    }
+    let Some(device) = workspace.read_devices().ok().and_then(|devices| devices.into_iter().find(|d| d.id == device_id)) else {
+        return Ok(());
+    };
+    if device.supports(mast_proto::capabilities::MAST_MANAGER_ENVELOPE_V1) {
+        return Ok(());
+    }
+    let name = if device.name.is_empty() { device.id } else { device.name };
+    Err(format!("Update Mast on {name} to {to}"))
 }
 
 /// Refuse the live Mast Manager `source_chat_id` starting a chat with a
@@ -105,13 +124,17 @@ pub fn refuse_new_chat(
     let Some(source) = workspace.chat(source_chat_id).ok().flatten() else {
         return Ok(());
     };
-    if space_id.is_empty() || own_space(&source) == Some(space_id) || !is_live_mast_manager(workspace, store, &source) {
+    if space_id.is_empty() || !is_live_mast_manager(workspace, store, &source) {
         return Ok(());
     }
-    let space_name = workspace
-        .space(space_id)
-        .ok()
-        .flatten()
+    let space = workspace.space(space_id).ok().flatten();
+    if let Some(space) = &space {
+        refuse_older_peer(workspace, &source, &space.device_id, "start chats there from the Mast Manager. No chat was created")?;
+    }
+    if own_space(&source) == Some(space_id) {
+        return Ok(());
+    }
+    let space_name = space
         .and_then(|space| space.name.filter(|name| !name.trim().is_empty()))
         .unwrap_or_else(|| space_id.to_owned());
     Err(format!(

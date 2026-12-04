@@ -37,7 +37,7 @@ impl EngineRpc {
             .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
         if !origin.mast_manager_designated {
             return Err(RpcError::Failed(
-                "unauthorized: mast_manage requires the user-designated personal assistant".into(),
+                "unauthorized: mast_manage requires the user-designated Mast Manager".into(),
             ));
         }
         let args: ManagementCall = parse_params(call.arguments.clone())?;
@@ -124,7 +124,7 @@ impl EngineRpc {
 }
 
 impl EngineRpc {
-    /// The Mast Manager's user RPCs and their `*MastManagerDesignation` aliases.
+    /// The Mast Manager's user RPCs.
     pub(super) async fn mast_manager_rpc(
         &self,
         method: &str,
@@ -133,7 +133,7 @@ impl EngineRpc {
         let store = self.agent_tools.tokens().mast_manager();
         let failed = |error: std::io::Error| RpcError::Failed(format!("could not save the Mast Manager: {error}"));
         match method {
-            methods::SET_MAST_MANAGER | methods::SET_PERSONAL_ASSISTANT => {
+            methods::SET_MAST_MANAGER => {
                 let p: ChatParams = parse_params(params)?;
                 let chat = self
                     .workspace
@@ -158,7 +158,7 @@ impl EngineRpc {
                 }
                 store.set(&chat).map_err(failed)?;
             }
-            methods::CLEAR_MAST_MANAGER | methods::CLEAR_PERSONAL_ASSISTANT => {
+            methods::CLEAR_MAST_MANAGER => {
                 store.clear().map_err(failed)?;
             }
             methods::SET_MAST_MANAGER_ENABLED => {

@@ -6562,7 +6562,7 @@ async fn the_mast_manager_archives_chats_of_every_space_and_it_is_logged() {
     }
     a.rig
         .client
-        .call(methods::SET_PERSONAL_ASSISTANT, json!({ "chatId": CHAT }))
+        .call(methods::SET_MAST_MANAGER, json!({ "chatId": CHAT }))
         .await
         .unwrap();
     let origin = a
@@ -6580,7 +6580,7 @@ async fn the_mast_manager_archives_chats_of_every_space_and_it_is_logged() {
         assert!(chat_archived(&a.rig, target), "{target}");
     }
     let log = a.rig.service.agent_tools().agent_archives_since(0);
-    assert!(log.iter().all(|e| !e.forced && e.reason == "personal assistant"), "{log:?}");
+    assert!(log.iter().all(|e| !e.forced && e.reason == "Mast Manager"), "{log:?}");
     assert!(log.iter().any(|e| e.chat_id == ELSEWHERE && e.space_id == OTHER_SPACE));
     // Never itself.
     assert!(tool(&a.rig, &a.orchestrator, "chat_archive", json!({ "chatId": CHAT }))
@@ -6589,7 +6589,7 @@ async fn the_mast_manager_archives_chats_of_every_space_and_it_is_logged() {
     // Cleared: the next call is back to the ordinary reach.
     a.rig
         .client
-        .call(methods::CLEAR_PERSONAL_ASSISTANT, json!({}))
+        .call(methods::CLEAR_MAST_MANAGER, json!({}))
         .await
         .unwrap();
     tool(&a.rig, &a.orchestrator, "chat_archive", json!({ "chatId": ELSEWHERE, "archived": false }))
@@ -8184,7 +8184,7 @@ async fn project_orchestrator_can_dismiss_friction() {
 async fn mast_manage_errors_list_valid_methods_and_variants() {
     let rig = rig().await;
     rig.client
-        .call(methods::SET_PERSONAL_ASSISTANT, json!({"chatId":CHAT}))
+        .call(methods::SET_MAST_MANAGER, json!({"chatId":CHAT}))
         .await
         .unwrap();
     let lease =
@@ -8243,7 +8243,7 @@ async fn mast_manage_checks_designation_and_groups_sessions_across_spaces() {
             .contains("unauthorized")
     );
     rig.client
-        .call(methods::SET_PERSONAL_ASSISTANT, json!({"chatId":CHAT}))
+        .call(methods::SET_MAST_MANAGER, json!({"chatId":CHAT}))
         .await
         .unwrap();
     let other_lease =
@@ -8339,7 +8339,7 @@ async fn mast_manage_checks_designation_and_groups_sessions_across_spaces() {
     assert!(prefs.to_string().contains(PROJECTLESS));
     assert!(prefs.to_string().contains("Follow up"));
     rig.client
-        .call(methods::CLEAR_PERSONAL_ASSISTANT, json!({}))
+        .call(methods::CLEAR_MAST_MANAGER, json!({}))
         .await
         .unwrap();
     assert!(tool(&rig, token, manage, json!({"method":"Mutate", "params":{"op":"renameChat", "chatId":PROJECTLESS, "title":"Refused"}})).await.unwrap_err().contains("unauthorized"));
@@ -8365,7 +8365,7 @@ async fn mast_manage_edits_tasks_and_reruns_with_revision_and_replay_checks() {
             .mint(CHAT, "manage-tasks", SPACE, &rig.core.device_id);
     let token = lease.token();
     rig.client
-        .call(methods::SET_PERSONAL_ASSISTANT, json!({"chatId":CHAT}))
+        .call(methods::SET_MAST_MANAGER, json!({"chatId":CHAT}))
         .await
         .unwrap();
     let manage = mast_proto::mast_management::TOOL;
@@ -10236,7 +10236,7 @@ async fn turning_read_only_off_mid_turn_reaches_commands_only_from_the_next_run(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_manager_that_is_also_the_mast_manager_cannot_turn_off_its_own_read_only_runs() {
     let (rig, p) = manager_rig().await;
-    rig.client.call(methods::SET_PERSONAL_ASSISTANT, json!({ "chatId": CHAT })).await.unwrap();
+    rig.client.call(methods::SET_MAST_MANAGER, json!({ "chatId": CHAT })).await.unwrap();
     let (_lease, own) = mint_token(&rig, CHAT);
     async fn manage_as(rig: &Rig, token: &str, project: &str, read_only: bool, op: &str) -> Result<Value, String> {
         let params = json!({ "op": "setManagerReadOnly", "workItemId": project, "readOnly": read_only, "operationId": op });
@@ -10270,7 +10270,7 @@ async fn a_manager_that_is_also_the_mast_manager_cannot_turn_off_its_own_read_on
         "op": "setManagerReadOnly", "workItemId": p.project, "readOnly": false, "operationId": "user-off",
     })).await.unwrap();
     assert_eq!(stored(), Some(false));
-    rig.client.call(methods::SET_PERSONAL_ASSISTANT, json!({ "chatId": OTHER_CHAT })).await.unwrap();
+    rig.client.call(methods::SET_MAST_MANAGER, json!({ "chatId": OTHER_CHAT })).await.unwrap();
     let (_other_lease, helper) = mint_token(&rig, OTHER_CHAT);
     manage_as(&rig, &helper, &p.project, true, "helper-on").await.unwrap();
     manage_as(&rig, &helper, &p.project, false, "helper-off").await.expect("an assistant that is not this Manager");
@@ -12598,7 +12598,7 @@ async fn the_desktop_and_mast_manager_queue_paths_still_work() {
     rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({ "op": "setQueuePosition", "workItemId": p.ticket, "change": { "type": "place", "placement": { "type": "last" } }, "operationId": "d-1" })).await.unwrap();
     assert_eq!(order(&rig), vec![p.ticket.clone()]);
     // Personal assistant through mast_manage.
-    rig.client.call(methods::SET_PERSONAL_ASSISTANT, json!({ "chatId": OTHER_CHAT })).await.unwrap();
+    rig.client.call(methods::SET_MAST_MANAGER, json!({ "chatId": OTHER_CHAT })).await.unwrap();
     let (_l, pa) = mint_token(&rig, OTHER_CHAT);
     tool(&rig, &pa, mast_proto::mast_management::TOOL, json!({ "method": "WorkOutlineMutate", "params": { "op": "setQueuePosition", "workItemId": t2, "change": { "type": "place", "placement": { "type": "first" } }, "operationId": "pa-1" } })).await.unwrap();
     assert_eq!(order(&rig), vec![t2.clone(), p.ticket.clone()]);
@@ -12660,7 +12660,7 @@ async fn a_forged_pause_source_is_ignored_and_pause_edge_cases_hold() {
         assert_eq!(tool(&rig, &manager, "work_queue_pause", args(true, "freeze", "f-7", None)).await.unwrap()["pause"]["reason"], "freeze");
     }
     // The admin replaces nothing a Manager can then undo; the Manager cannot replace an admin pause.
-    rig.client.call(methods::SET_PERSONAL_ASSISTANT, json!({ "chatId": OTHER_CHAT })).await.unwrap();
+    rig.client.call(methods::SET_MAST_MANAGER, json!({ "chatId": OTHER_CHAT })).await.unwrap();
     let (_l, pa) = mint_token(&rig, OTHER_CHAT);
     tool(&rig, &pa, mast_proto::mast_management::TOOL, json!({ "method": "WorkOutlineMutate", "params": { "op": "setQueuePaused", "workItemId": p.project, "paused": false, "operationId": "f-8" } })).await.unwrap();
     tool(&rig, &pa, mast_proto::mast_management::TOOL, json!({ "method": "WorkOutlineMutate", "params": { "op": "setQueuePaused", "workItemId": p.project, "paused": true, "operationId": "f-9" } })).await.unwrap();
@@ -14950,7 +14950,7 @@ mod coordination_approval {
     async fn assistant_rig() -> (Rig, String, ProjectRig, mast_engine::agent_tools::AgentTokenLease) {
         let rig = rig().await;
         let p = project_rig(&rig).await;
-        rig.client.call(methods::SET_PERSONAL_ASSISTANT, json!({"chatId":CHAT})).await.unwrap();
+        rig.client.call(methods::SET_MAST_MANAGER, json!({"chatId":CHAT})).await.unwrap();
         let (lease, token) = mint_token(&rig, CHAT);
         (rig, token, p, lease)
     }
@@ -15390,19 +15390,20 @@ mod mast_manager {
         assert_eq!(reply["enabled"], true);
     }
 
-    /// F13: the `*MastManagerDesignation` names still work; Set takes a chat in
-    /// a Space or a spaceless chat on this device, and overrides a parked
-    /// designation.
+    /// F13: the pre-0.3.24 `*PersonalAssistant` names are gone; Set takes a
+    /// chat in a Space or a spaceless chat on this device, and overrides a
+    /// parked designation.
     #[tokio::test(flavor = "multi_thread")]
-    async fn old_mast_manager_rpc_names_still_work() {
+    async fn mast_manager_rpcs_set_get_and_clear() {
         let rig = rig().await;
-        let set = call(&rig, methods::SET_PERSONAL_ASSISTANT, json!({ "chatId": CHAT })).await.unwrap();
+        let set = call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": CHAT })).await.unwrap();
         assert_eq!(assistant_chat(&set), Some(CHAT));
         assert_eq!(set["enabled"], true);
-        for method in [methods::GET_PERSONAL_ASSISTANT, methods::GET_MAST_MANAGER] {
-            assert_eq!(call(&rig, method, json!({})).await.unwrap(), set);
+        assert_eq!(call(&rig, methods::GET_MAST_MANAGER, json!({})).await.unwrap(), set);
+        for old in ["GetPersonalAssistant", "SetPersonalAssistant", "ClearPersonalAssistant"] {
+            assert!(call(&rig, old, json!({ "chatId": CHAT })).await.is_err(), "{old} still answers");
         }
-        let cleared = call(&rig, methods::CLEAR_PERSONAL_ASSISTANT, json!({})).await.unwrap();
+        let cleared = call(&rig, methods::CLEAR_MAST_MANAGER, json!({})).await.unwrap();
         assert_eq!(assistant_chat(&cleared), None);
         assert_eq!(cleared["enabled"], true, "clearing keeps the switch on");
 
@@ -15962,6 +15963,35 @@ mod mast_manager {
         // A chat with no Space is not another Space.
         rig.core.workspace.create_chat("chat-spaceless-plain", None, Some(&rig.core.device_id), None, None).unwrap();
         send_as(&rig, PROJECTLESS, "chat-spaceless-plain", "spaceless").await.unwrap();
+        rig.core.shutdown().await;
+    }
+
+    /// A peer that predates `mast-manager-envelope-v1` would not read the
+    /// Mast Manager's envelope: the send is refused with an update hint.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mast_manager_tells_the_user_to_update_an_older_peer() {
+        let rig = rig().await;
+        call(&rig, methods::SET_MAST_MANAGER, json!({ "chatId": PROJECTLESS })).await.unwrap();
+        let mut peer: mast_proto::Device = serde_json::from_value(json!({
+            "id": "peer-device", "name": "Studio", "platform": "macos", "lastSeenAt": null,
+        }))
+        .unwrap();
+        rig.core.workspace.upsert_device_row(&peer);
+        rig.core.workspace.create_chat("chat-on-peer", None, Some("peer-device"), None, None).unwrap();
+
+        let refused = send_as(&rig, PROJECTLESS, "chat-on-peer", "old-peer").await.unwrap_err();
+        assert!(refused.contains("Update Mast on Studio to receive messages from the Mast Manager. Nothing was sent"), "{refused}");
+        // Other senders are not held to it.
+        rig.core.workspace.create_chat("chat-plain-sender", None, Some(&rig.core.device_id), None, None).unwrap();
+        if let Err(error) = send_as(&rig, "chat-plain-sender", "chat-on-peer", "plain").await {
+            assert!(!error.contains("Update Mast"), "{error}");
+        }
+
+        peer.capabilities.push(mast_proto::capabilities::MAST_MANAGER_ENVELOPE_V1.into());
+        rig.core.workspace.upsert_device_row(&peer);
+        if let Err(error) = send_as(&rig, PROJECTLESS, "chat-on-peer", "new-peer").await {
+            assert!(!error.contains("Update Mast"), "{error}");
+        }
         rig.core.shutdown().await;
     }
 

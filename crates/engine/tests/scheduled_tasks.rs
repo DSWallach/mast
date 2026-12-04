@@ -1254,7 +1254,7 @@ async fn background_tasks_require_an_item_and_launch_a_hidden_run() {
 
     let error = client
         .call(
-            mast_rpc::methods::SET_PERSONAL_ASSISTANT,
+            mast_rpc::methods::SET_MAST_MANAGER,
             serde_json::json!({ "chatId": chat_id }),
         )
         .await
@@ -2448,7 +2448,7 @@ async fn cleanup_previews_and_archives_only_confirmed_idle_runs_on_the_host() {
         }),
         source_chat_id: None,
     }).unwrap();
-    client.call(methods::SET_PERSONAL_ASSISTANT, json!({"chatId": "assistant-old"})).await.unwrap();
+    client.call(methods::SET_MAST_MANAGER, json!({"chatId": "assistant-old"})).await.unwrap();
     client.call(methods::WORK_OUTLINE_MUTATE, json!({
         "op":"createUserActionRequest", "workItemId":item,
         "origin":{"chatId":"required-action"}, "text":"Review this run",

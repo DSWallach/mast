@@ -850,7 +850,6 @@ impl Tools {
             "originDeviceId": origin.map(|o| o.device_id.clone()),
             "runId": origin.map(|o| o.run_id.clone()),
             "adminSpaceId": origin.and_then(|o| o.admin_space_id.clone()),
-            "personalAssistant": origin.is_some_and(|o| o.mast_manager_designated),
             "mastManager": origin.map(|o| json!({
                 "enabled": o.mast_manager_enabled,
                 "designated": o.mast_manager_designated,
@@ -2626,7 +2625,7 @@ impl Tools {
             _ => short(origin_id).to_owned(),
         };
         let admin = if origin.is_some_and(|o| o.mast_manager_designated) {
-            " (the user's personal assistant chat; this is not the user's own message)"
+            " (the user's Mast Manager chat; this is not the user's own message)"
         } else if origin.is_some_and(|o| o.space_manager_space_id.is_some()) {
             " (the Space's Space Manager chat; this is not the user's own message)"
         } else if origin.is_some_and(|o| o.admin_space_id.is_some()) {

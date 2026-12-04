@@ -96,6 +96,8 @@ fn parse_relayed_identity(identity: &str, explicit_chat_id: Option<&str>) -> Opt
     let admin = identity.contains(" (an admin chat,");
     let identity = [
         " (an admin chat,",
+        " (the user's Mast Manager chat;",
+        // Written before 0.3.24; still in stored transcripts.
         " (the user's personal assistant chat;",
         " (the project's manager chat;",
     ]
@@ -297,17 +299,21 @@ mod tests {
         assert!(crate::is_relayed_or_system_message(manager));
         assert_eq!(preview(manager), "From Manager: Run tests");
 
-        let assistant = "[Message from Mast chat Assistant (12345678) (the user's personal assistant chat; this is not the user's own message). Reply to it with the Mast `report_to_parent` tool.]\n\nCheck status";
-        assert_eq!(
-            classify(assistant),
-            (
-                MessageSource::OtherChat {
-                    chat_id: "12345678".into(),
-                    title: "Assistant".into(),
-                },
-                "Check status",
-            )
-        );
+        // The Mast Manager's marker, and the pre-0.3.24 one in stored transcripts.
+        for role in ["Mast Manager", "personal assistant"] {
+            let assistant = format!("[Message from Mast chat Assistant (12345678) (the user's {role} chat; this is not the user's own message). Reply to it with the Mast `report_to_parent` tool.]\n\nCheck status");
+            assert_eq!(
+                classify(&assistant),
+                (
+                    MessageSource::OtherChat {
+                        chat_id: "12345678".into(),
+                        title: "Assistant".into(),
+                    },
+                    "Check status",
+                ),
+                "{role}"
+            );
+        }
 
         let admin = "[Message from Mast chat Admin (abc) (an admin chat, granted by Mikey; this is not Mikey's own message). Reply to it with the Mast `report_to_parent` tool.]\n\nhello";
         assert_eq!(

@@ -2506,7 +2506,7 @@ async fn mast_manager_designation_not_synced() {
         .unwrap();
     assert!(seen.get("assistant").is_none(), "{seen}");
     assert_eq!(seen["enabled"], false);
-    let stored = std::fs::read_to_string(a_dir.join("personal-assistant.json")).unwrap();
+    let stored = std::fs::read_to_string(a_dir.join("mast-manager.json")).unwrap();
     assert!(stored.contains("\"manager\""), "{stored}");
     a.shutdown().await;
     b.shutdown().await;

@@ -133,8 +133,7 @@ impl MastManagerDesignation {
 }
 
 /// Reply of the Mast Manager RPCs (`GetMastManager`, `SetMastManager`,
-/// `ClearMastManager`, `SetMastManagerEnabled`, `StartMastManager`) and
-/// their `*MastManagerDesignation` aliases.
+/// `ClearMastManager`, `SetMastManagerEnabled`, `StartMastManager`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MastManagerReply {

@@ -1,6 +1,5 @@
-//! The device's Mast Manager (formerly the personal assistant): the
-//! device-local designation store, in `personal-assistant.json`. Never
-//! synced.
+//! The device's Mast Manager: the device-local designation store, in
+//! `mast-manager.json` (see [`store_path`]). Never synced.
 //!
 //! User RPCs set, clear, enable, disable or start it, and a hand-off can move
 //! it. Authenticate re-reads it on every agent call, so a clear or a disable
@@ -17,7 +16,7 @@
 use crate::handoff_role_file::HandoffRoleFile;
 use std::collections::HashSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use mast_proto::{Chat, MastManagerDesignation};
@@ -250,6 +249,30 @@ impl From<io::Error> for StartRefusal {
     fn from(error: io::Error) -> Self {
         Self::Io(error.to_string())
     }
+}
+
+/// The store's file name in the data dir.
+pub const STORE_FILE: &str = "mast-manager.json";
+/// Its name before 0.3.24.
+const LEGACY_STORE_FILE: &str = "mast-manager.json";
+
+/// The store file in `data_dir`. A file from before 0.3.24 (and its
+/// `.corrupt` sidecar) is moved to the new name once, so the designation
+/// survives the upgrade. When both exist, the new file wins and the old one
+/// is removed. There is no way back: an older binary no longer finds it.
+pub fn store_path(data_dir: &Path) -> PathBuf {
+    for suffix in ["", ".corrupt"] {
+        let old = data_dir.join(format!("{LEGACY_STORE_FILE}{suffix}"));
+        if !old.exists() {
+            continue;
+        }
+        let new = data_dir.join(format!("{STORE_FILE}{suffix}"));
+        let moved = if new.exists() { std::fs::remove_file(&old) } else { std::fs::rename(&old, &new) };
+        if let Err(error) = moved {
+            tracing::warn!(%error, path = %old.display(), "could not move the old Mast Manager store file");
+        }
+    }
+    data_dir.join(STORE_FILE)
 }
 
 /// What [`MastManagerStore::begin_start`] decided.
@@ -802,9 +825,46 @@ mod tests {
     }
 
     #[test]
+    fn an_old_store_file_moves_to_the_new_name_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("personal-assistant.json");
+        let store = MastManagerStore::default();
+        store.set_store(dir.path().join("scratch.json"));
+        store.set(&chat("assistant", None)).unwrap();
+        std::fs::rename(dir.path().join("scratch.json"), &old).unwrap();
+        std::fs::write(dir.path().join("personal-assistant.json.corrupt"), b"{ not json").unwrap();
+
+        let path = store_path(dir.path());
+        assert_eq!(path, dir.path().join(STORE_FILE));
+        assert!(!old.exists());
+        assert!(!dir.path().join("personal-assistant.json.corrupt").exists());
+        assert_eq!(std::fs::read(dir.path().join("mast-manager.json.corrupt")).unwrap(), b"{ not json");
+        let reopened = MastManagerStore::default();
+        reopened.set_store(path);
+        assert_eq!(reopened.get().map(|a| a.chat_id), Some("assistant".to_owned()));
+    }
+
+    #[test]
+    fn a_new_store_file_wins_over_an_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(STORE_FILE), b"null").unwrap();
+        std::fs::write(dir.path().join("personal-assistant.json"), b"{ old }").unwrap();
+        let path = store_path(dir.path());
+        assert_eq!(std::fs::read(&path).unwrap(), b"null");
+        assert!(!dir.path().join("personal-assistant.json").exists());
+    }
+
+    #[test]
+    fn no_store_file_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(dir.path());
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn empty_observation_survives_restart_and_an_intervening_clear_wins() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = MastManagerStore::default();
         store.set_store(path.clone());
         let generation = store.observe_empty_generation().unwrap().unwrap();
@@ -828,7 +888,7 @@ mod tests {
             completed_handoffs: std::collections::HashSet<String>,
         }
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = MastManagerStore::default();
         store.set_store(path.clone());
         store.set(&chat("assistant", None)).unwrap();
@@ -840,7 +900,7 @@ mod tests {
     #[test]
     fn legacy_writer_dropping_generation_invalidates_an_observation() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = MastManagerStore::default();
         store.set_store(path.clone());
         let observed = store.observe_empty_generation().unwrap().unwrap();
@@ -854,7 +914,7 @@ mod tests {
     #[test]
     fn set_replaces_and_survives_a_reload() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = MastManagerStore::default();
         store.set_store(path.clone());
         store.set(&chat("a", None)).unwrap();
@@ -912,7 +972,7 @@ mod tests {
     #[test]
     fn mast_manager_migration_maps_designation_to_enabled() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         std::fs::write(&path, LEGACY_DESIGNATED).unwrap();
         let store = opened(&path);
         assert!(store.is_enabled());
@@ -944,7 +1004,7 @@ mod tests {
             std::fs::write(path, legacy.to_string()).unwrap();
         };
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = opened(&path);
         store.set(&chat("on", None)).unwrap();
         legacy_write(&path);
@@ -967,7 +1027,7 @@ mod tests {
     #[test]
     fn mast_manager_without_designation_is_off_until_a_launch_designates() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         std::fs::write(&path, r#"{"roles":null,"completedHandoffs":[]}"#).unwrap();
         let store = opened(&path);
         assert!(!store.is_enabled());
@@ -993,7 +1053,7 @@ mod tests {
             completed_handoffs: HashSet<String>,
         }
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = opened(&path);
         store.set(&chat("assistant", None)).unwrap();
         store.set_enabled(false).unwrap();
@@ -1007,7 +1067,7 @@ mod tests {
     #[test]
     fn corrupt_store_is_not_overwritten_on_load() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         std::fs::write(&path, b"{ not json").unwrap();
         let store = opened(&path);
         assert!(!store.is_enabled());
@@ -1015,14 +1075,14 @@ mod tests {
         assert_eq!(store.observe_empty_generation().unwrap(), None);
         assert_eq!(store.begin_start("k", "dev", &[]), Err(StartRefusal::Disabled));
         assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
-        assert!(!dir.path().join("personal-assistant.json.corrupt").exists());
+        assert!(!dir.path().join("mast-manager.json.corrupt").exists());
     }
 
     #[test]
     fn unreadable_store_is_off_and_not_written() {
         let dir = tempfile::tempdir().unwrap();
         // A directory in the file's place: a read error other than NotFound.
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         std::fs::create_dir(&path).unwrap();
         let store = opened(&path);
         assert!(!store.is_enabled());
@@ -1033,11 +1093,11 @@ mod tests {
     #[test]
     fn corrupt_store_backed_up_before_user_write() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         std::fs::write(&path, b"{ not json").unwrap();
         let store = opened(&path);
         store.set(&chat("assistant", None)).unwrap();
-        assert_eq!(std::fs::read(dir.path().join("personal-assistant.json.corrupt")).unwrap(), b"{ not json");
+        assert_eq!(std::fs::read(dir.path().join("mast-manager.json.corrupt")).unwrap(), b"{ not json");
         assert_eq!(file(&path)["roles"]["chatId"], "assistant");
         assert!(opened(&path).is_assistant(&chat("assistant", None), Vec::new));
     }
@@ -1045,7 +1105,7 @@ mod tests {
     #[test]
     fn handoff_completes_while_store_load_failed() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         std::fs::write(&path, b"{ not json").unwrap();
         let store = opened(&path);
         let from = chat("from", None);
@@ -1059,7 +1119,7 @@ mod tests {
     #[test]
     fn reenable_restores_parked_designation() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = opened(&path);
         let first = chat("first", None);
         store.set(&first).unwrap();
@@ -1081,7 +1141,7 @@ mod tests {
     #[test]
     fn handoff_keeps_mast_manager_designation() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = opened(&path);
         let a = chat("a", None);
         store.set(&a).unwrap();
@@ -1117,7 +1177,7 @@ mod tests {
     #[test]
     fn mast_manager_transfer_loses_to_user_change() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = opened(&path);
         let a = chat("a", None);
         store.set(&a).unwrap();
@@ -1146,7 +1206,7 @@ mod tests {
     #[test]
     fn start_recovery_respects_intervening_clear() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = opened(&path);
         store.set_enabled(true).unwrap();
         let StartPlan::Create(chat_id) = store.begin_start("key", "dev", &[]).unwrap() else { panic!() };
@@ -1166,7 +1226,7 @@ mod tests {
     #[test]
     fn start_journal_reconciled_at_startup() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = opened(&path);
         store.set_enabled(true).unwrap();
         let StartPlan::Create(chat_id) = store.begin_start("key", "dev", &[]).unwrap() else { panic!() };
@@ -1188,7 +1248,7 @@ mod tests {
     #[test]
     fn start_refused_when_designated_or_disabled() {
         let dir = tempfile::tempdir().unwrap();
-        let store = opened(&dir.path().join("personal-assistant.json"));
+        let store = opened(&dir.path().join("mast-manager.json"));
         let live = chat("live", None);
         store.set(&live).unwrap();
         assert_eq!(store.begin_start("k", "dev", std::slice::from_ref(&live)), Err(StartRefusal::AlreadyDesignated));
@@ -1199,7 +1259,7 @@ mod tests {
     #[test]
     fn start_refused_until_enabled() {
         let dir = tempfile::tempdir().unwrap();
-        let store = opened(&dir.path().join("personal-assistant.json"));
+        let store = opened(&dir.path().join("mast-manager.json"));
         assert_eq!(store.begin_start("k", "dev", &[]), Err(StartRefusal::NotEnabled));
         store.set_enabled(true).unwrap();
         assert!(matches!(store.begin_start("k", "dev", &[]), Ok(StartPlan::Create(_))));
@@ -1210,7 +1270,7 @@ mod tests {
     #[test]
     fn new_key_start_after_failed_create_not_blocked() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = opened(&path);
         store.set_enabled(true).unwrap();
         // The create fails: no finish_start.
@@ -1234,7 +1294,7 @@ mod tests {
     #[test]
     fn same_key_retry_after_user_change_is_superseded() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = opened(&path);
         store.set_enabled(true).unwrap();
         let StartPlan::Create(chat_id) = store.begin_start("k", "dev", &[]).unwrap() else { panic!() };
@@ -1264,7 +1324,7 @@ mod tests {
     #[test]
     fn same_key_start_after_archive_reports_error() {
         let dir = tempfile::tempdir().unwrap();
-        let store = opened(&dir.path().join("personal-assistant.json"));
+        let store = opened(&dir.path().join("mast-manager.json"));
         store.set_enabled(true).unwrap();
         let StartPlan::Create(chat_id) = store.begin_start("k", "dev", &[]).unwrap() else { panic!() };
         store.finish_start("k", &chat(&chat_id, None)).unwrap();
@@ -1285,11 +1345,11 @@ mod tests {
     fn failed_write_after_backup_keeps_load_failed() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         std::fs::write(&path, b"{ not json").unwrap();
         // The backup overwrites an existing file; the write needs a new
         // file in the directory, which a read-only directory refuses.
-        std::fs::write(dir.path().join("personal-assistant.json.corrupt"), b"").unwrap();
+        std::fs::write(dir.path().join("mast-manager.json.corrupt"), b"").unwrap();
         let store = opened(&path);
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
         let set = store.set(&chat("c", None));
@@ -1298,7 +1358,7 @@ mod tests {
             // Running as root: permissions do not apply.
             return;
         }
-        assert_eq!(std::fs::read(dir.path().join("personal-assistant.json.corrupt")).unwrap(), b"{ not json");
+        assert_eq!(std::fs::read(dir.path().join("mast-manager.json.corrupt")).unwrap(), b"{ not json");
         assert!(lock(&store.state).store.load_failed(), "the guard is back");
         assert!(!store.is_enabled());
         store.transfer_for_hand_off(&chat("a", None), "b", &[], None).unwrap();
@@ -1310,7 +1370,7 @@ mod tests {
     #[test]
     fn user_changes_drop_pending_start() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = opened(&path);
         store.set_enabled(true).unwrap();
         store.begin_start("k1", "dev", &[]).unwrap();
@@ -1328,7 +1388,7 @@ mod tests {
     #[test]
     fn failed_user_save_grants_no_authority() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = opened(&path);
         // A directory where the file goes: every save fails.
         std::fs::create_dir(&path).unwrap();
@@ -1368,7 +1428,7 @@ mod tests {
     #[test]
     fn start_replaces_archived_designation_by_generation_cas() {
         let dir = tempfile::tempdir().unwrap();
-        let store = opened(&dir.path().join("personal-assistant.json"));
+        let store = opened(&dir.path().join("mast-manager.json"));
         store.set(&chat("gone", None)).unwrap();
         let chats = [archived("gone")];
         let StartPlan::Create(chat_id) = store.begin_start("k", "dev", &chats).unwrap() else { panic!() };
@@ -1388,7 +1448,7 @@ mod tests {
     #[test]
     fn set_and_clear_follow_the_switch() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal-assistant.json");
+        let path = dir.path().join("mast-manager.json");
         let store = opened(&path);
         store.set(&chat("a", None)).unwrap();
         store.set_enabled(false).unwrap();

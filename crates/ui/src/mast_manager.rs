@@ -198,7 +198,7 @@ impl AppState {
 
     pub(crate) fn refresh_mast_manager(&mut self, cx: &mut Context<Self>) {
         self.call_mast_manager(
-            methods::GET_PERSONAL_ASSISTANT,
+            methods::GET_MAST_MANAGER,
             serde_json::json!({}),
             cx,
         );
@@ -219,7 +219,7 @@ impl AppState {
         ));
         cx.notify();
         self.call_mast_manager(
-            methods::SET_PERSONAL_ASSISTANT,
+            methods::SET_MAST_MANAGER,
             serde_json::json!({ "chatId": chat_id }),
             cx,
         );
@@ -254,7 +254,7 @@ impl AppState {
         self.mast_manager.assistant = None;
         cx.notify();
         self.call_mast_manager(
-            methods::CLEAR_PERSONAL_ASSISTANT,
+            methods::CLEAR_MAST_MANAGER,
             serde_json::json!({}),
             cx,
         );
@@ -285,7 +285,7 @@ impl AppState {
                         }
                     }
                     // A refused set or clear: re-read so the sidebar matches the engine.
-                    Err(_) if method != methods::GET_PERSONAL_ASSISTANT => {
+                    Err(_) if method != methods::GET_MAST_MANAGER => {
                         state.refresh_mast_manager(cx);
                     }
                     Err(_) => {}

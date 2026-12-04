@@ -201,23 +201,20 @@ fn set_chat_link_params_parse_the_documented_wire_shape() {
 }
 
 /// F17: the Mast Manager is the user's to set, clear, switch and start.
-/// None of its RPCs (or their `*MastManagerDesignation` aliases) is relay-forwarded,
-/// and none of the mutating ones is in the `mast_manage` catalog the Manager
-/// itself can call. The read-only `GetPersonalAssistant` stays listed.
+/// None of its RPCs is relay-forwarded, and none of the mutating ones is in
+/// the `mast_manage` catalog the Manager itself can call. The read-only
+/// `GetMastManager` is listed.
 #[test]
 fn mast_manager_rpcs_not_agent_callable() {
     let catalog = mast_proto::mast_management::operations();
-    for method in [methods::GET_MAST_MANAGER, methods::GET_PERSONAL_ASSISTANT] {
-        assert!(!forwardable(method), "{method} is forwardable");
-    }
-    assert!(catalog.get(methods::GET_PERSONAL_ASSISTANT).is_some());
+    assert!(!forwardable(methods::GET_MAST_MANAGER));
+    assert!(catalog.get(methods::GET_MAST_MANAGER).is_some());
+    assert!(!catalog.to_string().contains("PersonalAssistant"));
     for method in [
         methods::SET_MAST_MANAGER,
         methods::CLEAR_MAST_MANAGER,
         methods::SET_MAST_MANAGER_ENABLED,
         methods::START_MAST_MANAGER,
-        methods::SET_PERSONAL_ASSISTANT,
-        methods::CLEAR_PERSONAL_ASSISTANT,
     ] {
         assert!(!forwardable(method), "{method} is forwardable");
         assert!(catalog.get(method).is_none(), "{method} is in the mast_manage catalog");

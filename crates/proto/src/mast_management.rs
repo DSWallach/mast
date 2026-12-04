@@ -86,7 +86,7 @@ pub fn operations() -> Value {
         "LinearMyIssues": {"section":"Linear", "params":{}},
         "LinearMyProjects": {"section":"Linear", "params":{}},
         "LinearProjectIssues": {"section":"Linear", "params":{"projectId":"PROJECT"}},
-        "GetPersonalAssistant": {"section":"personal assistant", "params":{}},
+        "GetMastManager": {"section":"Mast Manager", "params":{}},
         "ListAgentAccounts": {"section":"agent accounts", "params":{}},
     }).as_object().unwrap().clone());
     catalog.as_object_mut().unwrap().extend(json!({

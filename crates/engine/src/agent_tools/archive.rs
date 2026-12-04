@@ -413,7 +413,7 @@ impl AgentToolsService {
         let mut reason = String::new();
         let admin = context.admin_space.as_deref() == Some(context.grant.space_id.as_str());
         if args.archived && context.mast_manager && !child {
-            reason = "personal assistant".to_owned();
+            reason = "Mast Manager".to_owned();
         } else if args.archived && admin && !child {
             reason = "admin chat".to_owned();
         } else if args.archived && !child {

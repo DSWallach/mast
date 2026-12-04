@@ -13,6 +13,12 @@ pub const REJECTED_MESSAGE_ID_ERROR: &str =
 /// builds may share a semver with upstream while exposing a different RPC and
 /// document surface.
 pub mod capabilities {
+    /// The host reads the Mast Manager's relay envelope ("the user's Mast
+    /// Manager chat", 0.3.24). The Mast Manager does not message a chat on
+    /// a peer without it, or start one there with a prompt: it is told to
+    /// have the user update that device. (Kept first, away from the list's
+    /// busy tail.)
+    pub const MAST_MANAGER_ENVELOPE_V1: &str = "mast-manager-envelope-v1";
     pub const MESSAGE_QUEUE_V1: &str = "message-queue-v1";
     pub const MESSAGE_QUEUE_ACTIONS_V1: &str = "message-queue-actions-v1";
     pub const MESSAGE_QUEUE_ATTACHMENTS_V1: &str = "message-queue-attachments-v1";
@@ -210,6 +216,7 @@ pub mod capabilities {
     }
 
     pub const CURRENT: &[&str] = &[
+        MAST_MANAGER_ENVELOPE_V1,
         MESSAGE_QUEUE_V1,
         MESSAGE_QUEUE_ACTIONS_V1,
         MESSAGE_QUEUE_ATTACHMENTS_V1,

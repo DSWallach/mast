@@ -109,8 +109,8 @@ pub mod methods {
     /// Remove one `permissions.allow` rule by `{rule}`; replies the new view.
     pub const REMOVE_PERMISSION_RULE: &str = "RemovePermissionRule";
     /// This device's Mast Manager chat and whether it is turned on. No
-    /// params; replies `MastManagerReply`. IPC-only, never forwarded,
-    /// and not in the `mast_manage` catalog.
+    /// params; replies `MastManagerReply`. IPC-only and never forwarded;
+    /// the only one of these RPCs the `mast_manage` catalog lists.
     pub const GET_MAST_MANAGER: &str = "GetMastManager";
     /// Make a chat this device's Mast Manager (replacing any other, and
     /// turning it on): a chat in a Space, or a chat with no Space on this
@@ -129,12 +129,6 @@ pub mod methods {
     /// Refused while turned off, or while the designation has an unarchived
     /// chat. IPC-only.
     pub const START_MAST_MANAGER: &str = "StartMastManager";
-    /// Alias of [`GET_MAST_MANAGER`] for older clients.
-    pub const GET_PERSONAL_ASSISTANT: &str = "GetPersonalAssistant";
-    /// Alias of [`SET_MAST_MANAGER`] for older clients.
-    pub const SET_PERSONAL_ASSISTANT: &str = "SetPersonalAssistant";
-    /// Alias of [`CLEAR_MAST_MANAGER`] for older clients.
-    pub const CLEAR_PERSONAL_ASSISTANT: &str = "ClearPersonalAssistant";
     /// Admin audit turns, newest last. Params `AdminAuditListParams`; replies
     /// `AdminAuditTurn[]`. IPC-only.
     pub const ADMIN_AUDIT_LIST: &str = "AdminAuditList";

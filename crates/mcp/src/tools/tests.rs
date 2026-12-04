@@ -1841,7 +1841,7 @@ async fn the_mast_manager_reaches_and_changes_chats_in_every_space() {
     let projects = assistant.call("list_projects", json!({})).await.unwrap();
     assert_eq!(projects["projects"].as_array().unwrap().len(), 2);
     let me = assistant.call("whoami", json!({})).await.unwrap();
-    assert_eq!(me["personalAssistant"], json!(true));
+    assert_eq!(me["mastManager"]["designated"], json!(true));
 }
 
 #[tokio::test]
@@ -3299,15 +3299,15 @@ async fn whoami_reports_the_engine_authenticated_origin() {
     assert_eq!(me["authenticated"], false);
 }
 
-/// F18: whoami keeps `personalAssistant` and adds `mastManager`.
+/// F18: whoami reports `mastManager`; the pre-0.3.24 `personalAssistant`
+/// field is gone.
 #[tokio::test]
 async fn whoami_reports_mast_manager() {
     let world = Arc::new(World::default());
     let me = tools(world.clone(), Some(ASSISTANT_TOKEN)).call("whoami", json!({})).await.unwrap();
-    assert_eq!(me["personalAssistant"], true);
+    assert!(me.get("personalAssistant").is_none());
     assert_eq!(me["mastManager"], json!({ "enabled": true, "designated": true }));
     let me = tools(world.clone(), Some(BETA_TOKEN)).call("whoami", json!({})).await.unwrap();
-    assert_eq!(me["personalAssistant"], false);
     assert_eq!(me["mastManager"], json!({ "enabled": false, "designated": false }));
     let me = tools(world, None).call("whoami", json!({})).await.unwrap();
     assert_eq!(me["mastManager"], Value::Null);
