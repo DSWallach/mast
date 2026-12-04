@@ -756,60 +756,62 @@ async fn a_space_worker_default_reaches_manager_and_lead_started_workers_through
     rig.core.shutdown().await;
 }
 
-/// A Lead's sub-Lead and its verifier launch on their own role defaults: the
-/// Lead's and the Verifier's, never the Worker's or the Reviewer's. The
-/// project sets all four apart, so any mix-up shows.
+/// A Lead, verifier or reviewer child launches on its own role's defaults,
+/// never on the Worker's, whoever starts it. The project sets all four roles
+/// apart, so any mix-up shows. A Lead cannot start a sub-Lead (only the
+/// project's Manager starts Leads), so the Lead case runs from the Manager.
 #[tokio::test]
-async fn a_lead_started_sub_lead_and_verifier_take_their_own_role_defaults() {
+async fn a_lead_verifier_and_reviewer_child_take_their_own_role_defaults() {
     use mast_proto::ReasoningLevel::{High, Low, Max, Medium};
     let rig = rig().await;
-    let (_lease, token) = lead_in_project(&rig).await;
-    set_default(
-        &rig, "p-worker", Some("proj"), "worker",
-        json!({"model": model_value("claude-haiku-5-5"), "effort": {"value": "medium"}, "contextWindow": {"value": 500_000}}),
-    )
-    .await;
-    set_default(
-        &rig, "p-reviewer", Some("proj"), "reviewer",
-        json!({"model": model_value("claude-haiku-5-5"), "effort": {"value": "low"}, "contextWindow": {"value": 500_000}}),
-    )
-    .await;
-    set_default(
-        &rig, "p-lead", Some("proj"), "lead",
-        json!({"model": model_value("claude-opus-5-5"), "effort": {"value": "high"}, "contextWindow": {"value": 200_000}}),
-    )
-    .await;
-    set_default(
-        &rig, "p-verifier", Some("proj"), "verifier",
-        json!({"model": model_value("claude-sonnet-5-5"), "effort": {"value": "max"}, "contextWindow": {"value": 200_000}}),
-    )
-    .await;
-    let triple = |c: &mast_proto::ChatConfig| (c.harness, c.model.clone(), c.reasoning, window_of(c).map(str::to_owned));
+    let (_lead_lease, lead) = lead_in_project(&rig).await;
+    let (_manager_lease, manager) = manager_on_project(&rig).await;
+    create_child_item(&rig, "second-lead", "proj").await;
+    for (key, role, model, effort, window) in [
+        ("p-worker", "worker", "claude-haiku-5-5", "medium", 500_000),
+        ("p-reviewer", "reviewer", "claude-haiku-5-5", "low", 500_000),
+        ("p-lead", "lead", "claude-opus-5-5", "high", 200_000),
+        ("p-verifier", "verifier", "claude-sonnet-5-5", "max", 200_000),
+    ] {
+        set_default(
+            &rig, key, Some("proj"), role,
+            json!({"model": model_value(model), "effort": {"value": effort}, "contextWindow": {"value": window}}),
+        )
+        .await;
+    }
+    let shape = |c: &mast_proto::ChatConfig| (c.harness, c.model.clone(), c.reasoning, window_of(c).map(str::to_owned));
+    let expect = |model: &str, effort, window: &str| (HarnessId::ClaudeCode, Some(model.to_owned()), Some(effort), Some(window.to_owned()));
+    let worker = expect("claude-haiku-5-5", Medium, "500k");
+    let reviewer = expect("claude-haiku-5-5", Low, "500k");
+    let verifier = expect("claude-sonnet-5-5", Max, "200k");
 
-    let mut sub_lead = mcp_launch("sub-lead", None, None, None);
+    // The Manager starts a Lead: the Lead default, not the Worker's.
+    let mut second = mcp_launch("m-lead", None, None, None);
+    second["workItemId"] = json!(item_id("second-lead"));
+    second["standingRole"] = json!("lead");
+    assert_eq!(shape(&lead_launch(&rig, &manager, second).await), expect("claude-opus-5-5", High, "200k"), "a Manager-started Lead");
+
+    for (who, token) in [("manager", &manager), ("lead", &lead)] {
+        let child = |key: &str, role: Option<&str>| {
+            let mut args = mcp_launch(&format!("{who}-{key}"), None, None, None);
+            if let Some(role) = role {
+                args["launchRole"] = json!(role);
+            }
+            args
+        };
+        assert_eq!(shape(&lead_launch(&rig, token, child("verifier", Some("verifier"))).await), verifier, "{who}: a verifier");
+        assert_eq!(shape(&lead_launch(&rig, token, child("reviewer", Some("reviewer"))).await), reviewer, "{who}: a reviewer");
+        assert_eq!(shape(&lead_launch(&rig, token, child("worker", None)).await), worker, "{who}: a worker");
+    }
+
+    // A Lead asking for a sub-Lead is refused before any default applies.
+    let mut sub_lead = mcp_launch("lead-sub-lead", None, None, None);
     sub_lead["standingRole"] = json!("lead");
-    assert_eq!(
-        triple(&lead_launch(&rig, &token, sub_lead).await),
-        (HarnessId::ClaudeCode, Some("claude-opus-5-5".into()), Some(High), Some("200k".into())),
-        "a sub-Lead takes the Lead default"
-    );
-    let mut verifier = mcp_launch("verifier", None, None, None);
-    verifier["launchRole"] = json!("verifier");
-    assert_eq!(
-        triple(&lead_launch(&rig, &token, verifier).await),
-        (HarnessId::ClaudeCode, Some("claude-sonnet-5-5".into()), Some(Max), Some("200k".into())),
-        "a verifier takes the Verifier default"
-    );
-    // The roles it must not take still apply where they belong.
-    let mut reviewer = mcp_launch("reviewer", None, None, None);
-    reviewer["launchRole"] = json!("reviewer");
-    assert_eq!(
-        triple(&lead_launch(&rig, &token, reviewer).await),
-        (HarnessId::ClaudeCode, Some("claude-haiku-5-5".into()), Some(Low), Some("500k".into()))
-    );
-    assert_eq!(
-        triple(&lead_launch(&rig, &token, mcp_launch("worker", None, None, None)).await),
-        (HarnessId::ClaudeCode, Some("claude-haiku-5-5".into()), Some(Medium), Some("500k".into()))
-    );
+    let refused = rig
+        .client
+        .call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({"token": lead, "tool": "chat_launch_child_for_item", "arguments": sub_lead}))
+        .await
+        .unwrap_err();
+    assert!(format!("{refused:?}").contains("must be started by the project's Manager"), "{refused:?}");
     rig.core.shutdown().await;
 }
