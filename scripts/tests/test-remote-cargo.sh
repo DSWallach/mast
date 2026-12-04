@@ -80,6 +80,7 @@ clean)
     git clean -fdq; echo "test result: ok. 1 passed" ;;
 +nightly) [ "$2 $3" = "--locked clean" ] && echo "CLEANED=$CARGO_TARGET_DIR" && rm -rf "$CARGO_TARGET_DIR" ;;
 rmlink) rm -f "$CARGO_TARGET_DIR"; echo "test result: ok. 1 passed" ;;
+pause) sleep "$2"; echo "test result: ok. 1 passed" ;;
 sccache) echo "SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE-unset}" ;;
 untracked) echo new > made-by-the-job; echo "test result: ok. 1 passed" ;;
 movehead) git update-ref -m "by hand" --no-deref HEAD "$2"; git update-ref -m "by hand" --no-deref HEAD "$3"; echo "test result: ok. 1 passed" ;;
@@ -484,7 +485,7 @@ prune_case 100 0 ""
 check "an admitted job for the job-end prune" 0 "started" -- $A $W/mast-wt-build-c c $tag-je1 -- cargo ok
 check "it finishes" 0 "exit 0" -- rc wait h $tag-je1 20s
 i=0; while ! grep -q -- "--job-end $tag-je1" "$FAKE_PRUNE_CALLS" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
-case $(calls) in (*"--slot c --job-end $tag-je1"*) pass "the job-end prune runs for slot c and that job" ;;
+case $(calls) in (*"--slot c --job-end $tag-je1 --dir-lock $REMOTE_CARGO_DIR_LOCK_PREFIX"*) pass "the job-end prune runs for slot c and that job, with its checkout dir lock" ;;
 (*) fail "job-end prune arguments: $(calls)" ;; esac
 rm -f "$FAKE_PRUNE_CALLS"
 check "a plain job" 0 "started" -- rc start h "$tmp/wt" $tag $tag-je2 -- cargo ok
@@ -535,13 +536,16 @@ real_target() { # real_target <slot>: a target with debug/ (and its incremental/
     ln -s "$tmp/pvol/mast-target-$1" "$W/mast-target-$1"
 }
 real_target c
-check "an admitted job with the real job-end prune" 0 "started" -- $A $W/mast-wt-build-c c $tag-rp1 -- cargo ok
+# (A job of a second: the launcher keeps the checkout dir lock until it sees the runner start, and a
+# job-end prune that finds it held skips.)
+check "an admitted job with the real job-end prune" 0 "started" -- $A $W/mast-wt-build-c c $tag-rp1 -- cargo pause 1
 check "it finishes" 0 "exit 0" -- rc wait h $tag-rp1 20s
 # The log is written last, after the deletion outside the lock: wait for it.
 i=0; while ! grep -q "job-end $tag-rp1.*: free" "$tmp/pvol/prune.log" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
-[ ! -e "$tmp/pvol/mast-target-c/debug/incremental" ] && [ -e "$tmp/pvol/mast-target-c/debug/deps/liba-0123456789abcdef.rlib" ] \
+# (debug/ itself goes too when the test volume is below the 25 GiB critical level.)
+[ ! -e "$tmp/pvol/mast-target-c/debug/incremental" ] \
     && [ -e "$tmp/pvol/mast-target-c/ui-flow/shot.png" ] && [ -L "$W/mast-target-c" ] \
-    && pass "the job-end prune deleted the slot's incremental cache and kept debug/ and ui-flow" \
+    && pass "the job-end prune deleted the slot's incremental cache and kept ui-flow and the link" \
     || fail "job-end prune: $(ls -R "$tmp/pvol/mast-target-c" 2>&1 | head -20); log: $(cat "$tmp/pvol/prune.log" 2>&1)"
 grep -q "\[job-end $tag-rp1\] slot c: deleted debug/incremental/" "$tmp/pvol/prune.log" && pass "the job-end prune is in the prune log" || fail "no job-end line in the prune log: $(cat "$tmp/pvol/prune.log")"
 real_target a

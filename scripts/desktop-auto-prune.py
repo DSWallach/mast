@@ -29,13 +29,20 @@ so a slot listed for both is handled once. A slot is skipped, and left untouched
   - Cargo's own .cargo-lock/.cargo-build-lock in a profile it would delete is held.
 The process scan runs again after Cargo's locks are taken, right before the rename, so a cargo that
 started (and is now waiting on .cargo-lock) during the checks is seen and the slot skipped.
-Only build output is deleted: debug/, the incremental/ cache of other profiles, and whole profile
-dirs (a dir with .fingerprint/ or .cargo-lock) untouched for --stale-profile-hours. Never source,
-worktrees, .git, ui-flow/ui-preview output, or anything outside the mast-target-<slot> dirs. One
-directory at a time (incremental caches first, then stale profiles, then debug/), with the locks
-held and the checks passed, it is renamed to .auto-prune-trash-* inside the same target (instant),
-the locks are released, then the trash is deleted, so a start waiting on the slot lock (10 s) is not
-held up. Sizes for --dry-run are measured after the locks are released. An OSError in one slot is
+Only build output is deleted: incremental/ caches, whole profile dirs (a dir with .fingerprint/ or
+.cargo-lock) untouched for --stale-profile-hours, stale build units, and debug/. Never source,
+worktrees, .git, ui-flow/ui-preview output, or anything outside the mast-target-<slot> dirs. A build
+unit is one Cargo compile: build/<package>/<hash>/ in Cargo's build-dir layout, or the <name>-<hash>
+entries in deps/, build/, .fingerprint/ and examples/ in the older one. The sweep (cargo-sweep
+style) takes, per package, every unit beyond the --sweep-keep (4) newest that was not used since the
+job started (job end) or the quiet window began (timer), and any unit unused for --sweep-days (3).
+Use is the newest mtime of the unit and its direct children and the mtime and atime of its
+fingerprint files (relatime: a day precise). One step at a time (incremental caches first, then
+stale profiles, then the sweep of a profile, then debug/), with the locks held and the checks
+passed, the output is renamed into .auto-prune-trash-* inside the same target (instant; a sweep
+restores the times of the dirs its units left, so it does not read as build activity), the locks
+are released, then the trash is deleted, so a start waiting on the slot lock (10 s) is not held up.
+The prune log line for each step gives the GiB it freed. Sizes for --dry-run are measured after the locks are released. An OSError in one slot is
 logged and the run moves on to the next slot.
 After each delete the filesystem is synced (sync -f) before free space is measured again, because
 btrfs (/home) only returns freed extents at its next commit.
@@ -45,16 +52,24 @@ into the bare mount point), refuses the /mnt pass, still runs the /home pass, an
 therefore does not require the /mnt mount.
 
 Single-slot passes, for remote-cargo.sh (no run lock, so they never wait on or block the timer):
-  --slot <s> --job-end <name>: right after job <name>'s exit marker. When the slot's volume is under
-    its trigger, delete the slot's incremental caches and stale profiles (never debug/) toward the
-    volume's goal. It takes the slot lock itself without waiting, skips a slot that moved on to another
-    job, and does not count output written before the job's exit marker as recent.
+  --slot <s> --job-end <name> [--dir-lock <file>]: right after job <name>'s exit marker. When the
+    slot's volume is under its trigger, delete the slot's incremental caches, stale profiles and the
+    build units the sweep takes toward the volume's goal, and debug/ only below --critical-free-gib.
+    It takes the slot lock and then remote-cargo's checkout dir lock itself without waiting, skips a
+    slot that moved on to another job, and does not count output written before the job's exit
+    marker as recent.
   --slot <s> --admit --goal-kib <n> --floor-kib <n>: while a start holds the slot and dir locks (it
-    found the slot idle under them), so no slot lock and no quiet window. Delete incremental caches and
-    stale profiles until <goal> KiB are free, and debug/ only while less than <floor> KiB are free.
+    found the slot idle under them), so no slot lock and no quiet window. Delete incremental caches,
+    stale profiles and swept units until <goal> KiB are free, and debug/ only while less than <floor>
+    KiB are free.
   Every other check above still applies. These passes log to the same file, tagged, and only when
   they act.
-A slot whose target resolves to the other volume (d and e in the /mnt pass) is noted, not skipped.
+A slot whose target resolves to the other volume (d and e in the /mnt pass) is logged as "not on
+this filesystem", not as a skip.
+
+sccache: every timer run and every job-end pass trims the sccache dir all slots' servers share
+(--sccache-dir; SCCACHE_DIR, dir in ~/.config/sccache/config, or ~/.cache/sccache) to --sccache-cap
+(SCCACHE_CACHE_SIZE, else 20G), oldest mtime first, whatever the free space; see trim_sccache.
 
 Install on the desktop (from the laptop, through `ssh -o BatchMode=yes desktop` only): copy this file
 and prune-cargo-target.py to ~/.local/libexec/mast/, the two units in scripts/systemd/ to
@@ -66,6 +81,7 @@ import fcntl
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -92,7 +108,10 @@ def log_path():
 LOG_MAX_BYTES = 256 * 1024
 TRASH = ".auto-prune-trash-"
 PROFILE_MARKERS = (".fingerprint", ".cargo-lock")
-CARGO_LOCKS = (".cargo-lock", ".cargo-build-lock")
+CARGO_LOCKS = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
+UNIT_HASH = re.compile(r"-([0-9a-f]{16})(?:\.[A-Za-z0-9_.]+)?$")
+HEX16 = re.compile(r"[0-9a-f]{16}")
+SCCACHE_QUIET_SECONDS = 600
 
 
 def _load_prune():
@@ -136,10 +155,10 @@ def gib(kib):
     return f"{kib / GIB_KIB:.1f}G"
 
 
-def du_kib(path):
-    run = subprocess.run(["du", "-sk", "--", str(path)], capture_output=True, text=True)
+def du_kib(*paths):
+    run = subprocess.run(["du", "-skc", "--", *map(str, paths)], capture_output=True, text=True)
     try:
-        return int(run.stdout.split()[0])
+        return int(run.stdout.splitlines()[-1].split()[0])
     except (IndexError, ValueError):
         return 0
 
@@ -254,23 +273,96 @@ def profiles(target):
                   and any((child / marker).exists() for marker in PROFILE_MARKERS))
 
 
-def plan_slot(target, now, stale_seconds):
-    """The build output dirs to delete in this target, cheapest to lose first: (path, profile dir
-    whose Cargo locks must be held while it goes, kind), kind being incremental, stale or debug."""
-    incremental, stale, debug = [], [], []
+def unit_activity(paths):
+    """Newest sign of use of one build unit: the mtime of its entries and of their direct children,
+    and the mtime and atime of its fingerprint files (Cargo reads those on every build that uses the
+    unit; under relatime the atime is at worst a day old). Directory atimes are left out: du and the
+    timer's own scans set them."""
+    newest = 0.0
+    for path in paths:
+        try:
+            newest = max(newest, path.lstat().st_mtime)
+            if not path.is_dir() or path.is_symlink():
+                continue
+            fingerprint = path if path.parent.name == ".fingerprint" else path / "fingerprint"
+            for child in os.scandir(path):
+                newest = max(newest, child.stat(follow_symlinks=False).st_mtime)
+            if fingerprint.is_dir():
+                for child in os.scandir(fingerprint):
+                    info = child.stat(follow_symlinks=False)
+                    newest = max(newest, info.st_mtime, info.st_atime if child.is_file() else 0)
+        except FileNotFoundError:
+            pass
+    return newest
+
+
+def build_units(profile):
+    """The build units of one profile, {key: (package, [paths])}. Cargo's build-dir layout (1.100)
+    keeps each unit in build/<package>/<16-hex hash>/; the older layout spreads one over deps/,
+    build/, .fingerprint/ and examples/ entries named <name>-<hash>, grouped here by hash."""
+    units = {}
+    for sub in ("build", ".fingerprint", "deps", "examples"):
+        try:
+            entries = list(os.scandir(profile / sub))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            match = UNIT_HASH.search(entry.name)
+            if match:
+                key, name = match.group(1), entry.name[:match.start()]
+                package, paths = units.get(key, (None, []))
+                paths.append(Path(entry.path))
+                if sub == ".fingerprint" or package is None:
+                    package = name if sub == ".fingerprint" else name.removeprefix("lib")
+                units[key] = (package, paths)
+            elif sub == "build" and entry.is_dir(follow_symlinks=False):
+                for unit in os.scandir(entry.path):
+                    if HEX16.fullmatch(unit.name) and unit.is_dir(follow_symlinks=False):
+                        units[f"{entry.name}/{unit.name}"] = (entry.name, [Path(unit.path)])
+    return units
+
+
+def sweep_plan(profile, now, since, args):
+    """The build units in a profile to sweep, cargo-sweep style: a unit goes when it has not been
+    used for --sweep-days, or when its package has more than --sweep-keep newer units and it was not
+    used since `since` (the finished job's start at job end; the quiet window's start otherwise).
+    Old hashes from earlier commits and feature sets pile up there (206 builds of one crate in a
+    day on the desktop); a swept unit that is needed again is rebuilt."""
+    by_package = {}
+    for package, paths in build_units(profile).values():
+        by_package.setdefault(package, []).append((unit_activity(paths), paths))
+    doomed = []
+    for units in by_package.values():
+        units.sort(key=lambda unit: unit[0], reverse=True)
+        for rank, (activity, paths) in enumerate(units):
+            if now - activity > args.sweep_days * 86400 or (rank >= args.sweep_keep and activity < since):
+                doomed.extend(paths)
+    return doomed
+
+
+def plan_slot(target, now, stale_seconds, since=None, args=None):
+    """The build output to delete in this target, cheapest to lose first: (path, profile dir whose
+    Cargo locks must be held while it goes, kind, swept units), kind being incremental, stale, sweep
+    or debug. A sweep item (only with `since` and `args`) carries the profile's stale build units."""
+    incremental, stale, sweep, debug = [], [], [], []
     for profile in profiles(target):
+        if profile.name != "debug" and now - profile_activity(profile) > stale_seconds:
+            stale.append((profile, profile, "stale", None))
+            continue
+        if (profile / "incremental").is_dir():
+            incremental.append((profile / "incremental", profile, "incremental", None))
+        if args is not None:
+            units = sweep_plan(profile, now, since, args)
+            if units:
+                sweep.append((profile, profile, "sweep", units))
         if profile.name == "debug":
-            if (profile / "incremental").is_dir():
-                incremental.append((profile / "incremental", profile, "incremental"))
-            debug.append((profile, profile, "debug"))
-        elif now - profile_activity(profile) > stale_seconds:
-            stale.append((profile, profile, "stale"))
-        elif (profile / "incremental").is_dir():
-            incremental.append((profile / "incremental", profile, "incremental"))
+            debug.append((profile, profile, "debug", None))
     if not debug and (target / "debug").is_dir():
         # A debug dir without Cargo markers (a half-deleted one) is still build output.
-        debug.append((target / "debug", None, "debug"))
-    return incremental + stale + debug
+        debug.append((target / "debug", None, "debug", None))
+    return incremental + stale + sweep + debug
 
 
 def resolve_slot(slot, root):
@@ -303,15 +395,17 @@ def quiet_minutes(free, args):
 class Mode:
     """How a pass treats one slot. The timer pass (the default) takes the slot lock itself, waits
     out the quiet window and may delete any build output. A job-end pass (remote-cargo's runner,
-    right after its job's exit marker) also takes the slot lock itself, does not count output its
-    own finished job wrote as recent, and deletes only incremental caches and stale profiles. An
-    admission pass runs while remote-cargo's start holds the slot lock and the checkout dir lock
-    (it measured the slot idle under them), so it neither takes the slot lock nor waits out the
-    quiet window; it deletes incremental caches and stale profiles, and debug/ only while the
-    volume is below the admission floor."""
+    right after its job's exit marker) also takes the slot lock and the checkout dir lock itself,
+    does not count output its own finished job wrote as recent, sweeps units that job did not use,
+    and deletes debug/ only below the critical level. An admission pass runs while remote-cargo's
+    start holds the slot lock and the checkout dir lock (it measured the slot idle under them), so
+    it takes neither and does not wait out the quiet window; it deletes debug/ only while the volume
+    is below the admission floor."""
 
-    def __init__(self, held=False, job=None, kinds=("incremental", "stale", "debug"), floor_kib=None):
+    def __init__(self, held=False, job=None, kinds=("incremental", "stale", "sweep", "debug"),
+                 floor_kib=None, dir_lock=None):
         self.held, self.job, self.kinds, self.floor_kib = held, job, kinds, floor_kib
+        self.dir_lock = dir_lock
 
     def allows(self, kind, free):
         if kind == "debug" and self.floor_kib is not None:
@@ -320,6 +414,14 @@ class Mode:
 
 
 TIMER = Mode()
+
+
+def job_start(job):
+    """When remote-cargo's runner for job started: it writes <job>.pid first thing."""
+    try:
+        return (JOB_DIR / f"{job}.pid").stat().st_mtime
+    except FileNotFoundError:
+        return None
 
 
 def job_end_activity_ok(job, activity):
@@ -345,6 +447,12 @@ def claim_next(slot, target, root, args, log, name, mode=TIMER):
                 log(f"skip {name}: remote-cargo slot lock {SLOT_PREFIX}{slot}.lock is held")
                 return None
             held.append(lock)
+        if mode.dir_lock:
+            dir_lock = try_lock(mode.dir_lock, create=True)
+            if dir_lock is None:
+                log(f"skip {name}: the checkout dir lock {mode.dir_lock} is held")
+                return None
+            held.append(dir_lock)
         other = try_lock(str(HOME / "Work" / f"mast-slot-{slot}.lock"), create=False)
         if other is None:
             log(f"skip {name}: ~/Work/mast-slot-{slot}.lock is held")
@@ -379,11 +487,18 @@ def claim_next(slot, target, root, args, log, name, mode=TIMER):
             log(f"skip {name}: build output modified {int((now - activity) // 60)} min ago"
                 f" (quiet window {quiet:g} min at {gib(free)} free)")
             return None
-        plan = [(path, profile) for path, profile, kind
-                in plan_slot(target, now, args.stale_profile_hours * 3600) if mode.allows(kind, free)]
+        if mode.held:
+            since = now
+        elif mode.job:
+            since = job_start(mode.job) or now - quiet * 60
+        else:
+            since = now - quiet * 60
+        plan = [(path, profile, units) for path, profile, kind, units
+                in plan_slot(target, now, args.stale_profile_hours * 3600, since, args)
+                if mode.allows(kind, free)]
         if not plan or args.dry_run:
             return plan
-        path, profile = plan[0]
+        path, profile, units = plan[0]
         for lock_name in CARGO_LOCKS if profile else ():
             handle = try_lock(str(profile / lock_name), create=False)
             if handle is None:
@@ -398,8 +513,27 @@ def claim_next(slot, target, root, args, log, name, mode=TIMER):
             log(f"skip {name}: in use by {'; '.join(users[:3])}")
             return None
         moved = target / f"{TRASH}{time.strftime('%Y%m%d%H%M%S')}-{path.relative_to(target).as_posix().replace('/', '-')}"
-        os.rename(path, moved)
-        return path, moved
+        if units is None:
+            os.rename(path, moved)
+            return path, moved, None
+        # A sweep: each unit moves into one trash dir, under the same relative path. The dirs they
+        # leave keep their times, so the sweep does not read as build activity (the quiet window).
+        moved = moved.with_name(moved.name + "-sweep")
+        swept, parents = 0, {}
+        for unit in units:
+            if unit.parent not in parents:
+                info = unit.parent.stat()
+                parents[unit.parent] = (info.st_atime_ns, info.st_mtime_ns)
+            dest = moved / unit.relative_to(path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.rename(unit, dest)
+                swept += 1
+            except FileNotFoundError:
+                pass
+        for parent, times in parents.items():
+            os.utime(parent, ns=times)
+        return path, moved, swept
     finally:
         for handle in held:
             handle.close()
@@ -420,15 +554,23 @@ def prune_slot(slot, target, size, goal, root, args, log, mode=TIMER):
         if not claimed or args.dry_run:
             if not claimed and deleted == 0:
                 log(f"skip {name}: no build output to delete")
-            for path, _ in claimed:
-                log(f"{name}: would delete {path.relative_to(target)}/ ({gib(du_kib(path))})")
+            for path, _, units in claimed:
+                if units is None:
+                    log(f"{name}: would delete {path.relative_to(target)}/ ({gib(du_kib(path))})")
+                else:
+                    log(f"{name}: would sweep {len(units)} stale build unit entries from"
+                        f" {path.relative_to(target)}/ ({gib(du_kib(*units))})")
             return deleted
-        path, moved = claimed
+        path, moved, swept = claimed
         before = free_kib(root)
         remove(moved)
         settle(root)
         deleted += 1
-        log(f"{name}: deleted {path.relative_to(target)}/ ({gib(free_kib(root) - before)} freed)")
+        freed = gib(free_kib(root) - before)
+        if swept is None:
+            log(f"{name}: deleted {path.relative_to(target)}/ ({freed} freed)")
+        else:
+            log(f"{name}: swept {swept} stale build unit entries from {path.relative_to(target)}/ ({freed} freed)")
     return deleted
 
 
@@ -443,6 +585,15 @@ def main():
     parser.add_argument("--critical-free-gib", type=float, default=25)
     parser.add_argument("--critical-quiet-minutes", type=float, default=2)
     parser.add_argument("--stale-profile-hours", type=int, default=24)
+    parser.add_argument("--sweep-days", type=float, default=3,
+                        help="sweep build units not used for this many days")
+    parser.add_argument("--sweep-keep", type=int, default=4,
+                        help="per package, keep this many newest build units (and any used since"
+                             " the job or quiet window started)")
+    parser.add_argument("--sccache-dir", help="the shared sccache dir (default: SCCACHE_DIR, then"
+                        " dir in ~/.config/sccache/config, then ~/.cache/sccache)")
+    parser.add_argument("--sccache-cap", default=os.environ.get("SCCACHE_CACHE_SIZE") or "20G",
+                        help="trim the shared sccache dir to this size (sccache's size syntax)")
     parser.add_argument("--slots", default="a b c d e")
     parser.add_argument("--home-min-free-gib", type=float, default=100)
     parser.add_argument("--home-target-free-gib", type=float, default=150)
@@ -456,9 +607,17 @@ def main():
     parser.add_argument("--goal-kib", type=int, help="--admit: stop once this much is free")
     parser.add_argument("--floor-kib", type=int,
                         help="--admit: delete debug/ too while less than this is free")
+    parser.add_argument("--dir-lock", help="--job-end: the slot checkout's remote-cargo dir lock,"
+                        " held (non-blocking) with the slot lock while output moves aside")
     args = parser.parse_args()
     if bool(args.slot) != bool(args.job_end or args.admit) or (args.job_end and args.admit):
         parser.error("--slot needs exactly one of --job-end and --admit")
+    if args.dir_lock and not args.job_end:
+        parser.error("--dir-lock goes with --job-end")
+    try:
+        args.sccache_cap_bytes = size_bytes(args.sccache_cap)
+    except ValueError:
+        parser.error(f"--sccache-cap: not a size: {args.sccache_cap}")
     if args.admit and (args.goal_kib is None or args.floor_kib is None):
         parser.error("--admit needs --goal-kib and --floor-kib")
     if args.target_free_gib < args.min_free_gib:
@@ -480,7 +639,9 @@ def main():
         print("another desktop-auto-prune run is active", file=sys.stderr)
         return 0
     try:
-        return run(args, log)
+        status = run(args, log)
+        trim_sccache(args, log)
+        return status
     finally:
         log.flush()
         run_lock.close()
@@ -501,14 +662,16 @@ def run_slot(args, log):
     else:
         log(f"skip slot {args.slot}: its target is not a mast-target-{args.slot} on {ROOT} or {HOME_ROOT}")
         return 0
+    kinds = ("incremental", "stale", "sweep")
     if args.job_end:
-        mode = Mode(job=args.job_end, kinds=("incremental", "stale"))
+        trim_sccache(args, log)
+        mode = Mode(job=args.job_end, kinds=kinds, floor_kib=args.critical_free_gib * GIB_KIB,
+                    dir_lock=args.dir_lock)
         floor, goal = min_gib * GIB_KIB, target_gib * GIB_KIB
         if free_kib(root) >= floor:
-            log.lines.clear()
             return 0
     else:
-        mode = Mode(held=True, kinds=("incremental", "stale"), floor_kib=args.floor_kib)
+        mode = Mode(held=True, kinds=kinds, floor_kib=args.floor_kib)
         goal = args.goal_kib
     before = free_kib(root)
     try:
@@ -551,6 +714,79 @@ def run_volume(root, slot_names, min_gib, target_gib, args, log):
             log(f"{root}: skipped {len(skips)}: " + "; ".join(f"{slot}: {why}" for slot, why in skips.items()))
 
 
+def size_bytes(text):
+    """sccache's size syntax: a number with an optional K, M, G or T suffix (powers of 1024)."""
+    text = text.strip().upper()
+    scale = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}.get(text[-1:], 1)
+    number = text[:-1] if scale != 1 else text
+    return int(float(number) * scale)
+
+
+def sccache_dir(args):
+    if args.sccache_dir:
+        return Path(args.sccache_dir)
+    if os.environ.get("SCCACHE_DIR"):
+        return Path(os.environ["SCCACHE_DIR"])
+    try:
+        config = (HOME / ".config" / "sccache" / "config").read_text()
+        match = re.search(r'^\s*dir\s*=\s*"([^"]+)"', config, re.M)
+        if match:
+            return Path(match.group(1))
+    except OSError:
+        pass
+    return HOME / ".cache" / "sccache"
+
+
+def trim_sccache(args, log):
+    """Trim the one sccache dir the per-slot servers (ports 4227-4231) share down to the cap,
+    oldest first. Each server counts only its own writes against SCCACHE_CACHE_SIZE, so five of them
+    on one dir would not hold it to one cap between restarts. sccache stamps an entry's mtime on
+    every hit, so the oldest mtime is the least recently used. Entries written in the last 10
+    minutes stay (a write may be in flight). A server ignores an entry already gone when it evicts,
+    and a hit on one is a cache read error: that compile runs without the cache. One trim at a time
+    (a lock file in the dir); a busy lock skips this one."""
+    if args.dry_run:
+        return
+    cache = sccache_dir(args)
+    if not cache.is_dir():
+        return
+    lock = try_lock(str(cache / ".mast-trim.lock"), create=True)
+    if lock is None:
+        return
+    try:
+        entries, total = [], 0
+        cutoff = time.time() - SCCACHE_QUIET_SECONDS
+        for dirpath, _, files in os.walk(cache):
+            for file in files:
+                path = os.path.join(dirpath, file)
+                try:
+                    info = os.lstat(path)
+                except FileNotFoundError:
+                    continue
+                total += info.st_blocks * 512
+                if file != ".mast-trim.lock" and info.st_mtime < cutoff:
+                    entries.append((info.st_mtime, info.st_blocks * 512, path))
+        if total <= args.sccache_cap_bytes:
+            return
+        before, deleted = total, 0
+        entries.sort()
+        for _, size, path in entries:
+            if total <= args.sccache_cap_bytes:
+                break
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            total -= size
+            deleted += 1
+        log(f"sccache {cache}: {gib(before // 1024)} over the {args.sccache_cap} cap:"
+            f" deleted the {deleted} oldest entries, now {gib(total // 1024)}")
+    except OSError as error:
+        log(f"sccache {cache}: error: {error}")
+    finally:
+        lock.close()
+
+
 def other_volume(slot, root):
     """The other prune volume a slot's target resolves to, or None."""
     for other in (ROOT, HOME_ROOT):
@@ -580,7 +816,7 @@ def _run_volume(root, slot_names, min_gib, target_gib, args, log):
                 elsewhere = other_volume(slot, root)
                 if elsewhere:
                     # Not a skip: the pass for that volume handles it (d and e live on /home).
-                    log(f"slot {slot}: on {elsewhere}, not {root}")
+                    log(f"slot {slot}: not on this filesystem ({elsewhere}, not {root})")
                 else:
                     log(f"skip slot {slot}: {why}")
                 continue

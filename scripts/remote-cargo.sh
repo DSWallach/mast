@@ -53,11 +53,13 @@ lacks disk. f, g and h are retired. The script does not classify jobs.
 jobs already run, when free disk on the filesystem of the slot's CARGO_TARGET_DIR (symlinks followed, not $HOME) after reserving 10 GiB per running job whose target is on that same filesystem is under 15 GiB, or when
 MemAvailable less 1 GiB per running job (D-112; was 2 GiB) is under 4 GiB. Below the 50 GiB planning target an
 --admit start first prunes its own idle slot under the slot and dir locks (desktop-auto-prune.py --slot --admit:
-incremental caches and stale profiles, debug/ only below the floor; REMOTE_CARGO_PRUNE, default
+incremental caches, stale profiles and surplus build units, debug/ only below the floor; REMOTE_CARGO_PRUNE, default
 ~/.local/libexec/mast/desktop-auto-prune.py), then measures again; it refuses only below the floor and warns below
 the target. When an --admit or --quiet-window job ends, after its exit marker, the runner runs the same script
-with --slot --job-end, which prunes the slot's incremental caches and stale profiles when its volume is under the
-prune trigger. Every job gets SCCACHE_CACHE_SIZE=20G unless its slot env sets one. A cargo clean in a slot whose
+with --slot --job-end, which trims the shared sccache dir to its cap and, when the volume is under the prune
+trigger, prunes the slot's incremental caches, stale profiles and build units the job did not use (debug/ only below
+the critical level), under the slot and checkout dir locks. Every job gets SCCACHE_CACHE_SIZE=20G unless its slot
+env sets one. A cargo clean in a slot whose
 target is a symlink runs against the resolved directory, and the runner restores the link (and the emptied
 directory) if the job removed it. It shares the device lock, so it excludes
 --device-serial jobs, and it holds the quiet-window lock shared. --quiet-window: same slot policy; needs an
@@ -407,8 +409,8 @@ if ! dir_lock "$dir"; then echo "slot $slot lock timeout: another slot name is s
 [ ! -e "$f.claim" ] || fail "refused: the start of $name was fenced off"
 if [ "$need_prune" = 1 ]; then
     # Below the planning target: the slot is idle and its slot and dir locks are held, so prune its
-    # own build output (desktop-auto-prune.py --admit: incremental caches and stale profiles toward
-    # the planning target, debug/ too only below the floor), then measure everything again. The
+    # own build output (desktop-auto-prune.py --admit: incremental caches, stale profiles and
+    # surplus build units toward the planning target, debug/ too only below the floor), then measure everything again. The
     # admission lock is let go meanwhile so other starts are not held up; the second look counts
     # whatever they started.
     exec 7>&-
@@ -461,7 +463,7 @@ echo "$owner" > "$f.owner"
 echo "$name" > "$slotf"
 if [ "$mode" = quiet ]; then echo "$name quiet" > "$quietlock.holder"; fi
 exec 9>&- 7>&-
-setsid nohup sh -c '
+RC_DIR_LOCK=${dlf-} setsid nohup sh -c '
 name=$1 slot=$2 dir=$3 mode=$4 guardf=$5 want=$6
 shift 6
 f=/tmp/$name
@@ -594,9 +596,10 @@ run_logged() {
             : "${CARGO_BUILD_JOBS:=6}" "${NEXTEST_TEST_THREADS:=6}" "${RUST_TEST_THREADS:=6}"
             export CARGO_BUILD_JOBS NEXTEST_TEST_THREADS RUST_TEST_THREADS
         fi
-        # sccache evicts least recently used entries down to this size. Every slot shares one cache
-        # dir on the build volume, and a server reads the size when it starts, so a job that starts
-        # a server starts it capped. A slot env that sets its own size keeps it.
+        # sccache evicts least recently used entries down to this size. A server reads the size when
+        # it starts and counts only its own writes, so the five per-slot servers sharing one cache
+        # dir do not hold it to one cap on their own: desktop-auto-prune.py trims the whole dir to
+        # the cap at every job end and every timer run. A slot env that sets its own size keeps it.
         : "${SCCACHE_CACHE_SIZE:=20G}"
         export SCCACHE_CACHE_SIZE
         setup=cwd
@@ -659,16 +662,18 @@ relink() {
 if ! run_logged "$@" 5>"$f.log"; then
     save_result "infrastructure log"
 fi
-# The result is out (exit marker written). For a slot job, prune the slot while it is free: when
-# its volume is under the prune trigger, desktop-auto-prune.py --job-end deletes the slot'"'"'s
-# incremental caches and stale profiles under the slot lock (it takes it itself, without waiting:
-# a start that already holds it prunes on admission instead). The quiet-window and device locks are
+# The result is out (exit marker written). For a slot job, prune the slot while it is free:
+# desktop-auto-prune.py --job-end trims the shared sccache dir to its cap and, when the volume is
+# under the prune trigger, deletes the slot'"'"'s incremental caches, stale profiles and build units
+# this job did not use (debug/ only below the critical level). It takes the slot lock and then the
+# checkout dir lock (RC_DIR_LOCK) itself, without waiting, and moves output aside under them: a
+# start that already holds them prunes on admission instead. The quiet-window and device locks are
 # let go first, so the job holds them no longer than before.
 if [ "$mode" != - ]; then
     exec 6>&- 8>&-
     pr=${REMOTE_CARGO_PRUNE:-$HOME/.local/libexec/mast/desktop-auto-prune.py}
     if [ -f "$pr" ] && command -v python3 >/dev/null 2>&1; then
-        python3 "$pr" --slot "$slot" --job-end "$name" > /dev/null 2>&1 < /dev/null || :
+        python3 "$pr" --slot "$slot" --job-end "$name" ${RC_DIR_LOCK:+--dir-lock "$RC_DIR_LOCK"} > /dev/null 2>&1 < /dev/null || :
     fi
 fi
 ' sh "$name" "$slot" "$dir" "$mode" "$guardf" "$want" "$@" 4>&- > /dev/null 2>&1 < /dev/null &
