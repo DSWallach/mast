@@ -900,7 +900,8 @@ pub fn briefing_fixture(which: &str, cx: &mut App) -> Entity<impl Render + use<>
     });
     let reply = if which == "global" { fixtures::global() } else { fixtures::space() };
     let which = which.to_owned();
-    cx.new(|cx| {
+    let which_shift = which.clone();
+    let page = cx.new(|cx| {
         let mut page = crate::briefing::BriefingPage::fixture(state, reply, cx);
         let watchdog = format!("{}/watchdog", fixtures::LAPTOP);
         match which.as_str() {
@@ -910,7 +911,26 @@ pub fn briefing_fixture(which: &str, cx: &mut App) -> Entity<impl Render + use<>
             _ => {}
         }
         page
-    })
+    });
+    // The feed-cap and Quiet screens show the part of the page below the
+    // preview's 900 px fold.
+    let shift = match which_shift.as_str() {
+        "feed-cap" => 880.0,
+        "quiet" => 640.0,
+        _ => 0.0,
+    };
+    cx.new(|_| ScrolledBriefingFixture(page, shift))
+}
+
+/// The briefing page in a taller host, shifted up by `.1` px.
+struct ScrolledBriefingFixture(Entity<crate::briefing::BriefingPage>, f32);
+impl Render for ScrolledBriefingFixture {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{ParentElement, Styled, div, px};
+        div().size_full().relative().overflow_hidden().child(
+            div().absolute().top(px(-self.1)).left_0().w_full().h(px(900.0 + self.1)).child(self.0.clone()),
+        )
+    }
 }
 
 /// The editor taller than the preview window, shifted up so its lower controls show.
