@@ -1654,6 +1654,36 @@ mod tests {
         assert_eq!(age_label(NOW - 3 * 3_600_000, now), "3h");
         assert_eq!(age_label(NOW, now), "now");
     }
+
+    #[test]
+    fn mast_global_proposals_are_labelled_and_skip_space_root_accept_all() {
+        let mut snapshot = WorkOutlineSnapshot::default();
+        let root = proposal("p-root", "s1", None, "c1", "Prefer small commits.");
+        let mut global = proposal("p-global", "s1", None, "c1", "Answer in English.");
+        global.target = mast_proto::InstructionProposalTarget::mast_global();
+        snapshot.instruction_proposals = vec![root, global];
+
+        let global = &snapshot.instruction_proposals[1];
+        assert_eq!(proposal_target_label(&snapshot, global), "Mast global");
+        assert_eq!(
+            proposal_target_label(&snapshot, &snapshot.instruction_proposals[0]),
+            "Space root"
+        );
+        assert!(matches!(
+            proposal_review_target(&snapshot, global),
+            ProposalReviewTarget::MastGlobal
+        ));
+
+        // The Space-root Accept all leaves the Mast-global proposal alone.
+        let accepted: Vec<&str> = accept_all_candidates(&snapshot, None)
+            .map(|proposal| proposal.id.as_str())
+            .collect();
+        assert_eq!(accepted, ["p-root"]);
+
+        // Needs You still lists both.
+        let spaces = spaces(snapshot.clone());
+        assert_eq!(pending_instruction_proposals(&spaces).count(), 2);
+    }
 }
 
 #[cfg(test)]
@@ -1700,35 +1730,5 @@ mod decision_tests {
         assert!(
             decision_message("Ship?", "r1", "dismissed", "").contains("Dismissed in Mast by you")
         );
-    }
-
-    #[test]
-    fn mast_global_proposals_are_labelled_and_skip_space_root_accept_all() {
-        let mut snapshot = WorkOutlineSnapshot::default();
-        let root = proposal("p-root", "s1", None, "c1", "Prefer small commits.");
-        let mut global = proposal("p-global", "s1", None, "c1", "Answer in English.");
-        global.target = mast_proto::InstructionProposalTarget::mast_global();
-        snapshot.instruction_proposals = vec![root, global];
-
-        let global = &snapshot.instruction_proposals[1];
-        assert_eq!(proposal_target_label(&snapshot, global), "Mast global");
-        assert_eq!(
-            proposal_target_label(&snapshot, &snapshot.instruction_proposals[0]),
-            "Space root"
-        );
-        assert!(matches!(
-            proposal_review_target(&snapshot, global),
-            ProposalReviewTarget::MastGlobal
-        ));
-
-        // The Space-root Accept all leaves the Mast-global proposal alone.
-        let accepted: Vec<&str> = accept_all_candidates(&snapshot, None)
-            .map(|proposal| proposal.id.as_str())
-            .collect();
-        assert_eq!(accepted, ["p-root"]);
-
-        // Needs You still lists both.
-        let spaces = spaces(snapshot.clone());
-        assert_eq!(pending_instruction_proposals(&spaces).count(), 2);
     }
 }
