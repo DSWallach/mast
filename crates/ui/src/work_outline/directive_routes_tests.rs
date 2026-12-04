@@ -117,6 +117,7 @@ fn only_the_project_managers_chat_gets_the_card() {
         state: mast_proto::StandingRoleState::Idle,
         worker_model: None,
         read_only: None,
+        disabled_at_ms: None,
     });
     assert_eq!(
         manager_card("s1", &snapshot, CHAT_API).map(|card| card.request_id),

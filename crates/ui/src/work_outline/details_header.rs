@@ -69,7 +69,7 @@ impl WorkItemDetails {
         });
         let waiting = item.waiting_until.map(|until| format!("Waiting until {}", day_label(until)));
         let created_by = self.render_created_by(item, theme, cx);
-        let directives = self.render_directive_chip(item, _snapshot, theme, cx);
+        let directives = self.render_directive_chip(item, snapshot, theme, cx);
         div()
             .flex()
             .flex_wrap()
