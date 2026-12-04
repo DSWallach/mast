@@ -1115,6 +1115,7 @@ fn edition_asks(
                     source: AskSource::RequiredAction {
                         work_item_id: request.work_item_id.clone(),
                         request_id: request.id.clone(),
+                        task: Some(binding.task.clone()),
                     },
                     title: fit_text(&request.text, limits::MAX_ASK_TEXT_CHARS),
                     detail: request.info.as_deref().map(|d| fit_text(d, limits::MAX_ASK_DETAIL_CHARS)),

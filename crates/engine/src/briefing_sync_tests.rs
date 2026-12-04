@@ -465,7 +465,7 @@ fn an_edition_at_every_cap_fits_64_kb_and_the_edge_op_cap() {
     let asks: Vec<EditionAsk> = (0..300)
         .map(|n| EditionAsk {
             key: format!("ra-{n}"),
-            source: AskSource::RequiredAction { work_item_id: "wi".into(), request_id: format!("rq-{n}") },
+            source: AskSource::RequiredAction { work_item_id: "wi".into(), request_id: format!("rq-{n}"), task: Some(TaskRef::new("dev", format!("task-{n}"))) },
             title: "t".repeat(limits::MAX_ASK_TEXT_CHARS),
             detail: Some("d".repeat(limits::MAX_ASK_DETAIL_CHARS)),
             actions: vec!["Approve".into(), "Reject".into()],

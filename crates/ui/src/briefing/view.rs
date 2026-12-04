@@ -524,7 +524,12 @@ fn ask_views(edition: &BriefingEdition, ctx: &ViewContext) -> Vec<AskView> {
         .enumerate()
         .map(|(index, ask)| {
             let (source, soft) = match &ask.source {
-                mast_proto::briefing::AskSource::RequiredAction { .. } => (
+                // A task's Required Action names its task; one without a
+                // task on a page with a Space status came from that status.
+                mast_proto::briefing::AskSource::RequiredAction { task: Some(task), .. } => {
+                    (names.get(task).map(|n| (*n).to_owned()), false)
+                }
+                mast_proto::briefing::AskSource::RequiredAction { task: None, .. } => (
                     edition.space_status.as_ref().filter(|_| ask.card.is_some()).map(|_| "Space status".to_owned()),
                     false,
                 ),

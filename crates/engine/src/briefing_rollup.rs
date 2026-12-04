@@ -158,6 +158,7 @@ pub fn space_status(
                     source: AskSource::RequiredAction {
                         work_item_id: request.work_item_id.clone(),
                         request_id: request.id.clone(),
+                        task: None,
                     },
                     title: fit(title, limits::MAX_ASK_TEXT_CHARS),
                     detail,

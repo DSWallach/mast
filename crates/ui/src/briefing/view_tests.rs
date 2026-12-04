@@ -206,3 +206,25 @@ fn a_day_without_an_edition_says_so() {
     assert_eq!(view.kicker, "Mast \u{b7} Thursday 3 December");
     assert_eq!(view.need_line, "Nothing needs you.");
 }
+
+#[test]
+fn a_task_ask_names_its_task_not_the_space_status() {
+    let mut reply = fixtures::space();
+    let edition = reply.edition.as_mut().unwrap();
+    assert!(edition.space_status.is_some(), "the page has a Space Manager's status");
+    let mut task_ask = edition.asks[0].clone();
+    task_ask.key = "watchdog-ra".into();
+    task_ask.title = "Restart the stalled worker on slot b".into();
+    task_ask.source = mast_proto::briefing::AskSource::RequiredAction {
+        work_item_id: "wi-9".into(),
+        request_id: "ra-9".into(),
+        task: Some(mast_proto::briefing::TaskRef::new(fixtures::LAPTOP, "watchdog")),
+    };
+    task_ask.card = Some("ra-9".into());
+    edition.asks.push(task_ask);
+    let device_name = names;
+    let view = edition_view(&reply, &ctx(&device_name, Some("Mast")));
+    assert_eq!(view.asks[0].source.as_deref(), Some("Space status"), "a status ask keeps its chip");
+    assert_eq!(view.asks[2].source.as_deref(), Some("Overnight watchdog"));
+    assert!(!view.asks[2].soft);
+}

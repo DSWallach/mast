@@ -516,7 +516,14 @@ pub enum Outcome {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum AskSource {
-    RequiredAction { work_item_id: String, request_id: String },
+    RequiredAction {
+        work_item_id: String,
+        request_id: String,
+        /// The briefing task whose run raised it; `None` for a Space status
+        /// ask (and from peers that don't send it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<TaskRef>,
+    },
     Parsed { task: TaskRef },
     #[default]
     #[serde(other)]
@@ -1162,7 +1169,7 @@ mod tests {
             asks: vec![
                 EditionAsk {
                     key: "ra-1".into(),
-                    source: AskSource::RequiredAction { work_item_id: "wi".into(), request_id: "rq".into() },
+                    source: AskSource::RequiredAction { work_item_id: "wi".into(), request_id: "rq".into(), task: None },
                     title: "Approve".into(),
                     detail: None,
                     actions: vec!["Approve".into()],

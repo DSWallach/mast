@@ -140,7 +140,7 @@ fn asks_are_the_space_managers_asks_that_are_still_open_required_actions() {
     assert_eq!(out.asks[1].actions, ["Approve"]);
     assert_eq!(
         out.asks[1].source,
-        AskSource::RequiredAction { work_item_id: "top".into(), request_id: "r3".into() }
+        AskSource::RequiredAction { work_item_id: "top".into(), request_id: "r3".into(), task: None }
     );
 
     // Applied to an edition, an ask already listed (same key) is not repeated.
@@ -194,7 +194,7 @@ fn an_earlier_edition_keeps_its_stored_section_and_still_open_asks() {
 fn ra_ask(key: &str, request_id: &str) -> EditionAsk {
     EditionAsk {
         key: key.into(),
-        source: AskSource::RequiredAction { work_item_id: "top".into(), request_id: request_id.into() },
+        source: AskSource::RequiredAction { work_item_id: "top".into(), request_id: request_id.into(), task: None },
         title: key.into(),
         detail: None,
         actions: vec![],
