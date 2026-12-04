@@ -506,3 +506,143 @@ async fn a_window_listed_only_by_the_models_file_is_the_window_a_launch_applies(
     assert_eq!(config.model_options["contextWindow"], "272k");
     rig.core.shutdown().await;
 }
+
+fn item_id(name: &str) -> String {
+    derive_id(&format!("item-{name}"), roles::ITEM)
+}
+
+/// A Lead on an item inside a project, holding an agent token, as in the
+/// field: project, the Lead's item, and a ticket under it.
+async fn lead_in_project(rig: &Rig) -> (mast_engine::agent_tools::AgentTokenLease, String) {
+    create_item(rig, "proj").await;
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({"op":"updateWorkItem","workItemId":item_id("proj"),"changes":{"isProject":true},"operationId":"proj-mark"}),
+        )
+        .await
+        .unwrap();
+    create_child_item(rig, "lead-item", "proj").await;
+    create_child_item(rig, "ticket", "lead-item").await;
+    rig.client
+        .call(methods::MUTATE, json!({"op":"createChat","chatId":"lead","spaceId":SPACE,"deviceId":DEVICE}))
+        .await
+        .unwrap();
+    // The Lead itself runs on Opus with its own effort and window: none of it
+    // is the project's worker default.
+    let lead_config = mast_proto::ChatConfig {
+        approval_rules: false,
+        harness: HarnessId::ClaudeCode,
+        model: Some("claude-opus-5-5".into()),
+        reasoning: Some(mast_proto::ReasoningLevel::Medium),
+        model_options: [("contextWindow".to_owned(), json!("200k"))].into_iter().collect(),
+        sandbox: SandboxLevel::WorkspaceWrite,
+        auto_approve: false,
+    };
+    rig.core.workspace.set_chat_config("lead", &lead_config).unwrap();
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({"op":"assignChatToWorkItem","chatId":"lead","workItemId":item_id("lead-item"),"operationId":"lead-assign"}),
+        )
+        .await
+        .unwrap();
+    rig.core
+        .workspace
+        .adopt_standing_role(mast_proto::StandingRoleKind::Lead, &item_id("lead-item"), "lead", &[])
+        .unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint("lead", "run-1", SPACE, &rig.core.device_id);
+    let token = lease.token().to_owned();
+    (lease, token)
+}
+
+/// What the MCP `create_chat` sends for a Lead's worker launch: it always
+/// fills a config with the local default harness, and with the local default
+/// model when the caller named a window (which it checks against that model).
+fn mcp_launch(key: &str, model: Option<&str>, window: Option<&str>, reasoning: Option<&str>) -> Value {
+    let filled_model = match (model, window) {
+        (Some(model), _) => Some(model),
+        (None, Some(_)) => Some("claude-opus-5-5"),
+        (None, None) => None,
+    };
+    let options = window.map(|w| json!({"contextWindow": w})).unwrap_or_else(|| json!({}));
+    json!({
+        "idempotencyKey": key, "workItemId": item_id("ticket"), "prompt": "go",
+        "config": {"harness": "claude-code", "model": filled_model, "reasoning": reasoning,
+                   "modelOptions": options, "sandbox": "workspace-write", "autoApprove": false},
+        "harnessOmitted": true, "modelOmitted": model.is_none(), "separate": true,
+    })
+}
+
+async fn lead_launch(rig: &Rig, token: &str, args: Value) -> mast_proto::ChatConfig {
+    let reply = rig
+        .client
+        .call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({"token": token, "tool": "chat_launch_child_for_item", "arguments": args}))
+        .await
+        .unwrap();
+    let chat = reply["chatId"].as_str().unwrap();
+    rig.core.workspace.chat_config(chat).unwrap()
+}
+
+fn window_of(config: &mast_proto::ChatConfig) -> Option<&str> {
+    config.model_options.get("contextWindow").and_then(Value::as_str)
+}
+
+/// D-107: a worker a Lead starts with no model, effort or window takes the
+/// project's worker-role defaults, whether or not the Lead named a window.
+#[tokio::test]
+async fn a_lead_started_worker_takes_the_projects_worker_model_effort_and_window() {
+    use mast_proto::ReasoningLevel::{Low, Medium};
+    let rig = rig().await;
+    let (_lease, token) = lead_in_project(&rig).await;
+
+    // Nothing configured: the built-in worker launch.
+    let config = lead_launch(&rig, &token, mcp_launch("bare", None, None, None)).await;
+    assert_eq!((config.model.as_deref(), config.reasoning, window_of(&config)), (Some("claude-sonnet-5-5"), None, Some("200k")));
+
+    set_default(
+        &rig, "proj-worker", Some("proj"), "worker",
+        json!({"model": model_value("claude-haiku-5-5"), "effort": {"value": "medium"}, "contextWindow": {"value": 1_000_000}}),
+    )
+    .await;
+    // No model, effort or window.
+    let config = lead_launch(&rig, &token, mcp_launch("t1", None, None, None)).await;
+    assert_eq!(
+        (config.harness, config.model.as_deref(), config.reasoning, window_of(&config)),
+        (HarnessId::ClaudeCode, Some("claude-haiku-5-5"), Some(Medium), Some("1m"))
+    );
+    // Only a window: the model the MCP server checked it against is not a choice.
+    let config = lead_launch(&rig, &token, mcp_launch("t7", None, Some("200k"), None)).await;
+    assert_eq!(
+        (config.model.as_deref(), config.reasoning, window_of(&config)),
+        (Some("claude-haiku-5-5"), Some(Medium), Some("200k"))
+    );
+    // Explicit values win.
+    let config = lead_launch(&rig, &token, mcp_launch("explicit", Some("claude-opus-5-5"), Some("200k"), Some("low"))).await;
+    assert_eq!(
+        (config.model.as_deref(), config.reasoning, window_of(&config)),
+        (Some("claude-opus-5-5"), Some(Low), Some("200k"))
+    );
+    rig.core.shutdown().await;
+}
+
+/// The project's worker default on another harness than the one the MCP
+/// server filled in moves the launch to that harness, as for a Manager.
+#[tokio::test]
+async fn a_lead_started_worker_runs_on_the_harness_of_the_projects_worker_default() {
+    let rig = rig().await;
+    let (_lease, token) = lead_in_project(&rig).await;
+    set_default(
+        &rig, "proj-worker", Some("proj"), "worker",
+        json!({"model": {"value": {"harness": "mock", "model": "model-worker"}}}),
+    )
+    .await;
+    let config = lead_launch(&rig, &token, mcp_launch("cross", None, None, None)).await;
+    assert_eq!((config.harness, config.model.as_deref()), (HarnessId::Mock, Some("model-worker")));
+    // A caller that names the harness keeps it.
+    let mut named = mcp_launch("named", None, None, None);
+    named["harnessOmitted"] = json!(false);
+    let config = lead_launch(&rig, &token, named).await;
+    assert_eq!(config.harness, HarnessId::ClaudeCode);
+    rig.core.shutdown().await;
+}
