@@ -755,15 +755,15 @@ mod tests {
     fn handoff_packet_keeps_current_messages_and_the_ledger_out_of_the_brief() {
         let packet = render(&fixture());
         let prompt = format!(
-            "{}\n\nContinue this project. Use the latest Manager status:\n\nSTATUS\n\n{CURRENT_MESSAGES_HEADING}\n\nCurrent messages from the user, not history:\n- Ship it\n\n{LEDGER_HEADING}\n\nDocumentation ledger\n[owed] repo:docs/a.md",
+            "{}\n\nContinue this project. Use the latest Manager status:\n\nPREDECESSOR-STATUS-LINE\n\n{CURRENT_MESSAGES_HEADING}\n\nCurrent messages from the user, not history:\n- Ship it\n\n{LEDGER_HEADING}\n\nDocumentation ledger\n[owed] repo:docs/a.md",
             mast_proto::HANDOFF_HISTORY_HEADER,
         );
         let seed = successor_seed(&packet, &prompt);
         let brief = seed.find(BRIEF_HEADING).unwrap();
         let current = seed.find(CURRENT_MESSAGES_HEADING).unwrap();
         let ledger = seed.find(LEDGER_HEADING).unwrap();
-        assert!(brief < seed.find("STATUS").unwrap() && seed.find("STATUS").unwrap() < current && current < ledger);
-        assert!(seed[brief..current].trim_end().ends_with("STATUS"), "{seed}");
+        assert!(brief < seed.find("PREDECESSOR-STATUS-LINE").unwrap() && seed.find("PREDECESSOR-STATUS-LINE").unwrap() < current && current < ledger);
+        assert!(seed[brief..current].trim_end().ends_with("PREDECESSOR-STATUS-LINE"), "{seed}");
         assert!(seed.ends_with("[owed] repo:docs/a.md"));
         // With nothing but current parts, the brief says there is none.
         let only_current = successor_seed(&packet, &format!("{CURRENT_MESSAGES_HEADING}\n\n- Ship it"));

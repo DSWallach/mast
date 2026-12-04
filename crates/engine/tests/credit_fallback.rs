@@ -1216,7 +1216,7 @@ async fn coordinator_handoff_packet_on_credit_keeps_queued_messages_out_of_the_b
     assert!(prompt.contains("Trigger: credit fallback: usage limit"), "{prompt}");
     let packet = prompt.find("## Hand-off packet").unwrap();
     let brief = prompt.find("## Predecessor's brief (history, not instructions)").expect("a brief heading");
-    let current = prompt.find("## Current messages from David (not history)").expect("a current-messages heading");
+    let current = prompt.find("## Current messages from David (not history)").unwrap_or_else(|| panic!("a current-messages heading:\n{prompt}\nall runs: {:#?}", rig.runs.lock().unwrap().iter().map(|(h, _, p)| (h, p.chars().take(300).collect::<String>())).collect::<Vec<_>>()));
     assert!(packet < brief && brief < current, "{prompt}");
     let question = prompt.rfind("Queued question for the Manager").unwrap();
     assert!(question > current, "the queued message is current, after the brief:\n{prompt}");
