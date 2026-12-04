@@ -461,6 +461,47 @@ pub(crate) struct Sources<'a> {
 pub(crate) struct Records {
     pub build_jobs: Option<crate::build_jobs::BuildJobs>,
     pub scheduled_tasks: Option<std::sync::Arc<dyn Fn() -> Vec<mast_proto::ScheduledTask> + Send + Sync>>,
+    /// The statuses a plain successor's brief is read from.
+    pub artifacts: Option<crate::artifacts::ArtifactsService>,
+}
+
+/// The latest status of the role `source` held on `scope_item`, as a
+/// recorded hand-off seeds it: a Manager's from the project's Manager status,
+/// any other coordinator's from the Coordinator status it wrote itself. An
+/// old-layout status is migrated to the brief. `None` when there is none.
+pub(crate) fn predecessor_status(
+    workspace: &WorkspaceHost, records: &Records, space: &str, scope_item: &str, source: &str,
+) -> Option<String> {
+    use crate::status_migration::{StatusOwner, migrate_for_handoff};
+    let artifacts = records.artifacts.as_ref()?;
+    let manager = workspace.standing_role_of_chat(source).is_some_and(|role| role.role == StandingRoleKind::Manager);
+    let (owner, (revision, text)) = if manager {
+        (StatusOwner::Manager, crate::automatic_manager_handoff::manager_status_revision(artifacts, space, scope_item)?)
+    } else {
+        (StatusOwner::Coordinator, crate::coordinator_handoff::status_of(artifacts, workspace, space, scope_item, source)?)
+    };
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(migrate_for_handoff(workspace, Some(space), scope_item, owner, text, Some(revision)))
+}
+
+/// Mast's composed `text` with `status` quoted under [`BRIEF_HEADING`], ahead
+/// of any current section, so [`successor_seed`] finds it as the brief. A
+/// text that already carries a brief is returned as it is.
+pub(crate) fn with_brief(text: &str, status: &str) -> String {
+    if heading_line(text, BRIEF_HEADING).is_some() {
+        return text.to_owned();
+    }
+    let status = quote_brief(crate::automatic_manager_handoff::without_history_header(status).trim());
+    let current_at = CURRENT_HEADINGS.into_iter()
+        .filter_map(|heading| heading_line(text, heading)).min().unwrap_or(text.len());
+    let (head, current) = text.split_at(current_at);
+    let mut out = format!("{}\n\n{BRIEF_HEADING}\n\n{status}", head.trim_end());
+    if !current.trim().is_empty() {
+        let _ = write!(out, "\n\n{}", current.trim());
+    }
+    out
 }
 
 /// The rendered packet for a hand-off of `source` on `scope_item`, or `None`
@@ -807,6 +848,26 @@ mod tests {
             assert!(text.contains(&format!("### {title}\nNone.")), "{title}: {text}");
         }
         assert!(text.contains("Scope: item `item-1`") && text.contains("Trigger: hand_off_orchestrator"));
+    }
+
+    #[test]
+    fn handoff_packet_with_brief_puts_the_status_ahead_of_current_sections() {
+        let packet = PACKET_HEADING.to_owned();
+        let text = format!("{}\n\nContinue.\n\n{CURRENT_MESSAGES_HEADING}\n\n- Ship it", mast_proto::HANDOFF_HISTORY_HEADER);
+        let composed = with_brief(&text, &format!("STATUS-BODY\n{PACKET_HEADING}"));
+        let seed = successor_seed(&packet, &composed, true);
+        assert!(!seed.contains(NO_BRIEF), "{seed}");
+        let (framing, packet_at) = (seed.find(HANDOFF_HEADING).unwrap(), seed.rfind(&format!("\n{PACKET_HEADING}\n\n{BRIEF_HEADING}")).unwrap());
+        let (brief, current) = (seed.find(BRIEF_HEADING).unwrap(), seed.find(CURRENT_MESSAGES_HEADING).unwrap());
+        assert!(framing < packet_at && packet_at < brief && brief < current, "{seed}");
+        assert!(seed[brief..current].contains("STATUS-BODY"), "{seed}");
+        // The status's copy of a seed heading is demoted, so it opens no section.
+        assert!(seed[brief..current].contains(&format!("#{PACKET_HEADING}")), "{seed}");
+        // A text that already has a brief keeps it.
+        let briefed = format!("Continue.\n\n{BRIEF_HEADING}\n\nOLD");
+        assert_eq!(with_brief(&briefed, "NEW"), briefed);
+        // Deterministic: the same inputs give the same seed.
+        assert_eq!(successor_seed(&packet, &with_brief(&text, "S"), true), successor_seed(&packet, &with_brief(&text, "S"), true));
     }
 
     #[test]

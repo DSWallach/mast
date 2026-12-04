@@ -172,10 +172,18 @@ pub fn validate_legacy_manager_status(content: &str) -> Result<(), String> {
 /// The publish check for the Manager status. The old six-section layout is
 /// accepted while `legacy_allowed` (the role has not yet published a brief);
 /// a brief is always accepted, and a mix of the two never is.
-pub fn validate_manager_status_publish(content: &str, legacy_allowed: bool) -> Result<StatusLayout, String> {
+/// `legacy_allowed` is asked only when the document is not a valid brief, so
+/// the common path never pays for it.
+pub fn validate_manager_status_publish(
+    content: &str, legacy_allowed: impl FnOnce() -> bool,
+) -> Result<StatusLayout, String> {
     match validate_manager_status(content) {
         Ok(()) => Ok(StatusLayout::Brief),
-        Err(_) if legacy_allowed && !has_brief_heading(content) && validate_legacy_manager_status(content).is_ok() => {
+        Err(_)
+            if !has_brief_heading(content)
+                && validate_legacy_manager_status(content).is_ok()
+                && legacy_allowed() =>
+        {
             Ok(StatusLayout::Legacy)
         }
         Err(error) => Err(error),
@@ -185,14 +193,19 @@ pub fn validate_manager_status_publish(content: &str, legacy_allowed: bool) -> R
 /// The publish check for the Coordinator status. Before the brief it was free
 /// text, so while `legacy_allowed` any document without a brief heading is
 /// accepted as written; one with a brief heading must be a whole brief.
-pub fn validate_coordinator_status_publish(content: &str, legacy_allowed: bool) -> Result<StatusLayout, String> {
-    if legacy_allowed && !has_brief_heading(content) {
+/// A valid brief always has a brief heading, so `legacy_allowed` is asked
+/// only when the document is not one.
+pub fn validate_coordinator_status_publish(
+    content: &str, legacy_allowed: impl FnOnce() -> bool,
+) -> Result<StatusLayout, String> {
+    let brief = validate_manager_status(content);
+    if brief.is_err() && !has_brief_heading(content) && legacy_allowed() {
         if content.trim().is_empty() || content.len() > MANAGER_STATUS_MAX_BYTES {
             return Err("the Coordinator status must be a non-empty document of at most 64 KB".into());
         }
         return Ok(StatusLayout::Legacy);
     }
-    validate_manager_status(content).map(|()| StatusLayout::Brief)
+    brief.map(|()| StatusLayout::Brief)
 }
 
 /// What a hand-off keeps of a status written before the brief (D-94
@@ -485,7 +498,7 @@ mod tests {
     fn manager_status_brief_validates() {
         assert_eq!(validate_manager_status(&document()), Ok(()));
         assert_eq!(status_layout(&document()), StatusLayout::Brief);
-        assert_eq!(validate_manager_status_publish(&document(), false), Ok(StatusLayout::Brief));
+        assert_eq!(validate_manager_status_publish(&document(), || false), Ok(StatusLayout::Brief));
     }
 
     #[test]
@@ -510,7 +523,7 @@ mod tests {
             let error = validate_manager_status(&mixed).unwrap_err();
             assert!(error.contains("`kind: focus`") && error.contains("`kind: decision`"), "{error}");
             // The legacy window never admits a brief with a ledger section.
-            assert!(validate_manager_status_publish(&mixed, true).is_err(), "{heading}");
+            assert!(validate_manager_status_publish(&mixed, || true).is_err(), "{heading}");
         }
     }
 
@@ -567,24 +580,35 @@ mod tests {
         let legacy = legacy_document();
         assert_eq!(validate_legacy_manager_status(&legacy), Ok(()));
         assert_eq!(status_layout(&legacy), StatusLayout::Legacy);
-        assert_eq!(validate_manager_status_publish(&legacy, true), Ok(StatusLayout::Legacy));
-        assert!(validate_manager_status_publish(&legacy, false).unwrap_err().contains("`kind: focus`"));
+        assert_eq!(validate_manager_status_publish(&legacy, || true), Ok(StatusLayout::Legacy));
+        assert!(validate_manager_status_publish(&legacy, || false).unwrap_err().contains("`kind: focus`"));
         // A broken old layout is refused even inside the window.
         let broken = legacy.replace("## Open questions\nNone\n", "");
-        assert!(validate_manager_status_publish(&broken, true).is_err());
+        assert!(validate_manager_status_publish(&broken, || true).is_err());
     }
 
     #[test]
     fn coordinator_status_publish_accepts_free_text_only_until_a_brief() {
         let free = "## Goal\nShip it\n\n## Decisions\n- cap 3 (user, 11-20)\n";
-        assert_eq!(validate_coordinator_status_publish(free, true), Ok(StatusLayout::Legacy));
-        assert!(validate_coordinator_status_publish(free, false).is_err());
-        assert!(validate_coordinator_status_publish(" ", true).is_err());
-        assert_eq!(validate_coordinator_status_publish(&document(), false), Ok(StatusLayout::Brief));
-        assert_eq!(validate_coordinator_status_publish(&document(), true), Ok(StatusLayout::Brief));
+        assert_eq!(validate_coordinator_status_publish(free, || true), Ok(StatusLayout::Legacy));
+        assert!(validate_coordinator_status_publish(free, || false).is_err());
+        assert!(validate_coordinator_status_publish(" ", || true).is_err());
+        assert_eq!(validate_coordinator_status_publish(&document(), || false), Ok(StatusLayout::Brief));
+        assert_eq!(validate_coordinator_status_publish(&document(), || true), Ok(StatusLayout::Brief));
         // Once it uses a brief heading, it must be a whole brief.
         let half = "Updated: now\n\n## What I was doing\nx\n\n## Decisions\n- y\n";
-        assert!(validate_coordinator_status_publish(half, true).is_err());
+        assert!(validate_coordinator_status_publish(half, || true).is_err());
+    }
+
+    #[test]
+    fn manager_status_publish_skips_the_legacy_check_for_a_brief() {
+        let never = || -> bool { panic!("legacy_allowed asked for a valid brief") };
+        assert_eq!(validate_manager_status_publish(&document(), never), Ok(StatusLayout::Brief));
+        assert_eq!(validate_coordinator_status_publish(&document(), never), Ok(StatusLayout::Brief));
+        // A broken brief with a brief heading never needs it either.
+        let half = "Updated: now\n\n## What I was doing\nx\n";
+        assert!(validate_manager_status_publish(half, never).is_err());
+        assert!(validate_coordinator_status_publish(half, never).is_err());
     }
 
     #[test]

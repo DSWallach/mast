@@ -3341,7 +3341,9 @@ impl ArtifactsService {
         // The old six-section layout is accepted until the role publishes its
         // first brief (D-94); after that only a brief is, whatever the newest
         // revision holds.
-        let legacy_allowed = !crate::briefing::manager_status_briefed(self, &space_id, &project_item);
+        // Asked only when the document is not a brief: the check reads every
+        // revision, so the usual brief publish skips it.
+        let legacy_allowed = || !crate::briefing::manager_status_briefed(self, &space_id, &project_item);
         mast_proto::validate_manager_status_publish(content, legacy_allowed).map_err(ArtifactError::invalid)?;
         // A private folder per call, removed on every path out.
         let dir = tempfile::tempdir().map_err(|e| ArtifactError::io(e.to_string()))?;
@@ -3413,7 +3415,8 @@ impl ArtifactsService {
         };
         // Free text is accepted until a coordinator on this item publishes its
         // first brief (D-94); after that only a brief is.
-        let legacy_allowed = !crate::coordinator_handoff::status_briefed(self, self.workspace(), &caller.space_id, &item);
+        // Asked only when the document is not a brief (see the Manager status).
+        let legacy_allowed = || !crate::coordinator_handoff::status_briefed(self, self.workspace(), &caller.space_id, &item);
         mast_proto::validate_coordinator_status_publish(content, legacy_allowed).map_err(ArtifactError::invalid)?;
         let dir = tempfile::tempdir().map_err(|e| ArtifactError::io(e.to_string()))?;
         let source = dir.path().join("coordinator-status.md");
