@@ -1,0 +1,26 @@
+#!/bin/sh
+# Rejects commit messages that credit a coding agent (friction cluster C63).
+# Mast commits carry no agent attribution: no Co-Authored-By naming an agent,
+# no "Generated with ..." footer, no Signed-off-by from a bot.
+#
+# Opt in per clone (this hook never installs itself):
+#   git config core.hooksPath .githooks
+#
+# Comment lines (starting with #) are ignored, as git strips them.
+msg=${1:?usage: commit-msg <message file>}
+
+agents='claude|anthropic|codex|openai|chatgpt|gpt-[0-9]|gemini|antigravity|copilot|cursor|devin|aider|\[bot\]|bot@|noreply@(anthropic|openai)'
+
+bad=$(grep -v '^#' "$msg" | grep -inE \
+    -e "^[[:space:]]*co-authored-by:.*($agents)" \
+    -e "^[[:space:]]*signed-off-by:.*($agents)" \
+    -e "generated (with|by) .*($agents)" \
+    -e "^[[:space:]]*(🤖[[:space:]]*)?generated with \[")
+
+if [ -n "$bad" ]; then
+    echo "commit-msg: the message credits a coding agent; remove these lines:" >&2
+    printf '%s\n' "$bad" | sed 's/^/  line /' >&2
+    echo "Mast commits carry no agent attribution (trailers, footers or bot sign-offs)." >&2
+    exit 1
+fi
+exit 0

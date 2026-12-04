@@ -153,38 +153,72 @@ async fn review_publish_validates_input_and_example() {
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     };
     git(&["init"]);
-    git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "base"]);
-    let sha = git(&["rev-parse", "HEAD"]);
+    let commit = |message: &str| {
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", message]);
+        git(&["rev-parse", "HEAD"])
+    };
+    // The example's step covers src/lib.rs right 10-24: change lines 13-21 of
+    // a 30-line file so the diff hunk, with three context lines, is 10-24.
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    let lines = |changed: bool| {
+        (1..=30)
+            .map(|n| if changed && (13..=21).contains(&n) { format!("new {n}\n") } else { format!("line {n}\n") })
+            .collect::<String>()
+    };
+    std::fs::write(project.join("src/lib.rs"), lines(false)).unwrap();
+    let base = commit("base");
+    std::fs::write(project.join("src/lib.rs"), lines(true)).unwrap();
+    let sha = commit("head");
     let description = tools.list().into_iter().find(|tool| tool.name == "review_publish").unwrap().description;
     let example = description.split_once("Example: ").unwrap().1;
     let mut valid: Value = serde_json::from_str(example).unwrap();
-    valid["headSha"] = json!(sha);
-    valid["review"]["pr"]["headSha"] = json!(sha);
-    valid["review"]["pr"]["baseSha"] = json!(sha);
-    let mut missing_head = valid.clone();
-    missing_head.as_object_mut().unwrap().remove("headSha");
-    let mut missing_review = valid.clone();
-    let flattened = missing_review.as_object_mut().unwrap().remove("review").unwrap();
-    missing_review.as_object_mut().unwrap().extend(flattened.as_object().unwrap().clone());
+    valid["target"]["checkoutPath"] = json!(project);
+    valid["target"]["baseSha"] = json!(base);
+    valid["target"]["headSha"] = json!(sha);
+    // The first argument error already carries the complete example (C29).
     let mut summary_array = valid.clone();
     summary_array["review"]["summary"] = json!(["First line", "Second line"]);
-    let mut missing_target = valid.clone();
+    let error = tools.call("review_publish", summary_array).await.unwrap_err();
+    assert!(error.contains("review.summary") && error.contains("expected a string"), "{error}");
+    assert!(error.contains("Usage of review_publish:"), "{error}");
+    assert!(error.contains(mast_proto::agent_tools::REVIEW_PUBLISH_EXAMPLE), "{error}");
+    for field in ["\"riskNote\"", "\"hunks\"", "\"highlights\"", "\"checkoutPath\"", "\"baseSha\""] {
+        assert!(error.contains(field), "{field}: {error}");
+    }
+    let mut missing_step_field = valid.clone();
+    missing_step_field["review"]["steps"][0].as_object_mut().unwrap().remove("riskNote");
+    let error = tools.call("review_publish", missing_step_field).await.unwrap_err();
+    assert!(error.contains("review.steps[0].riskNote") && error.contains("missing field"), "{error}");
+    assert!(error.contains(mast_proto::agent_tools::REVIEW_PUBLISH_EXAMPLE), "{error}");
+
+    let mut pr_form = valid.clone();
+    pr_form.as_object_mut().unwrap().remove("target");
+    pr_form["prUrl"] = json!("https://github.com/a/b/pull/1");
+    pr_form["headSha"] = json!(sha);
+    pr_form["review"]["pr"] = json!({"repo": "a/b", "number": 1, "headSha": sha, "baseSha": base});
+    let mut missing_head = pr_form.clone();
+    missing_head.as_object_mut().unwrap().remove("headSha");
+    let mut missing_review = pr_form.clone();
+    let flattened = missing_review.as_object_mut().unwrap().remove("review").unwrap();
+    missing_review.as_object_mut().unwrap().extend(flattened.as_object().unwrap().clone());
+    let mut missing_target = pr_form.clone();
     missing_target.as_object_mut().unwrap().remove("prUrl");
-    let mut missing_all = valid.clone();
+    let mut missing_all = pr_form.clone();
     missing_all.as_object_mut().unwrap().remove("prUrl");
     missing_all.as_object_mut().unwrap().remove("headSha");
-    let mut missing_pr = valid.clone();
+    let mut missing_pr = pr_form.clone();
     missing_pr["review"].as_object_mut().unwrap().remove("pr");
-    let mut nested_target = valid.clone();
+    let mut nested_target = pr_form.clone();
     nested_target["review"]["target"] = json!({"kind":"pr"});
-    let mut bad_number = valid.clone();
-    bad_number["target"] = json!({"kind":"pr", "repo":"a/b", "number":"one", "headSha":sha, "baseSha":sha});
+    let mut bad_number = pr_form.clone();
+    bad_number["target"] = json!({"kind":"pr", "repo":"a/b", "number":"one", "headSha":sha, "baseSha":base});
     let mut bad_head = bad_number.clone();
     bad_head["target"]["number"] = json!(1);
     bad_head["target"]["headSha"] = json!(42);
     for (arguments, expected, detail) in [
         (missing_head, "headSha", "expected"), (missing_review, "review", "expected"),
-        (summary_array, "review.summary", "expected a string"), (missing_target, "prUrl or target", "expected"),
+        (missing_target, "prUrl or target", "expected"),
         (missing_all, "prUrl or target", "expected"), (missing_pr, "review.pr", "missing field"),
         (nested_target, "review.target", "top-level target"),
         (bad_number, "target.number", "expected u64"), (bad_head, "target.headSha", "expected a string"),
@@ -193,7 +227,16 @@ async fn review_publish_validates_input_and_example() {
         assert!(error.contains(expected), "{error}");
         assert!(error.contains(detail), "{error}");
     }
-    tools.call("review_publish", valid.clone()).await.expect("description example validates");
+    let published = tools.call("review_publish", valid.clone()).await.expect("description example validates");
+    assert!(published.get("warnings").is_none(), "{published}");
+    tools.call("review_publish", pr_form).await.expect("prUrl form validates");
+    // An anchor off the diff is dropped with a warning, not refused (C10).
+    let mut off_diff = valid.clone();
+    off_diff["review"]["highlights"][0]["anchor"]["startLine"] = json!(29);
+    off_diff["review"]["highlights"][0]["anchor"]["endLine"] = json!(30);
+    let published = tools.call("review_publish", off_diff).await.expect("off-diff anchor is not refused");
+    let warning = published["warnings"][0].as_str().unwrap();
+    assert!(warning.contains("dropped anchor src/lib.rs:29-30 (right)") && warning.contains("Valid right hunks in src/lib.rs: 10-24"), "{published}");
     valid["review"]["questions"] = json!(["Why?", {"question":"How?"}, {"text":"When?"}]);
     tools.call("review_publish", valid).await.expect("question forms validate");
 

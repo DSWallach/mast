@@ -102,7 +102,7 @@ pub(super) fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::MCP_ONLY[7],
-            description: "With workItemId, reuse a live chat on that item and send it the prompt using the composer's auto delivery (a running worker is steered, unlike a plain send_message note); set newChat to true to force a new chat. Create a chat in a Space (or without a Space on a device) with a harness and model. Mast tools, worker reports and Required Actions work for claude-code, codex and antigravity workers; worker approvals reach the user as prompts, and pending approvals wake the orchestrator. The new chat records your chat as its parent (parentChatId); a child in your Space inherits your work item and instructions. To run work on an allowed work item, pass `workItemId`: the child is started for that item (the same way Start Chat on an item is), attached to it with that item's effective instructions and execution setup, and a `prompt` is required when starting a new chat (`cwd` and `branch` come from the item, so they are refused). `workItemId` must be your own item, one of its descendants, or anything inside your project (the nearest ancestor marked as a project; see `work_outline_read_subtree`; create items with `work_outline_create_child`). If `workItemId` is a project that has a worker destination (e.g. its \"Tasks\" container), the chat starts for that destination. Without `workItemId`, a chat inside a project that has a worker destination (and a `prompt`) starts its worker on a NEW item created under that destination, titled from `title` or the prompt, instead of nesting under your own item. Finished workers (`archivable: true` in list_chats / get_chat) can be archived with `archive_chat`. A child reports back with `report_to_parent` (queued, batched into your next \"Worker updates:\" when you are idle); suggest a compact STATUS / RESULT / NEXT report of at most 5 lines, without restating the task; you can also collect its result with `wait_for_turn` / `read_chat`, or from the Required Actions it raises (use `work_outline_read_subtree` for open requests). Optionally send a first prompt and wait for the reply. Returns the new chat id. When you run inside a Mast chat, idempotency_key (idempotencyKey also works) is optional: when omitted Mast derives one from the call, your chat and the turn, so a retry in the same turn returns the same chat (never a duplicate); pass your own to retry in a later turn (the same key with different inputs is an error). The chat is created in your own Space on your device, with a sandbox no wider than yours (a child is Ask unless `autoApprove: true`, allowed only when you are on Auto).",
+            description: "With workItemId, reuse a live chat on that item and send it the prompt using the composer's auto delivery (a running worker is steered, unlike a plain send_message note); set newChat to true to force a new chat, and always for a reviewer or a second, parallel worker on the same item (without it the call reuses the live worker, and a reused idempotency key with different inputs is refused). Create a chat in a Space (or without a Space on a device) with a harness and model. Mast tools, worker reports and Required Actions work for claude-code, codex and antigravity workers; worker approvals reach the user as prompts, and pending approvals wake the orchestrator. The new chat records your chat as its parent (parentChatId); a child in your Space inherits your work item and instructions. To run work on an allowed work item, pass `workItemId`: the child is started for that item (the same way Start Chat on an item is), attached to it with that item's effective instructions and execution setup, and a `prompt` is required when starting a new chat (`cwd` and `branch` come from the item, so they are refused). `workItemId` must be your own item, one of its descendants, or anything inside your project (the nearest ancestor marked as a project; see `work_outline_read_subtree`; create items with `work_outline_create_child`). If `workItemId` is a project that has a worker destination (e.g. its \"Tasks\" container), the chat starts for that destination. Without `workItemId`, a chat inside a project that has a worker destination (and a `prompt`) starts its worker on a NEW item created under that destination, titled from `title` or the prompt, instead of nesting under your own item. Finished workers (`archivable: true` in list_chats / get_chat) can be archived with `archive_chat`. A child reports back with `report_to_parent` (queued, batched into your next \"Worker updates:\" when you are idle); suggest a compact STATUS / RESULT / NEXT report of at most 5 lines, without restating the task; you can also collect its result with `wait_for_turn` / `read_chat`, or from the Required Actions it raises (use `work_outline_read_subtree` for open requests). Optionally send a first prompt and wait for the reply. Returns the new chat id. When you run inside a Mast chat, idempotency_key (idempotencyKey also works) is optional: when omitted Mast derives one from the call, your chat and the turn, so a retry in the same turn returns the same chat (never a duplicate); pass your own to retry in a later turn (the same key with different inputs is an error). The chat is created in your own Space on your device, with a sandbox no wider than yours (a child is Ask unless `autoApprove: true`, allowed only when you are on Auto).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -351,7 +351,7 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                 "commit": { "type": "string" },
                 "reason": { "type": "string" },
                 "owner": { "type": "string", "description": "Owner item." },
-                "linkedReqIds": { "type": "array", "items": { "type": "string" }, "description": "Plan REQ ids; [] clears." },
+                "linkedReqIds": { "type": "array", "maxItems": 64, "items": { "type": "string" }, "description": "Plan REQ ids, at most 64; [] clears." },
                 "watchGlobs": { "type": "array", "items": { "type": "string" }, "description": "Repo globs." },
                 "projectId": { "type": "string", "description": "Defaults to your project." },
                 "idempotencyKey": turn_idempotency_key_schema()
@@ -472,7 +472,7 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                     "workItemId": { "type": "string", "description": "Defaults to your chat's item." },
                     "status": { "type": "string", "enum": ["active", "completed"] },
                     "waitingUntil": { "type": ["integer", "null"], "description": "Unix milliseconds, or null to clear." },
-                    "waitingReason": { "type": ["string", "null"], "description": "Short reason, or null to clear." },
+                    "waitingReason": { "type": ["string", "null"], "maxLength": 200, "description": "Short reason, at most 200 characters, or null to clear." },
                     "idempotencyKey": optional_idempotency_key_schema()
                 },
                 "required": [],
@@ -749,7 +749,7 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: agent_tool_names::REVIEW_PUBLISH,
-            description: "Publish a review for a PR or committed branch range. summary is one string of 3–8 lines separated by newlines. Risk: none means no risk, low means limited risk, med means material risk, high means severe risk. Hunks and anchors must match valid merge-base diff hunks; errors list the valid hunks. Verdict hints and suggested comments are never posted. Example: {\"prUrl\":\"https://github.com/a/b/pull/1\",\"headSha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"review\":{\"schema\":\"mast.review/v1\",\"pr\":{\"repo\":\"a/b\",\"number\":1,\"headSha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"baseSha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"summary\":\"Reviewed changes\\nChecked tests\\nNo findings\",\"steps\":[],\"highlights\":[],\"questions\":[],\"suggestedComments\":[]}}",
+            description: intern(format!("Publish a review for a PR or committed branch range. summary is one string of 3–8 lines separated by newlines, never an array. Every step needs id, title, file, hunks [{{newStart, newEnd}}], what, why, risk, riskNote and tags. Risk: none means no risk, low means limited risk, med means material risk, high means severe risk. Step hunks must match valid merge-base diff hunks; errors list the valid hunks. A highlight or suggested-comment anchor outside the diff does not refuse the review: it is moved onto a hunk of the same file and side within {} lines, or dropped, and the reply's warnings name each one with the valid hunks. Verdict hints and suggested comments are never posted. Example: {}", mast_proto::REVIEW_REANCHOR_LINES, mast_proto::agent_tools::REVIEW_PUBLISH_EXAMPLE)),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -792,7 +792,7 @@ fn review_schema() -> Value {
     json!({"type": "object", "properties": {
         "schema": {"type": "string", "enum": ["mast.review/v1"]},
         "pr": {"type": "object", "properties": {"repo": {"type": "string"}, "number": {"type": "integer", "minimum": 0}, "headSha": {"type": "string"}, "baseSha": {"type": "string"}}, "required": ["repo", "number", "headSha", "baseSha"]},
-        "summary": {"type": "string"}, "verdictHint": {"type": "string"},
+        "summary": {"type": "string", "description": "One string of 3–8 lines separated by newlines; an array is refused."}, "verdictHint": {"type": "string"},
         "steps": {"type": "array", "items": {"type": "object", "properties": {
             "id": {"type": "string"}, "title": {"type": "string"}, "file": {"type": "string"},
             "hunks": {"type": "array", "items": {"type": "object", "properties": {"newStart": {"type": "integer", "minimum": 0}, "newEnd": {"type": "integer", "minimum": 0}, "hunkHash": {"type": "string"}}, "required": ["newStart", "newEnd"]}},
@@ -955,9 +955,9 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
             name: agent_tool_names::DIRECTIVE_PROPOSE,
             description: "Record a rule, decision or preference the user stated. Cite their message (sourceMessageId); list what it replaces (supersedes).",
             input_schema: json!({"type":"object","properties":{
-                "text":{"type":"string"},
+                "text":{"type":"string","maxLength":400},
                 "kind":{"type":"string","enum":["rule","decision","preference"]},
-                "topic":{"type":"string"},
+                "topic":{"type":"string","maxLength":64,"description":"Lowercase slug (a-z, 0-9, . _ -) such as cargo.slots."},
                 "scope":{"type":"string","enum":["project","item","spaceRoot"]},
                 "sourceMessageId":{"type":"string"},
                 "sourceExcerpt":{"type":"string"},
@@ -1019,7 +1019,7 @@ pub(super) fn approved_build_catalog() -> Vec<ToolDef> {
     ]
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) enum ToolCatalogProfile {
     #[default]
     Full,
@@ -1261,7 +1261,10 @@ impl ToolCatalogProfile {
                 tool.description = "Read this chat's published review, or null. Select with prUrl or target (kind pr or branch, headSha, repo, base fields); omit both for the latest.";
             }
             agent_tool_names::REVIEW_PUBLISH => {
-                tool.description = "Publish a mast.review/v1 review with target (or prUrl+headSha+review.pr), 3-8 line summary, steps, highlights, questions and suggestedComments.";
+                // Names the step fields in one line instead of typing them in
+                // the schema (per-tool budget); the first invalid call's error
+                // carries the complete example (C29).
+                tool.description = "Publish a mast.review/v1 review for target (or prUrl+headSha+review.pr). summary: one string. Steps need id, title, file, hunks[{newStart,newEnd}], what, why, risk, riskNote, tags. Off-diff anchors: warnings.";
                 tool.input_schema["properties"]["review"] = json!({
                     "type": "object",
                     "properties": {

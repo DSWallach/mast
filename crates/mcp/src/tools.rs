@@ -863,17 +863,15 @@ impl Tools {
             },
             "localDeviceId": local_device,
             "workspaceScope": engine.get("workspaceScope").cloned().unwrap_or(Value::Null),
-            "workOutlineTools": if origin.is_some() {
-                json!(agent_tool_names::WORK_OUTLINE)
-            } else {
-                json!([])
-            },
-            "artifactTools": if origin.is_some() {
-                json!(agent_tool_names::ARTIFACTS)
-            } else {
-                json!([])
-            },
-            "note": if origin.is_some() {
+            "workOutlineTools": visible_tools(origin, &agent_tool_names::WORK_OUTLINE),
+            "artifactTools": visible_tools(origin, &agent_tool_names::ARTIFACTS),
+            "note": if origin.is_some_and(|o| leaf_role(o.catalog_role)) {
+                "Messages you send are attributed to this chat. Your role's catalog \
+                 (tools/list) is the full set of Mast tools you can call; report to your \
+                 parent with report_to_parent. A chat a paired device created here shows \
+                 parentChatId null and a remoteParent instead: report_to_parent still \
+                 reaches that chat on the device."
+            } else if origin.is_some() {
                 "Messages you send are attributed to this chat; it cannot message itself. \
                  A chat a paired device created here shows parentChatId null and a \
                  remoteParent instead: report_to_parent still works and reaches that \
@@ -2455,6 +2453,15 @@ impl Tools {
             reach,
             Reach::Child | Reach::ArchiveScope | Reach::CommunicationScope
         );
+        // `whoami` names the caller's own chat, as the server instructions say.
+        let key = if is_whoami(key) {
+            if !allow_self || reach == Reach::MessageScope {
+                anyhow::bail!("\"whoami\" is your own chat ({}); this tool cannot target it", origin.chat_id);
+            }
+            origin.chat_id.as_str()
+        } else {
+            key
+        };
         // Admin chats reach their whole Space for everything but interrupt/respond.
         let admin_ok = reach != Reach::Child;
         let all = self.mast.chats().await?;
@@ -2893,6 +2900,24 @@ enum Reach {
 
 /// Whether the token's Chat may reach `chat`: one it created (Mast-created
 /// children carry the creating Chat as `parentChatId`), or itself.
+/// Whether a chat key is the `whoami` alias for the caller's own chat.
+fn leaf_role(role: Option<mast_proto::AgentRoleProfile>) -> bool {
+    matches!(role, Some(mast_proto::AgentRoleProfile::Worker | mast_proto::AgentRoleProfile::Verifier))
+}
+
+/// The tools of `names` the caller's role catalog lists; none outside a chat.
+fn visible_tools(origin: Option<&AgentOrigin>, names: &[&'static str]) -> Value {
+    let Some(origin) = origin else { return json!([]) };
+    json!(names
+        .iter()
+        .filter(|name| tool_catalog::tool_visible(origin.catalog_role, name))
+        .collect::<Vec<_>>())
+}
+
+fn is_whoami(key: &str) -> bool {
+    key.trim().eq_ignore_ascii_case("whoami")
+}
+
 fn reachable(origin: &AgentOrigin, chat: &Chat, allow_self: bool, admin_ok: bool) -> bool {
     chat.parent_chat_id.as_deref() == Some(origin.chat_id.as_str())
         || (allow_self && chat.id == origin.chat_id)
