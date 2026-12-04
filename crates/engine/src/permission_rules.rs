@@ -612,7 +612,7 @@ pub fn git_config_runs_programs(cwd: &Path, env: &[(&str, &str)]) -> bool {
             break;
         }
     }
-    let output = std::process::Command::new("git")
+    let output = mast_harness::git_command()
         .arg("-C")
         .arg(cwd)
         .args(["config", "--get-regexp", GIT_PROGRAM_KEYS])
@@ -641,7 +641,7 @@ pub fn git_config_runs_programs(cwd: &Path, env: &[(&str, &str)]) -> bool {
 /// `git status` and `git diff` run when they refresh the index. `git rev-parse
 /// --git-path` follows `core.hooksPath`. A failure to ask git counts as yes.
 fn git_index_hook_present(cwd: &Path, env: &[(&str, &str)]) -> bool {
-    let output = std::process::Command::new("git")
+    let output = mast_harness::git_command()
         .arg("-C")
         .arg(cwd)
         .args(["rev-parse", "--git-path", "hooks/post-index-change"])
@@ -1609,7 +1609,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let env = [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")];
         let dir = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new("git")
+        let status = mast_harness::git_command()
             .arg("-C")
             .arg(dir.path())
             .args(["init", "-q"])
@@ -1666,7 +1666,7 @@ mod tests {
         let env = [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")];
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
+            let status = mast_harness::git_command()
                 .arg("-C")
                 .arg(dir.path())
                 .args(args)
@@ -1741,7 +1741,7 @@ mod tests {
         let nested = dir.path().join("src/nested");
         std::fs::create_dir_all(&nested).unwrap();
         let nested_git = |args: &[&str]| {
-            assert!(std::process::Command::new("git").arg("-C").arg(&nested).args(args).envs(env).output().unwrap().status.success());
+            assert!(mast_harness::git_command().arg("-C").arg(&nested).args(args).envs(env).output().unwrap().status.success());
         };
         nested_git(&["init", "-q"]);
         nested_git(&["config", "core.fsmonitor", "./hook"]);

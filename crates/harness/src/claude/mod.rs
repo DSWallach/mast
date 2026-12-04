@@ -1618,7 +1618,7 @@ mod tests {
         assert_eq!(user("TRUE"), BashCwd { set: false, pinned: true });
         assert_eq!(user("0"), BashCwd { set: false, pinned: false });
         assert_eq!(user(""), BashCwd { set: false, pinned: false });
-        assert_eq!(bash_cwd_for_run(false, Some(std::ffi::OsStr::new("0"))).set, false);
+        assert!(!bash_cwd_for_run(false, Some(std::ffi::OsStr::new("0"))).set);
 
         // The spawned command, when Mast's own environment doesn't set it.
         if std::env::var_os(BASH_CWD_ENV).is_some() {
