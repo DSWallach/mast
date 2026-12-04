@@ -547,7 +547,7 @@ fn git_read_only_rule(sub: &str, rest: &[String], writes: bool) -> Option<&'stat
         "blame" if !writes => Some("Bash(git blame:*)"),
         "shortlog" if !writes => Some("Bash(git shortlog:*)"),
         // `-O` opens the matches in a pager program.
-        "grep" if !writes && !rest.iter().any(|a| a.starts_with("-O")) && !has(&["--open-files-in-pager", "--textconv"]) => {
+        "grep" if !writes && !rest.iter().any(|a| git_grep_short_cluster_opens_pager(a)) && !has(&["--open-files-in-pager", "--textconv"]) => {
             Some("Bash(git grep:*)")
         }
         "worktree" if rest.first().map(String::as_str) == Some("list") => Some("Bash(git worktree list:*)"),
@@ -556,6 +556,24 @@ fn git_read_only_rule(sub: &str, rest: &[String], writes: bool) -> Option<&'stat
         "tag" if git_tag_lists_only(rest) => Some("Bash(git tag -l:*)"),
         _ => None,
     }
+}
+
+/// Whether a `git grep` word is a short-option cluster holding `-O`, as in
+/// `-nO<cmd>`. The cluster is read letter by letter like git does: a letter
+/// that takes a value (`-e`, `-f`, `-A`, `-B`, `-C`, `-m`) ends it, so `-eO`
+/// is the pattern `O`.
+fn git_grep_short_cluster_opens_pager(arg: &str) -> bool {
+    let Some(letters) = arg.strip_prefix('-').filter(|rest| !rest.starts_with('-')) else {
+        return false;
+    };
+    for letter in letters.chars() {
+        match letter {
+            'O' => return true,
+            'e' | 'f' | 'A' | 'B' | 'C' | 'm' => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// `git tag -l`/`--list` with patterns and listing options only.
@@ -643,8 +661,8 @@ fn git_subcommand(args: &[String]) -> Option<&str> {
 }
 
 /// What a read-only sandbox lets a shell command do: every segment must be in
-/// the read-only class ([`default_command_rule`]), `cargo
-/// metadata` or a bare `env`/`printenv` listing, with only formatting
+/// the read-only class ([`default_command_rule`]) or a bare
+/// `env`/`printenv` listing, with only formatting
 /// variables set in front. Git commands also need `git_safe` (the
 /// repository's config runs no programs, see [`git_config_runs_programs`])
 /// and must come before any `cd`. On refusal, the message names the segment
@@ -688,11 +706,10 @@ pub fn read_only_check(command: &Value, git_safe: &mut dyn FnMut() -> bool) -> R
             || plain_read_only_rule(program, args).is_some()
             // `git fetch` is left out: the remote's upload-pack, transport,
             // credential helper, askpass and the hooks it triggers are all
-            // programs the repository's config chooses.
-            || (program == "cargo"
-                && args.first().map(String::as_str) == Some("metadata")
-                && !args.iter().any(|a| a.starts_with("-Z"))
-                && !has_option(args, &["--config"]))
+            // programs the repository's config chooses. So is `cargo
+            // metadata`: `.cargo/config.toml` and `rust-toolchain.toml` pick
+            // the rustc (and wrapper) it runs, and it can write `Cargo.lock`
+            // and reach the network.
             || (matches!(program, "env" | "printenv") && args.is_empty());
         if !allowed {
             return Err(read_only_refusal(&shown, "it is not a read-only command"));
@@ -978,10 +995,8 @@ fn aws_read_only(args: &[String]) -> Option<&'static str> {
         }
         // `--outfile` writes a file; `--endpoint-url` sends the request (and
         // anything in it) to any host; `--ca-bundle` trusts any file as a CA.
-        if ["--outfile", "--endpoint-url", "--ca-bundle"]
-            .iter()
-            .any(|flag| arg == flag || arg.strip_prefix(flag).is_some_and(|rest| rest.starts_with('=')))
-        {
+        // aws-cli also accepts a shortened option (`--endpoint=`, `--ca=`).
+        if has_option(std::slice::from_ref(arg), &["--outfile", "--endpoint-url", "--ca-bundle"]) {
             return None;
         }
         let valueless = arg.starts_with("--no-") || AWS_VALUELESS_FLAGS.contains(&arg.as_str());
@@ -1059,5 +1074,39 @@ mod tests {
             assert!(read_only_check(&Value::String(command.into()), &mut || true).is_err(), "{command}");
         }
         assert_eq!(read_only_check(&Value::String("git status".into()), &mut || true), Ok(()));
+    }
+
+    #[test]
+    fn git_grep_pager_inside_short_option_cluster_is_blocked() {
+        for command in ["git grep -nO'touch x' x", "git grep -iOvi x", "git grep -O x", "git grep -nOvi x"] {
+            assert_eq!(default_command_rule(&argv(command)), None, "{command}");
+            assert!(read_only_check(&Value::String(command.into()), &mut || true).is_err(), "{command}");
+        }
+        // An O after a value-taking short option is that option's value.
+        for command in ["git grep -eO x", "git grep -n x", "git grep -A3 -n x", "git grep -fO x"] {
+            assert!(default_command_rule(&argv(command)).is_some(), "{command}");
+        }
+    }
+
+    #[test]
+    fn cargo_metadata_is_not_read_only() {
+        for command in ["cargo metadata", "cargo metadata --format-version 1 | jq .packages"] {
+            let message = read_only_check(&Value::String(command.into()), &mut || true).unwrap_err();
+            assert!(message.contains("not a read-only command"), "{message}");
+        }
+    }
+
+    #[test]
+    fn aws_shortened_blocked_options_stay_blocked() {
+        for command in [
+            "aws ec2 describe-instances --endpoint=http://x",
+            "aws ec2 describe-instances --endpoint http://x",
+            "aws ec2 describe-instances --ca=/tmp/x",
+            "aws ec2 describe-vpcs --endpoint-u=http://x",
+            "aws lambda get-function --function-name f --ca-b /tmp/x",
+        ] {
+            assert_eq!(default_command_rule(&argv(command)), None, "{command}");
+        }
+        assert!(default_command_rule(&argv("aws ec2 describe-instances --region us-east-1")).is_some());
     }
 }

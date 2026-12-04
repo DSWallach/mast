@@ -319,10 +319,13 @@ impl ClaudeHarness {
         })
     }
 
-    /// Set [`BASH_CWD_ENV`] for a Rules-mode run, unless the user set it.
+    /// Set [`BASH_CWD_ENV`] for a Rules-mode run, unless the user set it, and
+    /// always for a read-only run: its Bash check probes the git config of
+    /// the run's cwd, so a `cd` must not carry into a later `git log`.
     fn apply_bash_working_dir(cmd: &mut Command, request: &RunRequest) {
         let rules_mode = request.approval_rules && !request.auto_approve;
-        if bash_cwd_for_run(rules_mode, std::env::var_os(BASH_CWD_ENV).as_deref()).set {
+        let read_only = request.sandbox == mast_proto::SandboxLevel::ReadOnly;
+        if read_only || bash_cwd_for_run(rules_mode, std::env::var_os(BASH_CWD_ENV).as_deref()).set {
             cmd.env(BASH_CWD_ENV, "1");
         }
     }
@@ -1698,11 +1701,17 @@ mod tests {
         assert_eq!(user(""), BashCwd { set: false, pinned: false });
         assert!(!bash_cwd_for_run(false, Some(std::ffi::OsStr::new("0"))).set);
 
+        let harness = ClaudeHarness::default();
+        // A read-only run always pins, whatever Mast's own environment says.
+        let read_only = harness.build_command(&PathBuf::from("/bin/claude"), &sandbox_request("read-only", false), vec![], Default::default(), None);
+        assert!(
+            read_only.as_std().get_envs().any(|(k, v)| k == BASH_CWD_ENV && v == Some(std::ffi::OsStr::new("1"))),
+            "read-only"
+        );
         // The spawned command, when Mast's own environment doesn't set it.
         if std::env::var_os(BASH_CWD_ENV).is_some() {
             return;
         }
-        let harness = ClaudeHarness::default();
         let env = |rules: bool, auto: bool| {
             let mut request = plain_request();
             request.approval_rules = rules;
