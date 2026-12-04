@@ -25,8 +25,16 @@ const TRANSFER_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_TRANSFER_FILES: usize = 32;
 /// Bytes of bundle files one peer may hold at once.
 const MAX_TRANSFER_BYTES: u64 = 2 * PEER_GIT_MAX_BUNDLE_BYTES;
-/// Branches (and so worktrees) one peer may have on this device.
-const MAX_PEER_BRANCHES: usize = 32;
+/// Branches (and so worktrees) one peer may have on this device, unless
+/// `MAST_PEER_WORKTREE_LIMIT` says otherwise.
+const DEFAULT_MAX_PEER_BRANCHES: usize = 32;
+/// A peer worktree unused for this many days may be pruned to make room,
+/// unless `MAST_PEER_WORKTREE_IDLE_DAYS` says otherwise.
+const DEFAULT_PEER_IDLE_DAYS: u64 = 7;
+/// A worktree used this recently is never pruned, even when its branch is merged.
+const PRUNE_GRACE: Duration = Duration::from_secs(60 * 60);
+/// Candidates named in a refusal.
+const REFUSAL_CANDIDATES: usize = 3;
 /// One git command (a fetch of a large bundle is the slowest) may run this long.
 const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// All the git commands of one apply or bundle job together.
@@ -348,6 +356,74 @@ pub fn apply_bundle(
     branch: &str,
     size: u64,
 ) -> Result<PeerGitApplyReply, String> {
+    apply_bundle_with(root, peer_id, repo, transfer_id, branch, size, &PeerWorktreePolicy::from_env(), SystemTime::now(), &process_runs_in)
+}
+
+/// How many worktrees one peer may hold on this device and when an unused one
+/// may be pruned to make room for a new branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerWorktreePolicy {
+    pub limit: usize,
+    pub idle_age: Duration,
+}
+
+impl Default for PeerWorktreePolicy {
+    fn default() -> Self {
+        Self { limit: DEFAULT_MAX_PEER_BRANCHES, idle_age: Duration::from_secs(DEFAULT_PEER_IDLE_DAYS * 24 * 60 * 60) }
+    }
+}
+
+impl PeerWorktreePolicy {
+    /// The default, with `MAST_PEER_WORKTREE_LIMIT` (a positive count) and
+    /// `MAST_PEER_WORKTREE_IDLE_DAYS` (whole days) applied when set and valid.
+    pub fn from_env() -> Self {
+        Self::from_values(
+            std::env::var("MAST_PEER_WORKTREE_LIMIT").ok().as_deref(),
+            std::env::var("MAST_PEER_WORKTREE_IDLE_DAYS").ok().as_deref(),
+        )
+    }
+
+    fn from_values(limit: Option<&str>, idle_days: Option<&str>) -> Self {
+        let mut policy = Self::default();
+        if let Some(limit) = limit.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0) {
+            policy.limit = limit;
+        }
+        if let Some(days) = idle_days.and_then(|v| v.trim().parse::<u64>().ok()) {
+            policy.idle_age = Duration::from_secs(days.saturating_mul(24 * 60 * 60));
+        }
+        policy
+    }
+
+    fn idle_days(&self) -> u64 {
+        self.idle_age.as_secs() / (24 * 60 * 60)
+    }
+}
+
+/// Whether any process on this device has its working directory inside
+/// `dir` (a chat, a build or a command still using the worktree). Read from
+/// `/proc` on Linux; elsewhere nothing is detected and only the recent-use
+/// grace protects a worktree.
+fn process_runs_in(dir: &Path) -> bool {
+    let Ok(dir) = std::fs::canonicalize(dir) else { return false };
+    let Ok(entries) = std::fs::read_dir("/proc") else { return false };
+    entries.flatten().any(|entry| {
+        entry.file_name().to_str().is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
+            && std::fs::read_link(entry.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(&dir))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_bundle_with(
+    root: &Path,
+    peer_id: &str,
+    repo: &Path,
+    transfer_id: &str,
+    branch: &str,
+    size: u64,
+    policy: &PeerWorktreePolicy,
+    now: SystemTime,
+    busy: &dyn Fn(&Path) -> bool,
+) -> Result<PeerGitApplyReply, String> {
     if !valid_branch(branch) {
         return Err("branch name has characters or a shape a peer branch cannot have".into());
     }
@@ -383,7 +459,7 @@ pub fn apply_bundle(
     let incoming = format!("refs/peer-incoming/{slug}/{branch}");
     let fetch = format!("+{wanted}:{incoming}");
     git(&repo, &["-c", "transfer.fsckObjects=true", "fetch", "--no-tags", "--quiet", &bundle, &fetch])?;
-    let result = place_branch(&repo, &slug, &peer_ref_name, &incoming, branch);
+    let result = place_branch(&repo, &slug, &peer_ref_name, &incoming, branch, policy, now, busy);
     let _ = without_job_budget(|| git(&repo, &["update-ref", "-d", &incoming]));
     let (head, worktree) = result?;
     Ok(PeerGitApplyReply {
@@ -394,18 +470,185 @@ pub fn apply_bundle(
     })
 }
 
-fn place_branch(repo: &Path, slug: &str, peer_ref_name: &str, incoming: &str, branch: &str) -> Result<(String, PathBuf), String> {
+/// One of a peer's worktrees, as seen when making room for a new one.
+struct PeerWorktree {
+    path: PathBuf,
+    branch_ref: String,
+    last_used: SystemTime,
+    merged: bool,
+    /// Why it may not be pruned; `None` when it may.
+    keep: Option<&'static str>,
+}
+
+/// The branch a peer branch counts as merged into: the device's `main`, else
+/// `master`, else `origin/main`.
+fn main_ref(repo: &Path) -> Option<&'static str> {
+    ["refs/heads/main", "refs/heads/master", "refs/remotes/origin/main"]
+        .into_iter()
+        .find(|r| git_ok(repo, &["show-ref", "--verify", "--quiet", r]))
+}
+
+/// The latest sign of use of a worktree: its last commit, its index and HEAD
+/// (touched by any checkout, add or status) and its top folder.
+fn last_used(worktree: &Path) -> SystemTime {
+    let mut latest = SystemTime::UNIX_EPOCH;
+    let mut seen = |t: SystemTime| latest = latest.max(t);
+    if let Ok(secs) = git(worktree, &["log", "-1", "--format=%ct"]).map(|s| s.trim().parse::<u64>().unwrap_or(0)) {
+        seen(SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+    }
+    for name in ["index", "HEAD"] {
+        if let Ok(path) = git(worktree, &["rev-parse", "--git-path", name]) {
+            let path = worktree.join(path.trim());
+            if let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) {
+                seen(modified);
+            }
+        }
+    }
+    if let Ok(modified) = std::fs::metadata(worktree).and_then(|m| m.modified()) {
+        seen(modified);
+    }
+    latest
+}
+
+fn survey_peer_worktrees(
+    repo: &Path,
+    owned: &[(PathBuf, String)],
+    policy: &PeerWorktreePolicy,
+    now: SystemTime,
+    busy: &dyn Fn(&Path) -> bool,
+) -> Vec<PeerWorktree> {
+    let main = main_ref(repo);
+    let mut out: Vec<PeerWorktree> = owned
+        .iter()
+        .map(|(path, branch_ref)| {
+            let last_used = last_used(path);
+            let age = now.duration_since(last_used).unwrap_or_default();
+            let merged = main.is_some_and(|main| git_ok(repo, &["merge-base", "--is-ancestor", branch_ref, main]));
+            let keep = if !path.exists() {
+                None
+            } else if age < PRUNE_GRACE {
+                Some("used in the last hour")
+            } else if !merged && age < policy.idle_age {
+                Some("not merged and used recently")
+            } else if !git(path, &["status", "--porcelain"]).is_ok_and(|s| s.is_empty()) {
+                Some("uncommitted changes")
+            } else if busy(path) {
+                Some("a process is running in it")
+            } else {
+                None
+            };
+            PeerWorktree { path: path.clone(), branch_ref: branch_ref.clone(), last_used, merged, keep }
+        })
+        .collect();
+    out.sort_by_key(|w| w.last_used);
+    out
+}
+
+/// Remove this peer's merged or idle, clean, unused worktrees. A merged
+/// branch goes with its worktree; an unmerged one stays, so sending it again
+/// brings its worktree back. Returns the worktrees removed.
+fn prune_peer_worktrees(repo: &Path, candidates: &[PeerWorktree]) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    for w in candidates.iter().filter(|w| w.keep.is_none()) {
+        let path = w.path.to_string_lossy();
+        // Without --force: git refuses a worktree with changes or untracked files.
+        let gone = if w.path.exists() { git(repo, &["worktree", "remove", &path]).is_ok() } else { git(repo, &["worktree", "prune"]).is_ok() };
+        if !gone {
+            continue;
+        }
+        if w.merged
+            && let Some(name) = w.branch_ref.strip_prefix("refs/heads/")
+        {
+            let _ = git(repo, &["branch", "-D", "--quiet", name]);
+        }
+        tracing::info!(worktree = %w.path.display(), merged = w.merged, "pruned an unused peer worktree to make room");
+        removed.push(w.path.clone());
+    }
+    removed
+}
+
+fn days_ago(now: SystemTime, then: SystemTime) -> String {
+    let days = now.duration_since(then).unwrap_or_default().as_secs() / (24 * 60 * 60);
+    match days {
+        0 => "today".to_string(),
+        1 => "1 day ago".to_string(),
+        n => format!("{n} days ago"),
+    }
+}
+
+fn limit_refusal(policy: &PeerWorktreePolicy, held: usize, survey: &[PeerWorktree], now: SystemTime) -> String {
+    let oldest: Vec<String> = survey
+        .iter()
+        .take(REFUSAL_CANDIDATES)
+        .map(|w| {
+            format!(
+                "{} ({}, last used {}, kept: {})",
+                w.path.display(),
+                w.branch_ref.trim_start_matches("refs/heads/"),
+                days_ago(now, w.last_used),
+                w.keep.unwrap_or("could not be removed"),
+            )
+        })
+        .collect();
+    format!(
+        "this peer already has {held} worktrees on this device (limit {limit}) and none could be pruned: a worktree is pruned only \
+         when its branch is merged into main or it has been unused for {days} days, it has no uncommitted changes and nothing runs in it. \
+         Oldest: {list}. Free one by committing or discarding its changes and running `git worktree remove <path>` on this device, \
+         or raise MAST_PEER_WORKTREE_LIMIT (or lower MAST_PEER_WORKTREE_IDLE_DAYS) for this device's Mast",
+        limit = policy.limit,
+        days = policy.idle_days(),
+        list = if oldest.is_empty() { "none".to_string() } else { oldest.join("; ") },
+    )
+}
+
+/// Make room for one more worktree of this peer: when it holds `policy.limit`
+/// or more, prune its merged or idle ones first and refuse only if it still
+/// does. Returns the worktree list as it now stands.
+fn make_room(
+    repo: &Path,
+    slug: &str,
+    all: Vec<(PathBuf, Option<String>)>,
+    policy: &PeerWorktreePolicy,
+    now: SystemTime,
+    busy: &dyn Fn(&Path) -> bool,
+) -> Result<Vec<(PathBuf, Option<String>)>, String> {
+    let prefix = format!("refs/heads/peer/{slug}/");
+    let owned = |all: &[(PathBuf, Option<String>)]| -> Vec<(PathBuf, String)> {
+        all.iter()
+            .filter_map(|(p, b)| b.as_deref().filter(|b| b.starts_with(&prefix)).map(|b| (p.clone(), b.to_string())))
+            .collect()
+    };
+    if owned(&all).len() < policy.limit {
+        return Ok(all);
+    }
+    prune_peer_worktrees(repo, &survey_peer_worktrees(repo, &owned(&all), policy, now, busy));
+    let all = worktrees(repo)?;
+    let held = owned(&all);
+    if held.len() >= policy.limit {
+        let survey = survey_peer_worktrees(repo, &held, policy, now, busy);
+        return Err(limit_refusal(policy, held.len(), &survey, now));
+    }
+    Ok(all)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_branch(
+    repo: &Path,
+    slug: &str,
+    peer_ref_name: &str,
+    incoming: &str,
+    branch: &str,
+    policy: &PeerWorktreePolicy,
+    now: SystemTime,
+    busy: &dyn Fn(&Path) -> bool,
+) -> Result<(String, PathBuf), String> {
     let head = git(repo, &["rev-parse", "--verify", &format!("{incoming}^{{commit}}")])?;
     let full_ref = format!("refs/heads/{peer_ref_name}");
     let all = worktrees(repo)?;
     let checked_out = all.iter().find(|(_, b)| b.as_deref() == Some(full_ref.as_str())).map(|(p, _)| p.clone());
     let exists = git_ok(repo, &["show-ref", "--verify", "--quiet", &full_ref]);
     if !exists {
-        let prefix = format!("refs/heads/peer/{slug}/");
-        let in_use = all.iter().filter(|(_, b)| b.as_deref().is_some_and(|b| b.starts_with(&prefix))).count();
-        if in_use >= MAX_PEER_BRANCHES {
-            return Err(format!("this peer already has {MAX_PEER_BRANCHES} worktrees on this device; remove some (`git worktree remove`) first"));
-        }
+        let all = make_room(repo, slug, all, policy, now, busy)?;
         let target = worktree_target(repo, slug, branch)?;
         if all.iter().any(|(p, _)| p == &target) || target.exists() {
             return Err(format!("{} is already in use by another branch", target.display()));
@@ -431,6 +674,8 @@ fn place_branch(repo: &Path, slug: &str, peer_ref_name: &str, incoming: &str, br
         }
         return Ok((head, worktree));
     }
+    // The branch is here without a worktree (pruned earlier): it needs room again.
+    let all = make_room(repo, slug, all, policy, now, busy)?;
     if current != head {
         git(repo, &["update-ref", &full_ref, &head, &current])?;
     }
@@ -787,6 +1032,99 @@ mod tests {
         assert!(put_chunk(&root, "peer-one", "transfer-extra", 0, b"x").unwrap_err().contains("already"));
         assert_eq!(put_chunk(&root, "peer-one", "transfer-00", 1, b"y").unwrap(), 2, "a transfer already under way continues");
         assert_eq!(put_chunk(&root, "peer-two", "transfer-extra", 0, b"x").unwrap(), 1, "the limit is per peer");
+    }
+
+    #[test]
+    fn the_worktree_limit_and_idle_age_come_from_settings_with_safe_defaults() {
+        let default = PeerWorktreePolicy::default();
+        assert_eq!(default.limit, 32);
+        assert_eq!(default.idle_days(), 7);
+        assert_eq!(PeerWorktreePolicy::from_values(None, None), default);
+        let set = PeerWorktreePolicy::from_values(Some("64"), Some(" 3 "));
+        assert_eq!((set.limit, set.idle_days()), (64, 3));
+        let bad = PeerWorktreePolicy::from_values(Some("0"), Some("soon"));
+        assert_eq!(bad, default, "a zero limit or an unreadable age keeps the default");
+    }
+
+    /// Send `branch` from `sender` and apply it with `policy` as if at `now`.
+    fn send(
+        sender: &Path,
+        root: &Path,
+        repo: &Path,
+        branch: &str,
+        policy: &PeerWorktreePolicy,
+        now: SystemTime,
+        busy: &dyn Fn(&Path) -> bool,
+    ) -> Result<PeerGitApplyReply, String> {
+        let bundle = sender.join(format!("{}.bundle", branch.replace('/', "-")));
+        if !bundle.exists() {
+            run(sender, &["bundle", "create", "-q", bundle.to_str().unwrap(), &format!("refs/heads/{branch}")]);
+        }
+        let transfer = format!("transfer-{}", branch.replace('/', "-"));
+        let size = std::fs::metadata(&bundle).unwrap().len();
+        if std::fs::metadata(incoming_path(root, "peer-one", &transfer).unwrap()).map(|m| m.len()).unwrap_or(0) != size {
+            upload(root, "peer-one", &transfer, &bundle);
+        }
+        apply_bundle_with(root, "peer-one", repo, &transfer, branch, size, policy, now, busy)
+    }
+
+    #[test]
+    fn a_full_peer_prunes_merged_and_idle_worktrees_and_keeps_dirty_busy_and_recent_ones() {
+        let receiver = tempfile::tempdir().unwrap();
+        let repo = receiver.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        repo_with_commit(&repo);
+        let sender = receiver.path().join("sender");
+        run(receiver.path(), &["clone", "-q", repo.to_str().unwrap(), sender.to_str().unwrap()]);
+        // `merged` holds nothing main lacks; each other branch adds a commit.
+        run(&sender, &["branch", "merged"]);
+        for name in ["b", "c", "d"] {
+            run(&sender, &["checkout", "-q", "-b", name, "main"]);
+            std::fs::write(sender.join(format!("{name}.txt")), "x\n").unwrap();
+            run(&sender, &["add", "."]);
+            run(&sender, &["commit", "-q", "-m", name]);
+        }
+        let root = receiver.path().join("transfers");
+        let policy = PeerWorktreePolicy { limit: 2, idle_age: Duration::from_secs(7 * 24 * 60 * 60) };
+        let never = |_: &Path| false;
+        let real_now = SystemTime::now();
+        let in_two_hours = real_now + Duration::from_secs(2 * 60 * 60);
+        let in_a_month = real_now + Duration::from_secs(30 * 24 * 60 * 60);
+
+        let merged = send(&sender, &root, &repo, "merged", &policy, real_now, &never).unwrap();
+        let b = send(&sender, &root, &repo, "b", &policy, real_now, &never).unwrap();
+
+        // At the limit, a merged worktree used in the last hour still counts: refused, naming the candidates.
+        let refused = send(&sender, &root, &repo, "c", &policy, real_now, &never).unwrap_err();
+        assert!(refused.contains("2 worktrees") && refused.contains("limit 2"), "{refused}");
+        assert!(refused.contains("used in the last hour") && refused.contains(&merged.worktree_path), "{refused}");
+        assert!(refused.contains("git worktree remove") && refused.contains("MAST_PEER_WORKTREE_LIMIT"), "{refused}");
+
+        // Two hours on, the merged one goes (branch and all); the unmerged, recently used one stays.
+        let c = send(&sender, &root, &repo, "c", &policy, in_two_hours, &never).unwrap();
+        assert!(!Path::new(&merged.worktree_path).exists(), "the merged worktree was pruned");
+        assert!(!git_ok(&repo, &["show-ref", "--verify", "--quiet", "refs/heads/peer/peerone/merged"]), "and its merged branch");
+        assert!(Path::new(&b.worktree_path).exists(), "an unmerged worktree used recently stays");
+
+        // A month on: `b` has uncommitted work and `c` has a process running in it, so neither goes.
+        std::fs::write(Path::new(&b.worktree_path).join("scratch.txt"), "wip\n").unwrap();
+        let c_path = PathBuf::from(&c.worktree_path);
+        let busy_c = |p: &Path| p == c_path;
+        let refused = send(&sender, &root, &repo, "d", &policy, in_a_month, &busy_c).unwrap_err();
+        assert!(refused.contains("uncommitted changes") && refused.contains("a process is running in it"), "{refused}");
+        assert!(Path::new(&b.worktree_path).join("scratch.txt").exists() && c_path.exists());
+
+        // Once `c` is idle and free, its worktree is pruned but its unmerged branch is kept.
+        let d = send(&sender, &root, &repo, "d", &policy, in_a_month, &never).unwrap();
+        assert!(Path::new(&d.worktree_path).exists());
+        assert!(!c_path.exists(), "the idle worktree was pruned");
+        assert!(git_ok(&repo, &["show-ref", "--verify", "--quiet", "refs/heads/peer/peerone/c"]), "an unmerged branch is kept");
+        assert!(Path::new(&b.worktree_path).join("scratch.txt").exists(), "the dirty worktree is untouched");
+
+        // Sending `c` again brings its worktree back, making room the same way (here by pruning idle `d`).
+        let again = send(&sender, &root, &repo, "c", &policy, in_a_month + Duration::from_secs(60 * 24 * 60 * 60), &never).unwrap();
+        assert!(Path::new(&again.worktree_path).join("c.txt").exists());
+        assert!(!Path::new(&d.worktree_path).exists());
     }
 
     #[cfg(unix)]
