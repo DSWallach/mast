@@ -247,7 +247,7 @@ impl AppState {
         now: DateTime<Utc>,
         space_filter: Option<&str>,
     ) -> Vec<(ChatIndicator, &Chat)> {
-        let covers = self.personal_assistant.coverage(&self.chats);
+        let covers = self.mast_manager.coverage(&self.chats);
         self.overview_chats_unsorted(now, false)
             .into_iter()
             // Native scheduled runs live in the Scheduled section instead.
@@ -268,7 +268,7 @@ impl AppState {
         order: &[String],
         pinned: &[String],
     ) -> Vec<(ChatIndicator, &Chat)> {
-        let covers = self.personal_assistant.coverage(&self.chats);
+        let covers = self.mast_manager.coverage(&self.chats);
         let sessions = self.sessions_by_chat();
         let candidates = self
             .chats
@@ -307,7 +307,7 @@ impl AppState {
         now: DateTime<Utc>,
         space_filter: Option<&str>,
     ) -> Vec<(ChatIndicator, &Chat)> {
-        let covers = self.personal_assistant.coverage(&self.chats);
+        let covers = self.mast_manager.coverage(&self.chats);
         self.overview_chats(now)
             .into_iter()
             .filter(|(_, chat)| chat.scheduled_task_info.is_none())

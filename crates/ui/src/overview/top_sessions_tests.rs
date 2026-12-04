@@ -7,9 +7,9 @@ fn fixed_session_cards_confirm_before_discarding_details(cx: &mut gpui::TestAppC
     state.update(vcx, |state, cx| {
         state.selected_chat = Some(CHAT_API.into());
         state
-            .personal_assistant
-            .apply(mast_proto::PersonalAssistantReply {
-                assistant: Some(mast_proto::PersonalAssistant::for_chat(
+            .mast_manager
+            .apply(mast_proto::MastManagerReply {
+                assistant: Some(mast_proto::MastManagerDesignation::for_chat(
                     state.chats.iter().find(|chat| chat.id == CHAT_UI).unwrap(),
                     0,
                 )),
@@ -81,8 +81,8 @@ fn a_selected_background_run_stays_out_of_the_overview_cards(cx: &mut gpui::Test
             ..Default::default()
         });
         state.selected_chat = Some(CHAT_API.into());
-        state.set_personal_assistant(CHAT_API, cx);
-        assert!(state.personal_assistant.current(&state.chats).is_none());
+        state.set_mast_manager(CHAT_API, cx);
+        assert!(state.mast_manager.current(&state.chats).is_none());
         cx.notify();
     });
     draw(vcx);

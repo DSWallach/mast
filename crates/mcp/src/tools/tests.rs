@@ -238,7 +238,7 @@ impl RpcService for World {
                     origin["managerScopeItemId"] = json!("item-project");
                 }
                 if params["token"] == ASSISTANT_TOKEN {
-                    origin["personalAssistant"] = json!(true);
+                    origin["mastManagerDesignated"] = json!(true);
                     origin["mastManagerEnabled"] = json!(true);
                 }
                 RpcReply::Value(origin)
@@ -1761,7 +1761,7 @@ async fn an_engine_without_the_manager_grant_gives_a_manager_token_no_reach() {
 }
 
 #[tokio::test]
-async fn the_personal_assistant_reaches_and_changes_chats_in_every_space() {
+async fn the_mast_manager_reaches_and_changes_chats_in_every_space() {
     let world = Arc::new(World::default());
     world.created.lock().unwrap().push(json!({
         "id": "chat-nova-3", "deviceId": "dev-other", "title": "Nova",

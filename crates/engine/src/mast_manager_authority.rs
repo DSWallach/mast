@@ -21,7 +21,7 @@ use mast_proto::{
     WorkOutlineActorKind, WorkOutlineMutation,
 };
 
-use crate::personal_assistant::PersonalAssistantStore;
+use crate::mast_manager::MastManagerStore;
 use crate::space_manager::digest::{self, DigestRoute};
 use crate::workspace_host::WorkspaceHost;
 
@@ -66,7 +66,7 @@ pub fn own_space(mast_manager: &Chat) -> Option<&str> {
 /// run of its scheduled task), turned on and not archived. Read on every
 /// call, so a hand-off predecessor or a cleared or turned-off one sends
 /// under ordinary rules at once.
-pub fn is_live_mast_manager(workspace: &WorkspaceHost, store: &PersonalAssistantStore, source: &Chat) -> bool {
+pub fn is_live_mast_manager(workspace: &WorkspaceHost, store: &MastManagerStore, source: &Chat) -> bool {
     !source.archived && store.is_enabled() && store.is_assistant(source, || workspace.read_chats().unwrap_or_default())
 }
 
@@ -76,7 +76,7 @@ pub fn is_live_mast_manager(workspace: &WorkspaceHost, store: &PersonalAssistant
 #[inline(never)]
 pub fn refuse_send(
     workspace: &WorkspaceHost,
-    store: &PersonalAssistantStore,
+    store: &MastManagerStore,
     source_chat_id: &str,
     target_chat_id: &str,
 ) -> Result<(), String> {
@@ -98,7 +98,7 @@ pub fn refuse_send(
 /// plain Worker, which the Mast Manager may not message.
 pub fn refuse_new_chat(
     workspace: &WorkspaceHost,
-    store: &PersonalAssistantStore,
+    store: &MastManagerStore,
     source_chat_id: &str,
     space_id: &str,
 ) -> Result<(), String> {
@@ -189,7 +189,7 @@ fn short(id: &str) -> &str {
 
 /// The live Mast Manager's chat on `device_id`: designated, turned on, not
 /// archived and on this device. `None` leaves every report where it went.
-pub fn live_mast_manager(workspace: &WorkspaceHost, store: &PersonalAssistantStore, device_id: &str) -> Option<String> {
+pub fn live_mast_manager(workspace: &WorkspaceHost, store: &MastManagerStore, device_id: &str) -> Option<String> {
     if !store.is_enabled() {
         return None;
     }
@@ -207,7 +207,7 @@ pub fn live_mast_manager(workspace: &WorkspaceHost, store: &PersonalAssistantSto
 /// live Space Manager, or a project role in a Space with no live Space
 /// Manager, and the Mast Manager is live here and is not `from`. T10's
 /// Space Manager route is read first; this is the fallback.
-pub fn digest_route(workspace: &WorkspaceHost, store: &PersonalAssistantStore, from: &str, device_id: &str) -> Option<DigestRoute> {
+pub fn digest_route(workspace: &WorkspaceHost, store: &MastManagerStore, from: &str, device_id: &str) -> Option<DigestRoute> {
     let chat = workspace.chat(from).ok().flatten()?;
     let space_id = chat.space_id.filter(|space| !space.is_empty())?;
     // Only role holders: anything else returns before the designation is read.
@@ -300,7 +300,7 @@ pub fn with_role_envelope(text: String) -> String {
 #[inline(never)]
 pub fn envelope_first_run(
     workspace: &WorkspaceHost,
-    store: &PersonalAssistantStore,
+    store: &MastManagerStore,
     chat_id: &str,
     payload: &mut mast_doc::SessionCommandPayload,
     history: impl FnOnce() -> Vec<String>,

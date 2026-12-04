@@ -20,13 +20,13 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use mast_proto::{Chat, PersonalAssistant};
+use mast_proto::{Chat, MastManagerDesignation};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct StoredAssistant {
     #[serde(flatten)]
-    assistant: PersonalAssistant,
+    assistant: MastManagerDesignation,
     #[serde(default)]
     revision: Option<String>,
 }
@@ -34,7 +34,7 @@ pub(crate) struct StoredAssistant {
 impl StoredAssistant {
     fn new(chat: &Chat) -> Self {
         Self {
-            assistant: PersonalAssistant::for_chat(chat, chrono::Utc::now().timestamp_millis()),
+            assistant: MastManagerDesignation::for_chat(chat, chrono::Utc::now().timestamp_millis()),
             revision: Some(crate::new_id()),
         }
     }
@@ -252,18 +252,18 @@ impl From<io::Error> for StartRefusal {
     }
 }
 
-/// What [`PersonalAssistantStore::begin_start`] decided.
+/// What [`MastManagerStore::begin_start`] decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartPlan {
     /// Create this chat (it may exist already), then
-    /// [`PersonalAssistantStore::finish_start`].
+    /// [`MastManagerStore::finish_start`].
     Create(String),
     /// A same-key retry of a start that already finished.
     Done(String),
 }
 
 #[derive(Default)]
-pub struct PersonalAssistantStore {
+pub struct MastManagerStore {
     state: Mutex<State>,
     /// Chats known to have had the Mast Manager's role text (a memo: the
     /// chat's own history is the record, so a restart only re-reads it).
@@ -277,18 +277,18 @@ pub struct PersonalAssistantStore {
 
 /// A one-shot test hook run with the store mid-pass.
 #[cfg(debug_assertions)]
-type AfterArchive = Box<dyn FnOnce(&PersonalAssistantStore) + Send>;
+type AfterArchive = Box<dyn FnOnce(&MastManagerStore) + Send>;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-impl PersonalAssistantStore {
+impl MastManagerStore {
     /// Test-only: run `hook` once in the next archive pass, between archiving
     /// a superseded start's chat and re-checking its designation, so a test
     /// can land a concurrent Set there.
     #[cfg(debug_assertions)]
-    pub fn test_after_archive(&self, hook: impl FnOnce(&PersonalAssistantStore) + Send + 'static) {
+    pub fn test_after_archive(&self, hook: impl FnOnce(&MastManagerStore) + Send + 'static) {
         *lock(&self.test_after_archive) = Some(Box::new(hook));
     }
 
@@ -375,7 +375,7 @@ impl PersonalAssistantStore {
 
     /// Designate `chat` (and its scheduled task, if it is a run), replacing
     /// any previous one, a parked one included, and turn the Mast Manager on.
-    pub fn set(&self, chat: &Chat) -> io::Result<PersonalAssistant> {
+    pub fn set(&self, chat: &Chat) -> io::Result<MastManagerDesignation> {
         let stored = StoredAssistant::new(chat);
         let assistant = stored.assistant.clone();
         lock(&self.state).commit_user(Some(stored), None, Some(true))?;
@@ -722,7 +722,7 @@ impl PersonalAssistantStore {
         lock(&self.state).designates(chat_id)
     }
 
-    pub fn get(&self) -> Option<PersonalAssistant> {
+    pub fn get(&self) -> Option<MastManagerDesignation> {
         lock(&self.state)
             .current
             .as_ref()
@@ -805,15 +805,15 @@ mod tests {
     fn empty_observation_survives_restart_and_an_intervening_clear_wins() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("personal-assistant.json");
-        let store = PersonalAssistantStore::default();
+        let store = MastManagerStore::default();
         store.set_store(path.clone());
         let generation = store.observe_empty_generation().unwrap().unwrap();
         drop(store);
-        let reopened = PersonalAssistantStore::default();
+        let reopened = MastManagerStore::default();
         reopened.set_store(path.clone());
         reopened.clear().unwrap();
         drop(reopened);
-        let recovered = PersonalAssistantStore::default();
+        let recovered = MastManagerStore::default();
         recovered.set_store(path);
         assert!(!recovered.set_if_empty_generation(&chat("candidate", None), &generation).unwrap());
         assert!(recovered.get().is_none());
@@ -829,7 +829,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("personal-assistant.json");
-        let store = PersonalAssistantStore::default();
+        let store = MastManagerStore::default();
         store.set_store(path.clone());
         store.set(&chat("assistant", None)).unwrap();
         let legacy: LegacySnapshot = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -841,12 +841,12 @@ mod tests {
     fn legacy_writer_dropping_generation_invalidates_an_observation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("personal-assistant.json");
-        let store = PersonalAssistantStore::default();
+        let store = MastManagerStore::default();
         store.set_store(path.clone());
         let observed = store.observe_empty_generation().unwrap().unwrap();
         drop(store);
         std::fs::write(&path, br#"{"roles":null,"completedHandoffs":[]}"#).unwrap();
-        let reopened = PersonalAssistantStore::default();
+        let reopened = MastManagerStore::default();
         reopened.set_store(path);
         assert!(!reopened.set_if_empty_generation(&chat("candidate", None), &observed).unwrap());
     }
@@ -855,7 +855,7 @@ mod tests {
     fn set_replaces_and_survives_a_reload() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("personal-assistant.json");
-        let store = PersonalAssistantStore::default();
+        let store = MastManagerStore::default();
         store.set_store(path.clone());
         store.set(&chat("a", None)).unwrap();
         store.set(&chat("b", Some("t1"))).unwrap();
@@ -864,20 +864,20 @@ mod tests {
         // A later run of the same task is the assistant too.
         assert!(store.is_assistant(&chat("c", Some("t1")), Vec::new));
 
-        let reloaded = PersonalAssistantStore::default();
+        let reloaded = MastManagerStore::default();
         reloaded.set_store(path.clone());
         assert_eq!(reloaded.get().map(|a| a.chat_id), Some("b".into()));
         assert!(reloaded.is_assistant(&chat("c", Some("t1")), Vec::new));
 
         reloaded.clear().unwrap();
-        let cleared = PersonalAssistantStore::default();
+        let cleared = MastManagerStore::default();
         cleared.set_store(path);
         assert_eq!(cleared.get(), None);
     }
 
     #[test]
     fn a_native_run_of_a_merged_designated_task_is_the_assistant() {
-        let store = PersonalAssistantStore::default();
+        let store = MastManagerStore::default();
         store.set(&chat("imported", Some("legacy"))).unwrap();
         let mut merged = chat("imported", Some("native"));
         merged.scheduled_task_info.as_mut().unwrap().legacy_task_id = Some("legacy".into());
@@ -889,8 +889,8 @@ mod tests {
         assert!(store.is_assistant(&chat("imported", None), || unreachable!()));
     }
 
-    fn opened(path: &std::path::Path) -> PersonalAssistantStore {
-        let store = PersonalAssistantStore::default();
+    fn opened(path: &std::path::Path) -> MastManagerStore {
+        let store = MastManagerStore::default();
         store.set_store(path.to_owned());
         store
     }

@@ -53,7 +53,7 @@
 
 use async_trait::async_trait;
 use base64::Engine as _;
-mod assistant_management;
+mod mast_manage;
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -231,7 +231,7 @@ impl EngineRpc {
     fn refuse_mast_manager_send(&self, source_chat_id: Option<&str>, target_chat_id: &str) -> Result<(), RpcError> {
         let Some(source) = source_chat_id else { return Ok(()) };
         let tokens = self.sessions.agent_tokens();
-        crate::mast_manager_authority::refuse_send(&self.workspace, tokens.personal_assistant(), source, target_chat_id)
+        crate::mast_manager_authority::refuse_send(&self.workspace, tokens.mast_manager(), source, target_chat_id)
             .map_err(RpcError::Failed)
     }
 
@@ -247,7 +247,7 @@ impl EngineRpc {
             entries.chain(commands).collect()
         };
         let tokens = self.sessions.agent_tokens();
-        crate::mast_manager_authority::envelope_first_run(&self.workspace, tokens.personal_assistant(), chat_id, command, history);
+        crate::mast_manager_authority::envelope_first_run(&self.workspace, tokens.mast_manager(), chat_id, command, history);
     }
 
     /// Start a child for a work item. When the caller already has a worker on
@@ -2961,7 +2961,7 @@ impl RpcService for EngineRpc {
     // (`mast_manage`) polls it again for the method it runs, so two nest inside a 2 MiB tokio
     // worker stack. Do not await a large async fn's future directly in an arm here (the future is
     // built in this frame even under `Box::pin(...)`): put it behind a plain fn that returns a boxed
-    // future, as `launch_peer_lead` does. The guard is `agent_tools::assistant_management_*`, which
+    // future, as `launch_peer_lead` does. The guard is `agent_tools::mast_manage_*`, which
     // aborts with a stack overflow, and only under `cargo nextest run --workspace` (feature
     // unification); see docs/internal/testing/baseline-2026-11-28.md.
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {

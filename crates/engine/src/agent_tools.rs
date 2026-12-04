@@ -266,7 +266,7 @@ impl AgentGrant {
             space_id: self.space_id.clone(),
             device_id: self.device_id.clone(),
             admin_space_id: None,
-            personal_assistant: false,
+            mast_manager_designated: false,
             mast_manager_enabled: false,
             manager_scope_item_id: None,
             space_manager_space_id: None,
@@ -305,7 +305,7 @@ pub struct AgentTokens {
     /// User-granted admin chats (device-local; RPC-written only).
     admin: crate::admin::AdminGrants,
     /// The user-designated personal assistant chat (device-local; RPC-written only).
-    personal_assistant: crate::personal_assistant::PersonalAssistantStore,
+    mast_manager: crate::mast_manager::MastManagerStore,
     /// Per manager chat: whether the turn in flight owes a status revision.
     manager_status: crate::manager_status::StatusTracker,
     pub(crate) pending_handoffs: crate::handoff_roles::PendingHandoffs,
@@ -427,8 +427,8 @@ impl AgentTokens {
         &self.admin
     }
 
-    pub fn personal_assistant(&self) -> &crate::personal_assistant::PersonalAssistantStore {
-        &self.personal_assistant
+    pub fn mast_manager(&self) -> &crate::mast_manager::MastManagerStore {
+        &self.mast_manager
     }
 
     pub fn manager_status(&self) -> &crate::manager_status::StatusTracker {
@@ -1286,7 +1286,7 @@ struct CallContext<'a> {
     space_manager_space: Option<String>,
     /// The chat is the user's personal assistant on this call: its chat
     /// tools reach every Space.
-    personal_assistant: bool,
+    mast_manager: bool,
     /// The project item whose subtree this chat manages on this call (it
     /// holds a manager role right now), else `None`.
     manager_scope: Option<String>,
@@ -1857,8 +1857,8 @@ impl AgentToolsService {
     fn origin_for(&self, context: &CallContext<'_>) -> AgentOrigin {
         let mut origin = context.grant.origin();
         origin.admin_space_id = context.admin_space.clone();
-        origin.personal_assistant = context.personal_assistant;
-        origin.mast_manager_enabled = self.tokens.personal_assistant().is_enabled();
+        origin.mast_manager_designated = context.mast_manager;
+        origin.mast_manager_enabled = self.tokens.mast_manager().is_enabled();
         origin.manager_scope_item_id = context.manager_scope.clone();
         origin.space_manager_space_id = context.space_manager_space.clone();
         origin.catalog_role = self.catalog_role(context);
@@ -1871,7 +1871,7 @@ impl AgentToolsService {
         if context.space_manager_space.is_some() {
             return Some(AgentRoleProfile::SpaceManager);
         }
-        if context.admin_space.is_some() || context.personal_assistant {
+        if context.admin_space.is_some() || context.mast_manager {
             return Some(AgentRoleProfile::Admin);
         }
         match self.workspace.standing_role_of_chat(&context.grant.chat_id).map(|role| role.role) {
@@ -1963,18 +1963,18 @@ impl AgentToolsService {
             .filter(|g| g.space_id == grant.space_id)
             .map(|g| g.space_id);
         // A later run of the assistant's scheduled task is the assistant too.
-        let personal_assistant = self
+        let mast_manager = self
             .tokens
-            .personal_assistant()
+            .mast_manager()
             .is_assistant(&chat, || self.workspace.read_chats().unwrap_or_default());
-        if spaceless && !personal_assistant {
+        if spaceless && !mast_manager {
             // Cleared, turned off or handed on: the next call is refused.
             return Err(AgentToolError::unauthenticated());
         }
         // A Space Manager administers its own Space, read from the live role
         // row on every call, so turning it off or handing it on ends the
         // rights at the next call. A user's admin grant outranks it.
-        let space_manager_space = if admin_space.is_some() || personal_assistant {
+        let space_manager_space = if admin_space.is_some() || mast_manager {
             None
         } else {
             self.workspace
@@ -1985,7 +1985,7 @@ impl AgentToolsService {
         // One precedence rule: a grant the user made on purpose (a Space
         // admin grant, or the personal-assistant designation) wins everywhere,
         // so the manager's narrower reach never applies on top of it.
-        let (manager_scope, role_scope) = if admin_space.is_some() || personal_assistant {
+        let (manager_scope, role_scope) = if admin_space.is_some() || mast_manager {
             (None, None)
         } else {
             (self.manager_scope_of(&chat), self.role_scope_of(&chat))
@@ -1995,7 +1995,7 @@ impl AgentToolsService {
             workspace: &self.workspace,
             admin_space,
             space_manager_space,
-            personal_assistant,
+            mast_manager,
             manager_scope,
             role_scope,
             chat_title: chat.title.clone().unwrap_or_default(),
@@ -3919,7 +3919,7 @@ impl AgentToolsService {
         if let Some(target) = arguments["mastManagerMessageTo"].as_str() {
             return match crate::mast_manager_authority::refuse_send(
                 &self.workspace,
-                self.tokens.personal_assistant(),
+                self.tokens.mast_manager(),
                 &context.grant.chat_id,
                 target,
             ) {
@@ -4529,7 +4529,7 @@ impl AgentToolsService {
         if args.first_turn
             && let Some(space_id) = args.space_id.as_deref()
         {
-            crate::mast_manager_authority::refuse_new_chat(&self.workspace, self.tokens.personal_assistant(), &context.grant.chat_id, space_id)
+            crate::mast_manager_authority::refuse_new_chat(&self.workspace, self.tokens.mast_manager(), &context.grant.chat_id, space_id)
                 .map_err(|reason| AgentToolError::refused(AgentToolErrorCode::Forbidden, reason))?;
         }
         let hash = args.inputs_hash.trim();
@@ -4667,7 +4667,7 @@ impl AgentToolsService {
             ));
         }
         // A first Turn is a message: the Mast Manager's rule applies to it.
-        crate::mast_manager_authority::refuse_send(&self.workspace, self.tokens.personal_assistant(), &context.grant.chat_id, &chat_id)
+        crate::mast_manager_authority::refuse_send(&self.workspace, self.tokens.mast_manager(), &context.grant.chat_id, &chat_id)
             .map_err(|reason| AgentToolError::refused(AgentToolErrorCode::Forbidden, reason))?;
         if args.prompt.trim().is_empty() {
             return Err(AgentToolError::invalid("prompt is empty"));
@@ -5123,8 +5123,8 @@ impl AgentToolsService {
             && context.current_item_id().is_none()
             && self.workspace.chat(&context.grant.chat_id).ok().flatten().is_some_and(|chat| {
                 chat.space_id.as_deref().is_none_or(str::is_empty)
-                    && (self.tokens.personal_assistant().designates(&chat.id)
-                        || self.tokens.personal_assistant().designates(&mast_proto::work_outline::derive_id(
+                    && (self.tokens.mast_manager().designates(&chat.id)
+                        || self.tokens.mast_manager().designates(&mast_proto::work_outline::derive_id(
                             &operation_id,
                             mast_proto::work_outline::roles::CHAT,
                         )))

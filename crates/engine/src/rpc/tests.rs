@@ -201,7 +201,7 @@ fn set_chat_link_params_parse_the_documented_wire_shape() {
 }
 
 /// F17: the Mast Manager is the user's to set, clear, switch and start.
-/// None of its RPCs (or their `*PersonalAssistant` aliases) is relay-forwarded,
+/// None of its RPCs (or their `*MastManagerDesignation` aliases) is relay-forwarded,
 /// and none of the mutating ones is in the `mast_manage` catalog the Manager
 /// itself can call. The read-only `GetPersonalAssistant` stays listed.
 #[test]

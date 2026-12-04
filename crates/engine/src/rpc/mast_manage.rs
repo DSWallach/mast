@@ -35,7 +35,7 @@ impl EngineRpc {
             .agent_tools
             .authenticate_tool(call)
             .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
-        if !origin.personal_assistant {
+        if !origin.mast_manager_designated {
             return Err(RpcError::Failed(
                 "unauthorized: mast_manage requires the user-designated personal assistant".into(),
             ));
@@ -124,13 +124,13 @@ impl EngineRpc {
 }
 
 impl EngineRpc {
-    /// The Mast Manager's user RPCs and their `*PersonalAssistant` aliases.
+    /// The Mast Manager's user RPCs and their `*MastManagerDesignation` aliases.
     pub(super) async fn mast_manager_rpc(
         &self,
         method: &str,
         params: serde_json::Value,
     ) -> Result<RpcReply, RpcError> {
-        let store = self.agent_tools.tokens().personal_assistant();
+        let store = self.agent_tools.tokens().mast_manager();
         let failed = |error: std::io::Error| RpcError::Failed(format!("could not save the Mast Manager: {error}"));
         match method {
             methods::SET_MAST_MANAGER | methods::SET_PERSONAL_ASSISTANT => {
@@ -172,12 +172,12 @@ impl EngineRpc {
                     return Err(RpcError::BadParams("idempotencyKey is required".into()));
                 }
                 let chats = self.workspace.read_chats().map_err(|e| RpcError::Failed(e.to_string()))?;
-                let refused = |refusal: crate::personal_assistant::StartRefusal| RpcError::Failed(refusal.to_string());
+                let refused = |refusal: crate::mast_manager::StartRefusal| RpcError::Failed(refusal.to_string());
                 let plan = store.begin_start(key, self.workspace.device_id(), &chats);
                 // Archive the chat of any start this one found superseded,
                 // whether or not this one goes ahead.
                 store.archive_superseded_starts(&self.workspace);
-                if let crate::personal_assistant::StartPlan::Create(chat_id) = plan.map_err(refused)? {
+                if let crate::mast_manager::StartPlan::Create(chat_id) = plan.map_err(refused)? {
                     store.complete_start(&self.workspace, key, &chat_id).map_err(refused)?;
                 }
             }
@@ -265,13 +265,13 @@ impl EngineRpc {
 
     /// The designation as the sidebar shows it: absent when it resolves to
     /// no unarchived chat, so the UI offers Start.
-    fn mast_manager_reply(&self) -> mast_proto::PersonalAssistantReply {
-        let store = self.agent_tools.tokens().personal_assistant();
+    fn mast_manager_reply(&self) -> mast_proto::MastManagerReply {
+        let store = self.agent_tools.tokens().mast_manager();
         let assistant = store.get().filter(|assistant| {
             let chats = self.workspace.read_chats().unwrap_or_default();
             assistant.current(&chats).is_some_and(|chat| !chat.archived)
         });
-        mast_proto::PersonalAssistantReply {
+        mast_proto::MastManagerReply {
             assistant,
             enabled: Some(store.is_enabled()),
         }
@@ -360,7 +360,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn directive_writes_cannot_go_through_assistant_management() {
+    fn directive_writes_cannot_go_through_mast_manage() {
         let review = serde_json::json!({
             "op": "reviewDirectives", "spaceId": "space", "operationId": "op",
             "decisions": [{"directiveId": "d", "action": "approve"}],
@@ -387,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_task_spec_cannot_be_set_or_cleared_through_assistant_management() {
+    fn catalog_task_spec_cannot_be_set_or_cleared_through_mast_manage() {
         for spec in [serde_json::json!({"requiredReport": true}), serde_json::Value::Null] {
             let params = serde_json::json!({
                 "op": "updateWorkItem", "workItemId": "item", "operationId": "op",

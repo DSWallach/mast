@@ -1055,7 +1055,7 @@ impl Shell {
         let pinned = self.scheduled_pinned_tasks(cx);
         let mut rows: Vec<mast_proto::Chat> = {
             let state = self.state.read(cx);
-            let covers = state.personal_assistant.coverage(&state.chats);
+            let covers = state.mast_manager.coverage(&state.chats);
             // An archived latest run already shows in Scheduled.
             let scheduled_ids: std::collections::HashSet<&str> = state
                 .scheduled_sidebar_chats(now, None, &order, &pinned)

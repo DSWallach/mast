@@ -464,7 +464,7 @@ impl ApprovedBuildHost for ApprovedHost<'_> {
             workspace: &self.service.workspace,
             admin_space: None,
             space_manager_space: None,
-            personal_assistant: false,
+            mast_manager: false,
             manager_scope: None,
             role_scope: None,
             chat_title: chat.title.clone().unwrap_or_default(),

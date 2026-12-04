@@ -77,7 +77,7 @@ pub mod overview_grouping;
 pub mod overview_positions;
 #[cfg(test)]
 mod perf;
-pub(crate) mod personal_assistant;
+pub(crate) mod mast_manager;
 #[cfg(feature = "startup-bench")]
 mod startup_measurement;
 pub mod pickers;

@@ -4042,7 +4042,7 @@ fn compact_chat_segment(
     cx: &mut Context<OutlineView>,
 ) -> AnyElement {
     let chat = &row.chat;
-    let session_badge = crate::personal_assistant::session_badge(state.read(cx), &chat.id, theme);
+    let session_badge = crate::mast_manager::session_badge(state.read(cx), &chat.id, theme);
     let status = crate::status_style::Status::from(chat.status);
     let indicator = crate::components::outline_chat_indicator(
         status,
@@ -4107,7 +4107,7 @@ fn chat_body(
     cx: &mut Context<OutlineView>,
 ) -> AnyElement {
     let chat = &row.chat;
-    let session_badge = crate::personal_assistant::session_badge(state.read(cx), &chat.id, theme);
+    let session_badge = crate::mast_manager::session_badge(state.read(cx), &chat.id, theme);
     if row.dangling {
         if let Some(missing) = crate::components::outline_missing_chat(theme, &chat.id) {
             return missing;

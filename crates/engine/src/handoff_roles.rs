@@ -29,7 +29,7 @@ pub(crate) struct PendingHandoff {
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct RoleObservations {
     admin: Option<crate::admin::StoredGrant>,
-    assistant: Option<crate::personal_assistant::StoredAssistant>,
+    assistant: Option<crate::mast_manager::StoredAssistant>,
 }
 
 impl RoleObservations {
@@ -44,7 +44,7 @@ impl RoleObservations {
                 .space_id
                 .as_deref()
                 .and_then(|space| tokens.admin().observe_hand_off(&source.id, space)),
-            assistant: tokens.personal_assistant().observe_hand_off(source, &chats),
+            assistant: tokens.mast_manager().observe_hand_off(source, &chats),
         }
     }
 }
@@ -415,7 +415,7 @@ impl PendingHandoffs {
                 EngineError::Other(format!("Could not save the admin hand-off: {err}"))
             })?;
         tokens
-            .personal_assistant()
+            .mast_manager()
             .transfer_for_hand_off(&source, successor, &chats, entry.roles.assistant.as_ref())
             .map_err(|err| {
                 EngineError::Other(format!(

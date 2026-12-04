@@ -186,9 +186,9 @@ fn preview_mast_manager(
         })).expect("Mast Manager chat fixture"));
     }
     let assistant = held.then(|| {
-        mast_proto::PersonalAssistant::for_chat(state.chats.last().expect("held chat"), 0)
+        mast_proto::MastManagerDesignation::for_chat(state.chats.last().expect("held chat"), 0)
     });
-    state.personal_assistant.apply(mast_proto::PersonalAssistantReply {
+    state.mast_manager.apply(mast_proto::MastManagerReply {
         assistant,
         enabled: Some(variant != "off"),
     });
@@ -233,8 +233,8 @@ fn chat_fixture_with(
             for (id, title, created) in [("fixture-assistant-old", "Daily briefing (yesterday)", 1_i64), ("fixture-assistant", "Daily briefing assistant", 2)] {
                 state.chats.push(serde_json::from_value(serde_json::json!({"id":id,"deviceId":"local","spaceId":"fixture-space","title":title,"archived":false,"createdAt":"2026-09-08T00:00:00Z","config":{"harness":harness,"model":model,"reasoning":"high","sandbox":"workspace-write"},"scheduledTaskInfo":{"taskId":"fixture-briefing","taskName":"Daily briefing","runId":id,"sessionCreatedAt":created}})).unwrap());
             }
-            let designated = mast_proto::PersonalAssistant::for_chat(&state.chats[state.chats.len() - 2], 0);
-            state.personal_assistant.apply(mast_proto::PersonalAssistantReply { assistant: Some(designated), enabled: None });
+            let designated = mast_proto::MastManagerDesignation::for_chat(&state.chats[state.chats.len() - 2], 0);
+            state.mast_manager.apply(mast_proto::MastManagerReply { assistant: Some(designated), enabled: None });
         }
         if let Ok(variant) = std::env::var("MAST_PREVIEW_MAST_MANAGER") {
             preview_mast_manager(&mut state, &variant, harness, model);

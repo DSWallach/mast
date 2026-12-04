@@ -454,8 +454,8 @@ impl OutlineView {
             details.push(format!("PR #{number}"));
         }
         let state = self.state.read(cx);
-        if state.is_personal_assistant(&chat.id) {
-            details.push(crate::personal_assistant::ROLE_LABEL.into());
+        if state.is_mast_manager(&chat.id) {
+            details.push(crate::mast_manager::ROLE_LABEL.into());
         }
         if state.selected_chat.as_deref() == Some(chat.id.as_str()) {
             details.push("Current".into());

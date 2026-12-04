@@ -2537,14 +2537,14 @@ fn jump_slots_count_the_rows_the_sidebar_draws() {
 }
 
 #[test]
-fn the_personal_assistant_leaves_the_sidebar_lists() {
+fn the_mast_manager_leaves_the_sidebar_lists() {
     let now = Utc::now();
     let mut state = AppState::new();
     state.apply_chats(vec![chat("pa", 0, Some(2)), chat("b", 1, Some(1))]);
     state
-        .personal_assistant
-        .apply(mast_proto::PersonalAssistantReply {
-            assistant: Some(mast_proto::PersonalAssistant::for_chat(&state.chats[0], 0)),
+        .mast_manager
+        .apply(mast_proto::MastManagerReply {
+            assistant: Some(mast_proto::MastManagerDesignation::for_chat(&state.chats[0], 0)),
             enabled: None,
         });
     let rows: Vec<&str> = state
@@ -2577,19 +2577,19 @@ fn a_scheduled_task_assistant_opens_its_latest_run() {
         chat("b", 2, Some(0)),
     ]);
     state
-        .personal_assistant
-        .apply(mast_proto::PersonalAssistantReply {
-            assistant: Some(mast_proto::PersonalAssistant::for_chat(&state.chats[0], 0)),
+        .mast_manager
+        .apply(mast_proto::MastManagerReply {
+            assistant: Some(mast_proto::MastManagerDesignation::for_chat(&state.chats[0], 0)),
             enabled: None,
         });
     assert_eq!(
         state
-            .personal_assistant
+            .mast_manager
             .current(&state.chats)
             .map(|c| c.id.as_str()),
         Some("new")
     );
-    assert!(state.is_personal_assistant("new"));
+    assert!(state.is_mast_manager("new"));
     let rows: Vec<&str> = state
         .sidebar_chats(now, None)
         .iter()
@@ -2616,8 +2616,8 @@ fn an_assistant_designated_on_an_imported_run_leaves_the_sidebar_after_the_merge
     };
     let imported = run("imported", 0, "legacy", None);
     state.apply_chats(vec![imported.clone(), chat("b", 2, Some(0))]);
-    state.personal_assistant.apply(mast_proto::PersonalAssistantReply {
-        assistant: Some(mast_proto::PersonalAssistant::for_chat(&imported, 0)),
+    state.mast_manager.apply(mast_proto::MastManagerReply {
+        assistant: Some(mast_proto::MastManagerDesignation::for_chat(&imported, 0)),
         enabled: None,
     });
     // The engine merges the imported run into its native task, which then runs again.
@@ -2626,7 +2626,7 @@ fn an_assistant_designated_on_an_imported_run_leaves_the_sidebar_after_the_merge
         run("native-run", 1, "native", None),
         chat("b", 2, Some(0)),
     ]);
-    assert!(state.is_personal_assistant("native-run"));
+    assert!(state.is_mast_manager("native-run"));
     let rows: Vec<&str> = state
         .sidebar_chats(now, None)
         .iter()

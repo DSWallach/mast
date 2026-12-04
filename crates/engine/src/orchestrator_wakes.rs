@@ -3702,14 +3702,14 @@ impl OrchestratorWakes {
         let device = self.inner.doc_host.device_id();
         crate::space_manager::digest::route(&self.inner.workspace, from, device).or_else(|| {
             let tokens = self.inner.sessions.agent_tokens();
-            crate::mast_manager_authority::digest_route(&self.inner.workspace, tokens.personal_assistant(), from, device)
+            crate::mast_manager_authority::digest_route(&self.inner.workspace, tokens.mast_manager(), from, device)
         })
     }
 
     /// The live Mast Manager here, read before the wake lock is taken.
     fn live_mast_manager(&self) -> Option<String> {
         let tokens = self.inner.sessions.agent_tokens();
-        crate::mast_manager_authority::live_mast_manager(&self.inner.workspace, tokens.personal_assistant(), self.inner.doc_host.device_id())
+        crate::mast_manager_authority::live_mast_manager(&self.inner.workspace, tokens.mast_manager(), self.inner.doc_host.device_id())
     }
 
     /// Hold `from`'s digest copy for the Space Manager and wake it as usual,

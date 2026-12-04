@@ -3,7 +3,7 @@
 //! digest) and the selected chat.
 use super::*;
 use crate::components::mast_manager_parts as parts;
-use crate::personal_assistant::{self as mast_manager, MastManagerSlot};
+use crate::mast_manager::{self, MastManagerSlot};
 use mast_theme::RoleColorKey;
 
 /// Most Spaces the digest card lists a blocker for.
@@ -49,7 +49,7 @@ impl Overview {
     ) -> gpui::AnyElement {
         let (slot, current) = {
             let state = self.state.read(cx);
-            let slot = match state.personal_assistant.slot(&state.chats) {
+            let slot = match state.mast_manager.slot(&state.chats) {
                 MastManagerSlot::Loading => SlotView::Loading,
                 MastManagerSlot::Off => SlotView::Off,
                 MastManagerSlot::NoChat => SlotView::NoChat,
@@ -64,7 +64,7 @@ impl Overview {
         let same = {
             let state = self.state.read(cx);
             mast_manager::slot_badge(
-                state.personal_assistant.slot(&state.chats),
+                state.mast_manager.slot(&state.chats),
                 current.as_ref().map(|chat| chat.id.as_str()),
             )
             .is_some()
@@ -248,7 +248,7 @@ impl Overview {
                 )
                 .into_any_element(),
             SlotView::NoChat => {
-                let busy = self.state.read(cx).personal_assistant.busy();
+                let busy = self.state.read(cx).mast_manager.busy();
                 let start = if busy {
                     crate::components::button_disabled(
                         "overview-mast-manager-start",

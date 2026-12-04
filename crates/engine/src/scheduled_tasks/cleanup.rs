@@ -141,7 +141,7 @@ impl ScheduledTasks {
         });
         let latest = latest_task_chat_ids_for_cleanup(&chats);
         let pins = workspace.sidebar_preferences_snapshot().pinned_session_ids;
-        let assistant = self.0.sessions.agent_tokens().personal_assistant().get();
+        let assistant = self.0.sessions.agent_tokens().mast_manager().get();
         let covers = assistant
             .as_ref()
             .map(|assistant| assistant.coverage(&chats));
@@ -213,7 +213,7 @@ impl ScheduledTasks {
             let _guard = self.0.gate.blocking_lock();
             let mut eligible = self.0.store.tasks()? == desktop.tasks
                 && self.active_chat_ids()? == active
-                && self.0.sessions.agent_tokens().personal_assistant().get() == assistant;
+                && self.0.sessions.agent_tokens().mast_manager().get() == assistant;
             if eligible {
                 for id in ids {
                     if self.has_active_work(id)? {

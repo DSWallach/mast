@@ -12,7 +12,7 @@ impl AppState {
         use std::hash::{Hash, Hasher};
         use std::mem::discriminant;
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.personal_assistant.hash_designation(&mut h);
+        self.mast_manager.hash_designation(&mut h);
         self.chats.len().hash(&mut h);
         let sessions = self.sessions_by_chat();
         for chat in &self.chats {

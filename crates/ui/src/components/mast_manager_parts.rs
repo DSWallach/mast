@@ -93,7 +93,7 @@ pub(crate) fn mast_manager_kicker(theme: &Theme) -> Div {
         .font_weight(gpui::FontWeight::BOLD)
         .text_color(theme.identity_foreground(mast_manager_hue(theme)))
         .child(SharedString::from(
-            crate::personal_assistant::ROLE_LABEL.to_uppercase(),
+            crate::mast_manager::ROLE_LABEL.to_uppercase(),
         ))
 }
 

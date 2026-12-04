@@ -505,7 +505,7 @@ async fn handoff_routes_to_the_source_host_and_requires_its_capability() {
     let tokens_a = core_a.sessions.agent_tokens();
     let tokens_b = core_b.sessions.agent_tokens();
     for (tokens, skip_bulk) in [(&tokens_a, true), (&tokens_b, false)] {
-        tokens.personal_assistant().set(&on_b).unwrap();
+        tokens.mast_manager().set(&on_b).unwrap();
         tokens
             .admin()
             .grant(&on_b.id, "handoff-space", None, skip_bulk);
@@ -529,7 +529,7 @@ async fn handoff_routes_to_the_source_host_and_requires_its_capability() {
     assert!(core_b.workspace.chat(&on_b.id).unwrap().unwrap().archived);
     for (tokens, skip_bulk) in [(&tokens_a, true), (&tokens_b, false)] {
         assert_eq!(
-            tokens.personal_assistant().get().unwrap().chat_id,
+            tokens.mast_manager().get().unwrap().chat_id,
             successor
         );
         assert!(tokens.admin().live(&on_b.id).is_none());
@@ -537,7 +537,7 @@ async fn handoff_routes_to_the_source_host_and_requires_its_capability() {
         assert_eq!(grant.space_id, "handoff-space");
         assert_eq!(grant.skip_bulk_confirmation, skip_bulk);
     }
-    tokens_a.personal_assistant().set(&on_b).unwrap();
+    tokens_a.mast_manager().set(&on_b).unwrap();
     assert_eq!(
         client
             .call(methods::HAND_OFF_ORCHESTRATOR, params)
@@ -546,7 +546,7 @@ async fn handoff_routes_to_the_source_host_and_requires_its_capability() {
         successor
     );
     assert_eq!(
-        tokens_a.personal_assistant().get().unwrap().chat_id,
+        tokens_a.mast_manager().get().unwrap().chat_id,
         on_b.id
     );
 
@@ -556,7 +556,7 @@ async fn handoff_routes_to_the_source_host_and_requires_its_capability() {
     core_b.workspace.import_chat_row(&on_b).unwrap();
     core_a.workspace.import_chat_row(&on_b).unwrap();
     for (tokens, skip_bulk) in [(&tokens_a, true), (&tokens_b, false)] {
-        tokens.personal_assistant().set(&on_b).unwrap();
+        tokens.mast_manager().set(&on_b).unwrap();
         tokens
             .admin()
             .grant(&on_b.id, "handoff-space", None, skip_bulk);
@@ -570,7 +570,7 @@ async fn handoff_routes_to_the_source_host_and_requires_its_capability() {
     assert!(!core_b.workspace.chat(&on_b.id).unwrap().unwrap().archived);
     for (tokens, skip_bulk) in [(&tokens_a, true), (&tokens_b, false)] {
         assert_eq!(
-            tokens.personal_assistant().get().unwrap().chat_id,
+            tokens.mast_manager().get().unwrap().chat_id,
             successor
         );
         assert!(tokens.admin().live(&on_b.id).is_none());
@@ -641,7 +641,7 @@ async fn verify_lost_forwarded_handoff(edited: bool, initially_absent: bool) {
     origin.workspace.upsert_device_row(&device);
     let tokens = origin.sessions.agent_tokens();
     let grant = (!initially_absent).then(|| tokens.admin().grant("source", "space", None, true));
-    let assistant = tokens.personal_assistant().set(&source).unwrap();
+    let assistant = tokens.mast_manager().set(&source).unwrap();
     drop(tokens);
 
     let host = Arc::new(LoseHandoffReply {
@@ -691,10 +691,10 @@ async fn verify_lost_forwarded_handoff(edited: bool, initially_absent: bool) {
     let restarted = assemble(&origin_dir, "origin");
     let tokens = restarted.sessions.agent_tokens();
     assert_eq!(tokens.admin().live("source"), grant);
-    assert_eq!(tokens.personal_assistant().get(), Some(assistant.clone()));
+    assert_eq!(tokens.mast_manager().get(), Some(assistant.clone()));
     let edits = edited.then(|| {
         let grant = tokens.admin().grant("source", "space", None, false);
-        let assistant = tokens.personal_assistant().set(&source).unwrap();
+        let assistant = tokens.mast_manager().set(&source).unwrap();
         (grant, assistant)
     });
     assert!(
@@ -713,7 +713,7 @@ async fn verify_lost_forwarded_handoff(edited: bool, initially_absent: bool) {
     if let Some((grant, assistant)) = edits {
         assert_eq!(tokens.admin().live("source"), Some(grant));
         assert!(tokens.admin().live(&successor).is_none());
-        assert_eq!(tokens.personal_assistant().get(), Some(assistant));
+        assert_eq!(tokens.mast_manager().get(), Some(assistant));
     } else {
         assert!(tokens.admin().live("source").is_none());
         assert_eq!(
@@ -724,8 +724,8 @@ async fn verify_lost_forwarded_handoff(edited: bool, initially_absent: bool) {
             })
         );
         assert_eq!(
-            tokens.personal_assistant().get(),
-            Some(mast_proto::PersonalAssistant {
+            tokens.mast_manager().get(),
+            Some(mast_proto::MastManagerDesignation {
                 chat_id: successor,
                 chain: vec!["source".into()],
                 ..assistant
@@ -781,7 +781,7 @@ async fn forwarded_handoff_resume_uses_the_original_role_observations_before_syn
     origin.workspace.upsert_device_row(&device);
     let tokens = origin.sessions.agent_tokens();
     tokens.admin().grant("source", "space", None, false);
-    tokens.personal_assistant().set(&source).unwrap();
+    tokens.mast_manager().set(&source).unwrap();
 
     let host = owner.rpc_service();
     host.inject_launch_fault(Some(LaunchStep::TurnQueued));
@@ -815,7 +815,7 @@ async fn forwarded_handoff_resume_uses_the_original_role_observations_before_syn
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let renewed = tokens.admin().grant("source", "space", None, true);
-    let reassigned = tokens.personal_assistant().set(&source).unwrap();
+    let reassigned = tokens.mast_manager().set(&source).unwrap();
 
     params["operationId"] = "fresh-forwarded-handoff".into();
     let reply = client
@@ -830,7 +830,7 @@ async fn forwarded_handoff_resume_uses_the_original_role_observations_before_syn
     );
     assert_eq!(tokens.admin().live("source"), Some(renewed));
     assert!(tokens.admin().live(&successor).is_none());
-    assert_eq!(tokens.personal_assistant().get(), Some(reassigned));
+    assert_eq!(tokens.mast_manager().get(), Some(reassigned));
     assert_eq!(
         std::fs::read_to_string(dirs.path().join("origin/pending-role-handoffs.json")).unwrap(),
         "[]"

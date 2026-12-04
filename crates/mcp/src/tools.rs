@@ -26,7 +26,7 @@
 //! - `list_projects` / `list_devices` list only the token's Space / device;
 //!   `list_harnesses` / `list_models` (this device's capabilities) and
 //!   `whoami` are unscoped.
-//! - the personal assistant chat (`personal_assistant`, user-designated)
+//! - the personal assistant chat (`mast_manager`, user-designated)
 //!   reaches every chat of every Space with all the chat tools above, lists
 //!   every Space and device, and creates chats in any Space or on any device
 //!   (its sandbox and Auto still cap the new chat's).
@@ -850,13 +850,13 @@ impl Tools {
             "originDeviceId": origin.map(|o| o.device_id.clone()),
             "runId": origin.map(|o| o.run_id.clone()),
             "adminSpaceId": origin.and_then(|o| o.admin_space_id.clone()),
-            "personalAssistant": origin.is_some_and(|o| o.personal_assistant),
+            "personalAssistant": origin.is_some_and(|o| o.mast_manager_designated),
             "mastManager": origin.map(|o| json!({
                 "enabled": o.mast_manager_enabled,
-                "designated": o.personal_assistant,
+                "designated": o.mast_manager_designated,
             })),
             "managerScopeItemId": origin.and_then(|o| o.manager_scope_item_id.clone()),
-            "managementTools": if origin.is_some_and(|o| o.personal_assistant) {
+            "managementTools": if origin.is_some_and(|o| o.mast_manager_designated) {
                 json!([mast_proto::mast_management::TOOL])
             } else {
                 json!([])
@@ -901,7 +901,7 @@ impl Tools {
     async fn list_devices(&self, origin: Option<&AgentOrigin>) -> anyhow::Result<Value> {
         let (mut devices, local) =
             tokio::try_join!(self.mast.devices(), self.mast.local_device_id())?;
-        if let Some(origin) = origin.filter(|o| !o.personal_assistant) {
+        if let Some(origin) = origin.filter(|o| !o.mast_manager_designated) {
             devices.retain(|d| d.id == origin.device_id);
         }
         Ok(json!({
@@ -918,7 +918,7 @@ impl Tools {
 
     async fn list_projects(&self, origin: Option<&AgentOrigin>) -> anyhow::Result<Value> {
         let (mut spaces, devices) = tokio::try_join!(self.mast.spaces(), self.mast.devices())?;
-        if let Some(origin) = origin.filter(|o| !o.personal_assistant) {
+        if let Some(origin) = origin.filter(|o| !o.mast_manager_designated) {
             spaces.retain(|s| s.id == origin.space_id);
         }
         let device_name = |id: &str| devices.iter().find(|d| d.id == id).map(|d| d.name.clone());
@@ -973,7 +973,7 @@ impl Tools {
             self.mast.spaces(),
             self.mast.sessions()
         )?;
-        if let Some(origin) = origin.filter(|o| !o.personal_assistant) {
+        if let Some(origin) = origin.filter(|o| !o.mast_manager_designated) {
             let scope = if args.workers {
                 self.archive_info(&[]).await.unwrap_or_default()
             } else {
@@ -990,7 +990,7 @@ impl Tools {
         if let Some(project) = args.project.as_deref() {
             let space = self.mast.resolve_space(project).await?;
             chats.retain(|c| c.space_id.as_deref() == Some(space.id.as_str()));
-        } else if let Some(origin) = origin.filter(|o| !o.personal_assistant && !args.all_projects) {
+        } else if let Some(origin) = origin.filter(|o| !o.mast_manager_designated && !args.all_projects) {
             chats.retain(|c| c.space_id.as_deref() == Some(origin.space_id.as_str()));
         }
         if args.device.is_some() {
@@ -1362,7 +1362,7 @@ impl Tools {
         let (space, device_id) = match (origin, args.project.as_deref()) {
             // The personal assistant: any Space (on that Space's device), or
             // no Space on any device.
-            (Some(origin), Some(project)) if origin.personal_assistant => {
+            (Some(origin), Some(project)) if origin.mast_manager_designated => {
                 let space = self.mast.resolve_space(project).await?;
                 if let Some(device) = args.device.as_deref()
                     && self.mast.resolve_device_id(Some(device)).await? != space.device_id
@@ -1377,7 +1377,7 @@ impl Tools {
             // A Mast Manager with no Space of its own defaults to no Space
             // on its own device.
             (Some(origin), None)
-                if origin.personal_assistant && (args.device.is_some() || origin.space_id.is_empty()) =>
+                if origin.mast_manager_designated && (args.device.is_some() || origin.space_id.is_empty()) =>
             (
                 None,
                 self.mast.resolve_device_id(args.device.as_deref()).await?,
@@ -1993,7 +1993,7 @@ impl Tools {
         // engine decides on the live designation. This is an early, clearer
         // refusal only: delivery is checked again engine-side, so a reply
         // without a verdict lets the send through to that check.
-        if origin.is_some_and(|o| o.personal_assistant) {
+        if origin.is_some_and(|o| o.mast_manager_designated) {
             let reply = self
                 .mast
                 .agent_tool(agent_tool_names::PROJECT_SCOPE_CHATS, json!({ "mastManagerMessageTo": chat.id }))
@@ -2460,7 +2460,7 @@ impl Tools {
         let all = self.mast.chats().await?;
         // The personal assistant reaches every chat of every Space (itself
         // only where the reach allows it).
-        if origin.personal_assistant {
+        if origin.mast_manager_designated {
             let chats: Vec<Chat> = all
                 .into_iter()
                 .filter(|c| allow_self || c.id != origin.chat_id)
@@ -2625,7 +2625,7 @@ impl Tools {
             }
             _ => short(origin_id).to_owned(),
         };
-        let admin = if origin.is_some_and(|o| o.personal_assistant) {
+        let admin = if origin.is_some_and(|o| o.mast_manager_designated) {
             " (the user's personal assistant chat; this is not the user's own message)"
         } else if origin.is_some_and(|o| o.space_manager_space_id.is_some()) {
             " (the Space's Space Manager chat; this is not the user's own message)"

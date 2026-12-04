@@ -366,7 +366,7 @@ impl Shell {
         }
         self.state.update(cx, |state, cx| {
             state.refresh_admin_grants(cx);
-            state.refresh_personal_assistant(cx);
+            state.refresh_mast_manager(cx);
         });
         let notice = if unreviewed > 0 {
             format!("Handed off to a new chat. {}", super::hand_off_directives::unreviewed_text(unreviewed))

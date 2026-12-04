@@ -1,5 +1,5 @@
 //! The personal assistant chat, UI side: which chat it is (the engine owns
-//! the designation, `mast_proto::personal_assistant`) and the RPC calls.
+//! the designation, `mast_proto::mast_manager`) and the RPC calls.
 //! Overview keeps fixed access in its header; Sessions keeps its own section
 //! above the space filter and leaves it out of the session lists. Scheduled-task
 //! assistants show their task's latest run.
@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use gpui::Context;
-use mast_proto::{Chat, PersonalAssistant, PersonalAssistantReply};
+use mast_proto::{Chat, MastManagerDesignation, MastManagerReply};
 use mast_rpc::methods;
 
 use crate::state::AppState;
@@ -95,8 +95,8 @@ pub(crate) fn slot_badge(slot: MastManagerSlot<'_>, open_chat: Option<&str>) -> 
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct PersonalAssistantState {
-    assistant: Option<PersonalAssistant>,
+pub(crate) struct MastManagerState {
+    assistant: Option<MastManagerDesignation>,
     /// `None` from an engine that predates the toggle: on when designated.
     enabled: Option<bool>,
     loaded: bool,
@@ -104,7 +104,7 @@ pub(crate) struct PersonalAssistantState {
     in_flight: bool,
 }
 
-impl PersonalAssistantState {
+impl MastManagerState {
     /// The picked chat, or any run of its scheduled task (`chats`: every
     /// chat, where a merged imported task is looked up).
     pub(crate) fn covers(&self, chat: &Chat, chats: &[Chat]) -> bool {
@@ -166,7 +166,7 @@ impl PersonalAssistantState {
     }
 
     /// Apply an engine reply; `true` when the designation changed.
-    pub(crate) fn apply(&mut self, reply: PersonalAssistantReply) -> bool {
+    pub(crate) fn apply(&mut self, reply: MastManagerReply) -> bool {
         self.loaded = true;
         let changed = reply.assistant != self.assistant || reply.enabled != self.enabled;
         self.assistant = reply.assistant;
@@ -182,22 +182,22 @@ impl PersonalAssistantState {
 }
 
 impl AppState {
-    pub(crate) fn is_personal_assistant(&self, chat_id: &str) -> bool {
+    pub(crate) fn is_mast_manager(&self, chat_id: &str) -> bool {
         self.chats
             .iter()
             .find(|c| c.id == chat_id)
-            .is_some_and(|c| self.personal_assistant.covers(c, &self.chats))
+            .is_some_and(|c| self.mast_manager.covers(c, &self.chats))
     }
 
     /// The 1 s heartbeat: read the designation until the first read lands.
-    pub(crate) fn personal_assistant_tick(&mut self, cx: &mut Context<Self>) {
-        if self.personal_assistant.load_due(Instant::now()) {
-            self.refresh_personal_assistant(cx);
+    pub(crate) fn mast_manager_tick(&mut self, cx: &mut Context<Self>) {
+        if self.mast_manager.load_due(Instant::now()) {
+            self.refresh_mast_manager(cx);
         }
     }
 
-    pub(crate) fn refresh_personal_assistant(&mut self, cx: &mut Context<Self>) {
-        self.call_personal_assistant(
+    pub(crate) fn refresh_mast_manager(&mut self, cx: &mut Context<Self>) {
+        self.call_mast_manager(
             methods::GET_PERSONAL_ASSISTANT,
             serde_json::json!({}),
             cx,
@@ -206,19 +206,19 @@ impl AppState {
 
     /// Make `chat_id` the personal assistant (replacing any other). The row
     /// moves at once; the reply is the truth.
-    pub(crate) fn set_personal_assistant(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn set_mast_manager(&mut self, chat_id: &str, cx: &mut Context<Self>) {
         let Some(chat) = self.chats.iter().find(|c| c.id == chat_id) else {
             return;
         };
         if chat.is_background_task_run() {
             return;
         }
-        self.personal_assistant.assistant = Some(PersonalAssistant::for_chat(
+        self.mast_manager.assistant = Some(MastManagerDesignation::for_chat(
             chat,
             chrono::Utc::now().timestamp_millis(),
         ));
         cx.notify();
-        self.call_personal_assistant(
+        self.call_mast_manager(
             methods::SET_PERSONAL_ASSISTANT,
             serde_json::json!({ "chatId": chat_id }),
             cx,
@@ -228,10 +228,10 @@ impl AppState {
     /// Start a new Mast Manager chat (turning it on), or reopen the one a
     /// retry of the same Start made.
     pub(crate) fn start_mast_manager(&mut self, cx: &mut Context<Self>) {
-        if self.personal_assistant.in_flight {
+        if self.mast_manager.in_flight {
             return;
         }
-        self.call_personal_assistant(
+        self.call_mast_manager(
             methods::START_MAST_MANAGER,
             serde_json::json!({ "idempotencyKey": uuid::Uuid::new_v4().to_string() }),
             cx,
@@ -241,26 +241,26 @@ impl AppState {
     /// Turn the Mast Manager on or off for this device. The slot follows at
     /// once; the reply is the truth.
     pub(crate) fn set_mast_manager_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.personal_assistant.enabled = Some(enabled);
+        self.mast_manager.enabled = Some(enabled);
         cx.notify();
-        self.call_personal_assistant(
+        self.call_mast_manager(
             methods::SET_MAST_MANAGER_ENABLED,
             serde_json::json!({ "enabled": enabled }),
             cx,
         );
     }
 
-    pub(crate) fn clear_personal_assistant(&mut self, cx: &mut Context<Self>) {
-        self.personal_assistant.assistant = None;
+    pub(crate) fn clear_mast_manager(&mut self, cx: &mut Context<Self>) {
+        self.mast_manager.assistant = None;
         cx.notify();
-        self.call_personal_assistant(
+        self.call_mast_manager(
             methods::CLEAR_PERSONAL_ASSISTANT,
             serde_json::json!({}),
             cx,
         );
     }
 
-    fn call_personal_assistant(
+    fn call_mast_manager(
         &mut self,
         method: &'static str,
         params: serde_json::Value,
@@ -269,24 +269,24 @@ impl AppState {
         let Some(engine) = self.engine().cloned() else {
             return;
         };
-        self.personal_assistant.in_flight = true;
-        self.personal_assistant.read_at = Some(Instant::now());
+        self.mast_manager.in_flight = true;
+        self.mast_manager.read_at = Some(Instant::now());
         cx.spawn(async move |this, cx| {
             let reply = engine
                 .client()
-                .call_as::<PersonalAssistantReply>(method, params)
+                .call_as::<MastManagerReply>(method, params)
                 .await;
             this.update(cx, |state, cx| {
-                state.personal_assistant.in_flight = false;
+                state.mast_manager.in_flight = false;
                 match reply {
                     Ok(reply) => {
-                        if state.personal_assistant.apply(reply) {
+                        if state.mast_manager.apply(reply) {
                             cx.notify();
                         }
                     }
                     // A refused set or clear: re-read so the sidebar matches the engine.
                     Err(_) if method != methods::GET_PERSONAL_ASSISTANT => {
-                        state.refresh_personal_assistant(cx);
+                        state.refresh_mast_manager(cx);
                     }
                     Err(_) => {}
                 }
@@ -304,7 +304,7 @@ pub(crate) fn session_badge(
     theme: &crate::theme::Theme,
 ) -> Option<gpui::AnyElement> {
     use gpui::IntoElement;
-    let mast_manager = state.is_personal_assistant(chat_id);
+    let mast_manager = state.is_mast_manager(chat_id);
     let current = state.selected_chat.as_deref() == Some(chat_id);
     let label = session_badge_label(mast_manager, current)?;
     Some(
@@ -325,9 +325,9 @@ mod tests {
         .unwrap()
     }
 
-    fn reply(chat_id: Option<&str>) -> PersonalAssistantReply {
-        PersonalAssistantReply {
-            assistant: chat_id.map(|id| PersonalAssistant::for_chat(&chat(id), 1)),
+    fn reply(chat_id: Option<&str>) -> MastManagerReply {
+        MastManagerReply {
+            assistant: chat_id.map(|id| MastManagerDesignation::for_chat(&chat(id), 1)),
             enabled: None,
         }
     }
@@ -335,21 +335,21 @@ mod tests {
     #[test]
     fn mast_manager_slot_enabled_disabled_and_no_chat() {
         let chats = [chat("c1")];
-        let mut state = PersonalAssistantState::default();
+        let mut state = MastManagerState::default();
         assert_eq!(state.slot(&chats), MastManagerSlot::Loading, "no Start before the first read");
 
         // Enabled with a chat.
-        state.apply(PersonalAssistantReply { enabled: Some(true), ..reply(Some("c1")) });
+        state.apply(MastManagerReply { enabled: Some(true), ..reply(Some("c1")) });
         assert!(matches!(state.slot(&chats), MastManagerSlot::On(c) if c.id == "c1"));
         // Enabled, but the designated chat is gone: offer Start.
         assert_eq!(state.slot(&[]), MastManagerSlot::NoChat);
 
         // Disabled: the engine parks the designation.
-        state.apply(PersonalAssistantReply { assistant: None, enabled: Some(false) });
+        state.apply(MastManagerReply { assistant: None, enabled: Some(false) });
         assert_eq!(state.slot(&chats), MastManagerSlot::Off);
 
         // Enabled with no chat.
-        state.apply(PersonalAssistantReply { assistant: None, enabled: Some(true) });
+        state.apply(MastManagerReply { assistant: None, enabled: Some(true) });
         assert_eq!(state.slot(&chats), MastManagerSlot::NoChat);
 
         // An engine without the toggle: on when designated, off otherwise.
@@ -359,7 +359,7 @@ mod tests {
         assert_eq!(state.slot(&chats), MastManagerSlot::Off);
 
         // The Overview slot while the held chat is open, and while it isn't.
-        state.apply(PersonalAssistantReply { enabled: Some(true), ..reply(Some("c1")) });
+        state.apply(MastManagerReply { enabled: Some(true), ..reply(Some("c1")) });
         assert_eq!(slot_badge(state.slot(&chats), Some("c1")), Some("Mast Manager · Current"));
         assert_eq!(slot_badge(state.slot(&chats), Some("other")), None);
         assert_eq!(slot_badge(state.slot(&chats), None), None);
@@ -389,23 +389,23 @@ mod tests {
     #[test]
     fn the_fingerprint_follows_load_and_the_switch_without_a_chat() {
         use std::hash::Hasher;
-        let print = |state: &PersonalAssistantState| {
+        let print = |state: &MastManagerState| {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             state.hash_designation(&mut hasher);
             hasher.finish()
         };
-        let mut state = PersonalAssistantState::default();
+        let mut state = MastManagerState::default();
         let loading = print(&state);
-        state.apply(PersonalAssistantReply { assistant: None, enabled: Some(false) });
+        state.apply(MastManagerReply { assistant: None, enabled: Some(false) });
         let off = print(&state);
         assert_ne!(loading, off, "Loading → Off");
-        state.apply(PersonalAssistantReply { assistant: None, enabled: Some(true) });
+        state.apply(MastManagerReply { assistant: None, enabled: Some(true) });
         assert_ne!(off, print(&state), "Off → on with no chat");
     }
 
     #[test]
     fn apply_reports_only_changes_and_stops_the_load_retry() {
-        let mut state = PersonalAssistantState::default();
+        let mut state = MastManagerState::default();
         assert!(state.load_due(Instant::now()));
         assert!(!state.apply(reply(None)));
         assert!(!state.load_due(Instant::now()));

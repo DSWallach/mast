@@ -81,7 +81,7 @@ impl ScheduledTasks {
                     // The normal assistant matcher excludes Background runs,
                     // but a saved designation might still name this chat.
                     && !tokens
-                        .personal_assistant()
+                        .mast_manager()
                         .get()
                         .is_some_and(|assistant| assistant.chat_id == chat.id)
             },

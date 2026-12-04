@@ -8,7 +8,7 @@
 use gpui::{Context, Entity, EventEmitter, SharedString, Subscription, Window, div, prelude::*, px};
 
 use crate::components::mast_manager_parts as parts;
-use crate::personal_assistant as mast_manager;
+use crate::mast_manager;
 use crate::popover;
 use crate::settings::widgets;
 use crate::state::AppState;
@@ -48,7 +48,7 @@ impl GeneralPage {
     }
 
     fn toggle(&mut self, cx: &mut Context<Self>) {
-        let enabled = self.state.read(cx).personal_assistant.enabled();
+        let enabled = self.state.read(cx).mast_manager.enabled();
         self.choosing = false;
         self.state
             .update(cx, |state, cx| state.set_mast_manager_enabled(!enabled, cx));
@@ -64,7 +64,7 @@ impl GeneralPage {
     fn choose(&mut self, chat_id: String, cx: &mut Context<Self>) {
         self.choosing = false;
         self.state
-            .update(cx, |state, cx| state.set_personal_assistant(&chat_id, cx));
+            .update(cx, |state, cx| state.set_mast_manager(&chat_id, cx));
         cx.notify();
     }
 
@@ -171,7 +171,7 @@ impl Render for GeneralPage {
         let now = chrono::Utc::now();
         let (enabled, busy, holder) = {
             let state = self.state.read(cx);
-            let assistant = &state.personal_assistant;
+            let assistant = &state.mast_manager;
             let holder = assistant.current(&state.chats).map(|chat| {
                 (
                     chat.id.clone(),

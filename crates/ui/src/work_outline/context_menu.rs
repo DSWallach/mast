@@ -92,7 +92,7 @@ pub(crate) enum MenuAction {
     /// Open the grant dialog ("Grant admin for this Space…" / "Renew admin…").
     GrantAdmin(String),
     RevokeAdmin(String),
-    TogglePersonalAssistant(String),
+    ToggleMastManager(String),
     ArchiveChat(String),
     HandOffChat(String),
     /// Move a chat under another chat (`Some`) or detach it (`None`).
@@ -162,7 +162,7 @@ impl MenuAction {
             | Self::CloseOutChat(_)
             | Self::GrantAdmin(_)
             | Self::RevokeAdmin(_)
-            | Self::TogglePersonalAssistant(_)
+            | Self::ToggleMastManager(_)
             | Self::HandOffChat(_)
             | Self::ReparentChat(..)
             | Self::OpenSuccessor(_)

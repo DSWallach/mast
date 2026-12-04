@@ -304,8 +304,8 @@ pub struct AppState {
     work_outline_tasks: HashMap<String, Task<()>>,
     /// Live admin grants and the admin audit cache (`crate::admin`).
     pub(crate) admin: crate::admin::AdminState,
-    /// This device's personal assistant chat (`crate::personal_assistant`).
-    pub(crate) personal_assistant: crate::personal_assistant::PersonalAssistantState,
+    /// This device's personal assistant chat (`crate::mast_manager`).
+    pub(crate) mast_manager: crate::mast_manager::MastManagerState,
     /// Spaces the Outline presentation declared visible; the reconciler
     /// watches exactly these (intersected with live Spaces).
     work_outline_visible: Vec<String>,
@@ -456,7 +456,7 @@ impl AppState {
             action_log: Default::default(),
             work_outline_tasks: HashMap::new(),
             admin: Default::default(),
-            personal_assistant: Default::default(),
+            mast_manager: Default::default(),
             work_outline_visible: Vec::new(),
             sidebar_outline_sections: false,
             work_outline_runtime: None,

@@ -1605,7 +1605,7 @@ pub mod agent_tools {
         /// every chat in every Space, and it may create chats in any Space.
         /// Checked at every authenticate.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        pub personal_assistant: bool,
+        pub mast_manager_designated: bool,
         /// The device's Mast Manager is turned on (whether or not this chat
         /// is it). Absent on older engines.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

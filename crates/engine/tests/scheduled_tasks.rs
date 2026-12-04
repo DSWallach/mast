@@ -1744,7 +1744,7 @@ async fn pending_archive_survives_restart_and_respects_open_actions_and_pins() {
                 .unwrap(),
             "assistant" => {
                 let chat = core.workspace.chat(chat_id).unwrap().unwrap();
-                core.sessions.agent_tokens().personal_assistant().set(&chat).unwrap();
+                core.sessions.agent_tokens().mast_manager().set(&chat).unwrap();
             }
             _ => {
                 core.workspace
@@ -1910,13 +1910,13 @@ async fn standing_assistant_first_run_and_restart_continue_the_same_conversation
     let first = claim_lifecycle_run(&core, "standing", "standing-first").await;
     wait_for_run_state(&core, &first, ScheduledRunState::Completed).await;
     let holder = core.workspace.standing_role_chat(StandingRoleKind::Assistant, &item).unwrap();
-    assert_eq!(core.sessions.agent_tokens().personal_assistant().get().unwrap().chat_id, holder);
+    assert_eq!(core.sessions.agent_tokens().mast_manager().get().unwrap().chat_id, holder);
     core.shutdown().await;
     drop(core);
 
     let (reopened, _, _) = item_core(&root).await;
     assert_eq!(reopened.workspace.standing_role_chat(StandingRoleKind::Assistant, &item).as_deref(), Some(holder.as_str()));
-    assert_eq!(reopened.sessions.agent_tokens().personal_assistant().get().unwrap().chat_id, holder);
+    assert_eq!(reopened.sessions.agent_tokens().mast_manager().get().unwrap().chat_id, holder);
     let second = claim_lifecycle_run(&reopened, "standing", "standing-second").await;
     wait_for_run_state(&reopened, &second, ScheduledRunState::Completed).await;
     let snapshot = reopened.scheduled_tasks.request(ScheduledTasksRequest::List).await.unwrap();
@@ -2166,7 +2166,7 @@ async fn context_heavy_standing_run_rotates_and_moves_assistant_designation() {
     assert_ne!(before, after);
     let predecessor = core.workspace.chat(&before).unwrap().unwrap();
     assert!(predecessor.archived && predecessor.is_standing_role_predecessor());
-    assert_eq!(core.sessions.agent_tokens().personal_assistant().get().unwrap().chat_id, after);
+    assert_eq!(core.sessions.agent_tokens().mast_manager().get().unwrap().chat_id, after);
     // No dialog recorded a pin intent, so the shell must move a local pin.
     assert!(core.workspace.sidebar_preferences_snapshot().local_handoffs.iter().any(|handoff| {
         handoff.source == before && handoff.successor == after && handoff.automatic
@@ -2193,7 +2193,7 @@ async fn weekly_standing_run_rotates_an_old_holder() {
     wait_for_run_state(&core, &second, ScheduledRunState::Completed).await;
     let after = core.workspace.standing_role_chat(StandingRoleKind::Assistant, &item).unwrap();
     assert_ne!(before, after);
-    assert_eq!(core.sessions.agent_tokens().personal_assistant().get().unwrap().chat_id, after);
+    assert_eq!(core.sessions.agent_tokens().mast_manager().get().unwrap().chat_id, after);
     core.shutdown().await;
 }
 

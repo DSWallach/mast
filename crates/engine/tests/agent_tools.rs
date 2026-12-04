@@ -1665,7 +1665,7 @@ async fn user_hand_off_moves_pin_and_roles_with_either_archive_choice() {
         let tokens = rig.core.sessions.agent_tokens();
         let grant = tokens.admin().grant(CHAT, SPACE, Some(600), true);
         let assistant = tokens
-            .personal_assistant()
+            .mast_manager()
             .set(&workspace.chat(CHAT).unwrap().unwrap()).unwrap();
         let pins = || workspace.sidebar_preferences_snapshot().pinned_session_ids;
         let pin = |id: &str| {
@@ -1706,8 +1706,8 @@ async fn user_hand_off_moves_pin_and_roles_with_either_archive_choice() {
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            tokens.personal_assistant().get(),
-            Some(mast_proto::PersonalAssistant {
+            tokens.mast_manager().get(),
+            Some(mast_proto::MastManagerDesignation {
                 chat_id: successor.into(),
                 chain: vec![CHAT.into()],
                 ..assistant
@@ -1737,7 +1737,7 @@ async fn user_hand_off_moves_pin_and_roles_with_either_archive_choice() {
             }
             let origin = origin.unwrap();
             assert_eq!(
-                origin["personalAssistant"].as_bool().unwrap_or(false),
+                origin["mastManagerDesignated"].as_bool().unwrap_or(false),
                 is_successor
             );
             assert_eq!(
@@ -1750,7 +1750,7 @@ async fn user_hand_off_moves_pin_and_roles_with_either_archive_choice() {
         workspace.set_chat_archived(CHAT, false).unwrap();
         pin(CHAT);
         tokens
-            .personal_assistant()
+            .mast_manager()
             .set(&workspace.chat(CHAT).unwrap().unwrap()).unwrap();
         let renewed = tokens.admin().grant(CHAT, SPACE, None, false);
         let edited_pins = pins();
@@ -1763,7 +1763,7 @@ async fn user_hand_off_moves_pin_and_roles_with_either_archive_choice() {
         assert!(!workspace.chat(CHAT).unwrap().unwrap().archived);
         assert_eq!(pins(), edited_pins);
         assert_eq!(tokens.admin().live(CHAT), Some(renewed));
-        assert_eq!(tokens.personal_assistant().get().unwrap().chat_id, CHAT);
+        assert_eq!(tokens.mast_manager().get().unwrap().chat_id, CHAT);
     }
 }
 
@@ -1786,7 +1786,7 @@ async fn user_hand_off_retries_a_failed_role_write_after_restart() {
         let tokens = rig.core.sessions.agent_tokens();
         let source = rig.core.workspace.chat(CHAT).unwrap().unwrap();
         let grant = tokens.admin().grant(CHAT, SPACE, None, true);
-        let assistant = tokens.personal_assistant().set(&source).unwrap();
+        let assistant = tokens.mast_manager().set(&source).unwrap();
         let role_file = data.join(file_name);
         let backup = role_file.with_extension("backup");
         std::fs::rename(&role_file, &backup).unwrap();
@@ -1805,7 +1805,7 @@ async fn user_hand_off_retries_a_failed_role_write_after_restart() {
         assert!(err.to_string().contains(error_text), "{err}");
         assert_eq!(tokens.admin().live(CHAT).is_none(), admin_moved);
         assert_eq!(tokens.admin().live(&successor).is_some(), admin_moved);
-        assert_eq!(tokens.personal_assistant().get(), Some(assistant.clone()));
+        assert_eq!(tokens.mast_manager().get(), Some(assistant.clone()));
 
         // A committed store must keep later edits even while the other
         // store's original transfer still needs to be retried.
@@ -1841,8 +1841,8 @@ async fn user_hand_off_retries_a_failed_role_write_after_restart() {
             })
         );
         assert_eq!(
-            tokens.personal_assistant().get(),
-            Some(mast_proto::PersonalAssistant {
+            tokens.mast_manager().get(),
+            Some(mast_proto::MastManagerDesignation {
                 chat_id: successor,
                 chain: vec![CHAT.into()],
                 ..assistant
@@ -1858,7 +1858,7 @@ async fn user_hand_off_archives_plain_chat_without_assigning_roles_or_pin() {
     let workspace = &rig.core.workspace;
     let tokens = rig.core.sessions.agent_tokens();
     let other = tokens
-        .personal_assistant()
+        .mast_manager()
         .set(&workspace.chat(OTHER_CHAT).unwrap().unwrap()).unwrap();
     tokens.admin().grant(CHAT, SPACE, Some(1), false);
     tokens.admin().advance_clock_ms(1_000);
@@ -1880,7 +1880,7 @@ async fn user_hand_off_archives_plain_chat_without_assigning_roles_or_pin() {
             .is_empty()
     );
     assert!(tokens.admin().live(successor).is_none());
-    assert_eq!(tokens.personal_assistant().get(), Some(other));
+    assert_eq!(tokens.mast_manager().get(), Some(other));
     let mut changed = params.clone();
     changed["archive"] = json!(false);
     let conflict = rig
@@ -1985,7 +1985,7 @@ async fn a_hand_off_interrupted_after_queueing_is_finished_by_its_own_retry() {
     let tokens = rig.core.sessions.agent_tokens();
     let grant = tokens.admin().grant(CHAT, SPACE, None, false);
     let assistant = tokens
-        .personal_assistant()
+        .mast_manager()
         .set(&workspace.chat(CHAT).unwrap().unwrap()).unwrap();
     workspace
         .change_sidebar_pin(&mast_proto::SidebarPinChange::Pin {
@@ -2004,7 +2004,7 @@ async fn a_hand_off_interrupted_after_queueing_is_finished_by_its_own_retry() {
     let successor = pending.to_chat_id.clone();
     assert_eq!(tokens.admin().live(CHAT), Some(grant));
     assert!(tokens.admin().live(&successor).is_none());
-    assert_eq!(tokens.personal_assistant().get(), Some(assistant));
+    assert_eq!(tokens.mast_manager().get(), Some(assistant));
     assert_eq!(workspace.sidebar_preferences_snapshot().pinned_session_ids, [CHAT]);
     assert_eq!(workspace.standing_role_chat(StandingRoleKind::Manager, &item).as_deref(), Some(CHAT));
     assert_eq!(workspace.chat("role-crash-worker").unwrap().unwrap().parent_chat_id.as_deref(), Some(CHAT));
@@ -2037,7 +2037,7 @@ async fn a_hand_off_interrupted_after_queueing_is_finished_by_its_own_retry() {
     assert!(tokens.admin().live(CHAT).is_none());
     assert!(tokens.admin().live(&successor).is_some());
     assert_eq!(
-        tokens.personal_assistant().get().unwrap().chat_id,
+        tokens.mast_manager().get().unwrap().chat_id,
         successor
     );
     assert_eq!(
@@ -2141,7 +2141,7 @@ async fn hand_off_orchestrator_starts_successor_with_workers_and_actions() {
     let lease = tokens.mint(CHAT, "run-1", SPACE, &rig.core.device_id);
     let grant = tokens.admin().grant(CHAT, SPACE, None, false);
     let assistant = tokens
-        .personal_assistant()
+        .mast_manager()
         .set(&rig.core.workspace.chat(CHAT).unwrap().unwrap()).unwrap();
     let args = json!({"summary":"Continue the release", "idempotencyKey":"handoff-one", "harness":"mock", "model":"mock-1", "reasoning":"medium", "archive":true});
     let wakes = &rig.core.orchestrator_wakes;
@@ -2163,7 +2163,7 @@ async fn hand_off_orchestrator_starts_successor_with_workers_and_actions() {
     assert_eq!(report_count(successor), 1);
     assert_eq!(tokens.admin().live(CHAT), Some(grant));
     assert!(tokens.admin().live(successor).is_none());
-    assert_eq!(tokens.personal_assistant().get(), Some(assistant));
+    assert_eq!(tokens.mast_manager().get(), Some(assistant));
     let config = rig.core.workspace.chat(successor).unwrap().unwrap().config.unwrap();
     assert_eq!(config.harness, HarnessId::Mock);
     assert_eq!(config.model.as_deref(), Some("mock-1"));
@@ -6547,7 +6547,7 @@ async fn an_admin_chat_archives_any_chat_of_its_space_without_the_rule_and_it_is
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_personal_assistant_archives_chats_of_every_space_and_it_is_logged() {
+async fn the_mast_manager_archives_chats_of_every_space_and_it_is_logged() {
     const ELSEWHERE: &str = "chat-elsewhere";
     let a = archive_rig().await;
     let path = std::path::Path::new(&a.rig.space_path).join("elsewhere");
@@ -6571,7 +6571,7 @@ async fn the_personal_assistant_archives_chats_of_every_space_and_it_is_logged()
         .call(mast_proto::agent_tools::AUTHENTICATE_METHOD, json!({ "token": a.orchestrator }))
         .await
         .unwrap();
-    assert_eq!(origin["personalAssistant"], true);
+    assert_eq!(origin["mastManagerDesignated"], true);
     // An unfinished worker, another Space, no Space: no rule, no force.
     for target in [OTHER_CHAT, ELSEWHERE, PROJECTLESS] {
         tool(&a.rig, &a.orchestrator, "chat_archive", json!({ "chatId": target }))
@@ -8181,7 +8181,7 @@ async fn project_orchestrator_can_dismiss_friction() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn assistant_management_errors_list_valid_methods_and_variants() {
+async fn mast_manage_errors_list_valid_methods_and_variants() {
     let rig = rig().await;
     rig.client
         .call(methods::SET_PERSONAL_ASSISTANT, json!({"chatId":CHAT}))
@@ -8227,7 +8227,7 @@ async fn assistant_management_errors_list_valid_methods_and_variants() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn assistant_management_checks_designation_and_groups_sessions_across_spaces() {
+async fn mast_manage_checks_designation_and_groups_sessions_across_spaces() {
     let rig = rig().await;
     let lease = rig
         .core
@@ -8356,7 +8356,7 @@ async fn assistant_management_checks_designation_and_groups_sessions_across_spac
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn assistant_management_edits_tasks_and_reruns_with_revision_and_replay_checks() {
+async fn mast_manage_edits_tasks_and_reruns_with_revision_and_replay_checks() {
     let rig = rig().await;
     let lease =
         rig.core
@@ -10234,7 +10234,7 @@ async fn turning_read_only_off_mid_turn_reaches_commands_only_from_the_next_run(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_manager_that_is_also_the_personal_assistant_cannot_turn_off_its_own_read_only_runs() {
+async fn a_manager_that_is_also_the_mast_manager_cannot_turn_off_its_own_read_only_runs() {
     let (rig, p) = manager_rig().await;
     rig.client.call(methods::SET_PERSONAL_ASSISTANT, json!({ "chatId": CHAT })).await.unwrap();
     let (_lease, own) = mint_token(&rig, CHAT);
@@ -12584,7 +12584,7 @@ async fn a_manager_may_lift_only_a_pause_a_manager_set() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_desktop_and_personal_assistant_queue_paths_still_work() {
+async fn the_desktop_and_mast_manager_queue_paths_still_work() {
     let (rig, p, [t2, _t3]) = queue_rig().await;
     let order = |rig: &Rig| {
         let now = chrono_now();
@@ -15256,11 +15256,11 @@ mod mast_manager {
     }
 
     fn designated(origin: &Value) -> bool {
-        origin.get("personalAssistant").and_then(Value::as_bool).unwrap_or(false)
+        origin.get("mastManagerDesignated").and_then(Value::as_bool).unwrap_or(false)
     }
 
     fn start_id(rig: &Rig, key: &str) -> String {
-        mast_engine::personal_assistant::start_chat_id(&rig.core.device_id, key)
+        mast_engine::mast_manager::start_chat_id(&rig.core.device_id, key)
     }
 
     fn assistant_chat(reply: &Value) -> Option<&str> {
@@ -15332,7 +15332,7 @@ mod mast_manager {
         assert!(chat.space_id.as_deref().is_none_or(str::is_empty), "{chat:?}");
         assert_eq!(chat.device_id, rig.core.device_id);
         assert!(!chat.archived);
-        assert!(rig.core.sessions.agent_tokens().personal_assistant().pending_start().is_none());
+        assert!(rig.core.sessions.agent_tokens().mast_manager().pending_start().is_none());
 
         let again = call(&rig, methods::START_MAST_MANAGER, start("mm-start")).await.unwrap();
         assert_eq!(again, started);
@@ -15363,7 +15363,7 @@ mod mast_manager {
         let chat = rig.core.workspace.chat(JOURNALED).unwrap().unwrap();
         assert!(chat.space_id.as_deref().is_none_or(str::is_empty), "{chat:?}");
         assert_eq!(chat.device_id, rig.core.device_id);
-        assert!(rig.core.sessions.agent_tokens().personal_assistant().pending_start().is_none());
+        assert!(rig.core.sessions.agent_tokens().mast_manager().pending_start().is_none());
     }
 
     /// F12: a designated scheduled run resolves to the task's latest
@@ -15377,12 +15377,12 @@ mod mast_manager {
         rig.core.workspace.set_chat_archived("run-old", true).unwrap();
 
         let reply = call(&rig, methods::GET_MAST_MANAGER, json!({})).await.unwrap();
-        let assistant: mast_proto::PersonalAssistant =
+        let assistant: mast_proto::MastManagerDesignation =
             serde_json::from_value(reply["assistant"].clone()).unwrap();
         let chats = rig.core.workspace.read_chats().unwrap();
         assert_eq!(assistant.current(&chats).map(|c| c.id.as_str()), Some("run-new"));
         let run = rig.core.workspace.chat("run-new").unwrap().unwrap();
-        assert!(rig.core.sessions.agent_tokens().personal_assistant().is_assistant(&run, || chats.clone()));
+        assert!(rig.core.sessions.agent_tokens().mast_manager().is_assistant(&run, || chats.clone()));
 
         rig.core.workspace.set_chat_archived("run-new", true).unwrap();
         let reply = call(&rig, methods::GET_MAST_MANAGER, json!({})).await.unwrap();
@@ -15390,11 +15390,11 @@ mod mast_manager {
         assert_eq!(reply["enabled"], true);
     }
 
-    /// F13: the `*PersonalAssistant` names still work; Set takes a chat in
+    /// F13: the `*MastManagerDesignation` names still work; Set takes a chat in
     /// a Space or a spaceless chat on this device, and overrides a parked
     /// designation.
     #[tokio::test(flavor = "multi_thread")]
-    async fn old_personal_assistant_rpc_names_still_work() {
+    async fn old_mast_manager_rpc_names_still_work() {
         let rig = rig().await;
         let set = call(&rig, methods::SET_PERSONAL_ASSISTANT, json!({ "chatId": CHAT })).await.unwrap();
         assert_eq!(assistant_chat(&set), Some(CHAT));
@@ -15641,7 +15641,7 @@ mod mast_manager {
         assert!(successor.space_id.as_deref().is_some_and(|space| !space.is_empty()), "{successor:?}");
         let source = rig.core.workspace.chat("plain-spaceless").unwrap().unwrap();
         assert_eq!(source.space_id, successor.space_id, "the source was filed in the Personal Space");
-        assert_eq!(rig.core.sessions.agent_tokens().personal_assistant().get(), None);
+        assert_eq!(rig.core.sessions.agent_tokens().mast_manager().get(), None);
     }
 
     /// F': a user Clear or Set landing after the hand-off observed the
@@ -15665,9 +15665,9 @@ mod mast_manager {
             tokens.manager_status().set_test_hook(Some(Arc::new(move |event, _| {
                 if event == "mast_manager_hand_off_observed" && !fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     if case == "clear" {
-                        racer.personal_assistant().clear().unwrap();
+                        racer.mast_manager().clear().unwrap();
                     } else {
-                        racer.personal_assistant().set(&picked).unwrap();
+                        racer.mast_manager().set(&picked).unwrap();
                     }
                 }
                 false
@@ -15683,7 +15683,7 @@ mod mast_manager {
             let successor = derive_id(&op, roles::CHAT);
             assert!(rig.core.workspace.chat(&successor).unwrap().is_none_or(|chat| chat.archived), "{case}");
             assert!(!rig.core.workspace.chat(&first).unwrap().unwrap().archived, "{case}: the source is not ended");
-            assert_ne!(tokens.personal_assistant().get().map(|m| m.chat_id), Some(successor.clone()), "{case}");
+            assert_ne!(tokens.mast_manager().get().map(|m| m.chat_id), Some(successor.clone()), "{case}");
             let path = std::fs::canonicalize(rig._tmp.path()).unwrap().join("data").join("personal-assistant.json");
             let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
             assert!(!saved["completedHandoffs"].as_array().unwrap().iter().any(|id| id == successor.as_str()), "{case}");
@@ -15727,10 +15727,10 @@ mod mast_manager {
     /// A start a user change superseded archives the chat it made.
     #[tokio::test(flavor = "multi_thread")]
     async fn start_superseded_archives_orphan_chat() {
-        use mast_engine::personal_assistant::{StartPlan, StartRefusal};
+        use mast_engine::mast_manager::{StartPlan, StartRefusal};
         let rig = rig().await;
         let tokens = rig.core.sessions.agent_tokens();
-        let store = tokens.personal_assistant();
+        let store = tokens.mast_manager();
         call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
         let StartPlan::Create(chat_id) = store.begin_start("mm-orphan", &rig.core.device_id, &[]).unwrap() else {
             panic!("a fresh start creates a chat")
@@ -15746,10 +15746,10 @@ mod mast_manager {
     /// is never archived again. A same-key retry stays refused.
     #[tokio::test(flavor = "multi_thread")]
     async fn unarchived_orphan_made_mm_is_not_rearchived() {
-        use mast_engine::personal_assistant::{StartPlan, StartRefusal};
+        use mast_engine::mast_manager::{StartPlan, StartRefusal};
         let rig = rig().await;
         let tokens = rig.core.sessions.agent_tokens();
-        let store = tokens.personal_assistant();
+        let store = tokens.mast_manager();
         call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
         let StartPlan::Create(chat_id) = store.begin_start("mm-rearchive", &rig.core.device_id, &[]).unwrap() else {
             panic!("a fresh start creates a chat")
@@ -15775,11 +15775,11 @@ mod mast_manager {
     /// never archives.
     #[tokio::test(flavor = "multi_thread")]
     async fn set_superseded_chat_then_set_other_keeps_first_unarchived() {
-        use mast_engine::personal_assistant::StartPlan;
+        use mast_engine::mast_manager::StartPlan;
         let rig = rig().await;
         let device = rig.core.device_id.clone();
         let tokens = rig.core.sessions.agent_tokens();
-        let store = tokens.personal_assistant();
+        let store = tokens.mast_manager();
         call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
         let StartPlan::Create(first) = store.begin_start("mm-set-own", &device, &[]).unwrap() else {
             panic!("a fresh start creates a chat")
@@ -15806,11 +15806,11 @@ mod mast_manager {
     /// archived.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_concurrent_set_keeps_a_user_archive_and_undoes_only_the_pass_archive() {
-        use mast_engine::personal_assistant::StartPlan;
+        use mast_engine::mast_manager::StartPlan;
         let rig = rig().await;
         let device = rig.core.device_id.clone();
         let tokens = rig.core.sessions.agent_tokens();
-        let store = tokens.personal_assistant();
+        let store = tokens.mast_manager();
         call(&rig, methods::SET_MAST_MANAGER_ENABLED, json!({ "enabled": true })).await.unwrap();
         for (key, user_archived) in [("mm-made-user", true), ("mm-made-pass", false)] {
             store.clear().unwrap();
@@ -15877,7 +15877,7 @@ mod mast_manager {
         )
         .unwrap();
         let tokens = rig.core.sessions.agent_tokens();
-        let store = tokens.personal_assistant();
+        let store = tokens.mast_manager();
         store.set_store(path);
 
         let started = call(&rig, methods::START_MAST_MANAGER, json!({ "idempotencyKey": "mm-fresh" })).await.unwrap();

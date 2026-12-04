@@ -55,7 +55,7 @@ impl Shell {
                     .any(|chat| chat.id == chat_id && !chat.is_background_task_run());
             let is_admin = self.chat_is_admin(&chat_id, cx);
             let assistant_id = chat_id.clone();
-            let is_assistant = self.state.read(cx).is_personal_assistant(&chat_id);
+            let is_assistant = self.state.read(cx).is_mast_manager(&chat_id);
             let closeable = menu_state.closeable;
             let menu = popover::popover_card(&theme)
                 .w(px(216.0))
@@ -278,18 +278,18 @@ impl Shell {
                                 let chat_id = assistant_id.clone();
                                 this.state.update(cx, |state, cx| {
                                     if is_assistant {
-                                        state.clear_personal_assistant(cx);
+                                        state.clear_mast_manager(cx);
                                     } else {
-                                        state.set_personal_assistant(&chat_id, cx);
+                                        state.set_mast_manager(&chat_id, cx);
                                     }
                                 });
                             }))
                             .child(icon(icons::BOT).size(px(16.0)).text_color(theme.text_muted))
                             .child(SharedString::from(
                                 if is_assistant {
-                                    crate::personal_assistant::CLEAR_LABEL
+                                    crate::mast_manager::CLEAR_LABEL
                                 } else {
-                                    crate::personal_assistant::SET_LABEL
+                                    crate::mast_manager::SET_LABEL
                                 },
                             )),
                         )

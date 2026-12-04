@@ -623,8 +623,8 @@
                 "id":"assistant", "deviceId":"local", "spaceId":"assistant-space", "title":"Daily assistant",
                 "createdAt":"2026-11-01T00:00:00Z", "archived":false
             })).unwrap());
-            state.personal_assistant.apply(mast_proto::PersonalAssistantReply {
-                assistant: Some(mast_proto::PersonalAssistant::for_chat(state.chats.last().unwrap(), 0)),
+            state.mast_manager.apply(mast_proto::MastManagerReply {
+                assistant: Some(mast_proto::MastManagerDesignation::for_chat(state.chats.last().unwrap(), 0)),
                 enabled: None,
             });
             cx.notify();
@@ -770,9 +770,9 @@
                 shell.state.update(cx, |state, cx| {
                     let assistant = held.then(|| {
                         let chat = state.chats.iter().find(|c| c.id == "assistant").unwrap();
-                        mast_proto::PersonalAssistant::for_chat(chat, 0)
+                        mast_proto::MastManagerDesignation::for_chat(chat, 0)
                     });
-                    state.personal_assistant.apply(mast_proto::PersonalAssistantReply {
+                    state.mast_manager.apply(mast_proto::MastManagerReply {
                         assistant,
                         enabled,
                     });
@@ -1007,7 +1007,7 @@
                 old.scheduled_task_info = Some(serde_json::from_value(serde_json::json!({
                 "taskId":"briefing", "taskName":"Briefing", "runId":"old", "sessionCreatedAt":1
             })).unwrap());
-                let designation = mast_proto::PersonalAssistant::for_chat(old, 0);
+                let designation = mast_proto::MastManagerDesignation::for_chat(old, 0);
                 let mut latest = old.clone();
                 latest.id = "latest-assistant".into();
                 latest
@@ -1017,8 +1017,8 @@
                     .session_created_at = Some(2);
                 state.chats.push(latest);
                 state
-                    .personal_assistant
-                    .apply(mast_proto::PersonalAssistantReply {
+                    .mast_manager
+                    .apply(mast_proto::MastManagerReply {
                         assistant: Some(designation),
                         enabled: None,
                     });
@@ -1039,7 +1039,7 @@
         shell.update(vcx, |shell, cx| {
             shell
                 .state
-                .update(cx, |state, cx| state.clear_personal_assistant(cx))
+                .update(cx, |state, cx| state.clear_mast_manager(cx))
         });
         redraw_assistant(vcx);
         assert!(vcx.debug_bounds("overview-current-session").is_some());

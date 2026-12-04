@@ -2191,7 +2191,7 @@ async fn assistant_context_threshold_hands_off_and_moves_designation() {
     settle(&rig, &source).await;
     let source_chat = rig.core.workspace.chat(&source).unwrap().unwrap();
     let tokens = rig.core.sessions.agent_tokens();
-    tokens.personal_assistant().set(&source_chat).unwrap();
+    tokens.mast_manager().set(&source_chat).unwrap();
 
     rig.mock.hold_matching(Some("At threshold"));
     continue_chat(&rig, &source, "assistant-at", "At threshold").await.unwrap();
@@ -2205,7 +2205,7 @@ async fn assistant_context_threshold_hands_off_and_moves_designation() {
         "successor first turn").await;
     assert!(rig.core.workspace.chat(&source).unwrap().unwrap().archived);
     assert_eq!(rig.core.workspace.chat_assigned_work_item(&successor, SPACE).as_deref(), Some(rig.item.as_str()));
-    assert_eq!(tokens.personal_assistant().get().map(|assistant| assistant.chat_id), Some(successor.clone()));
+    assert_eq!(tokens.mast_manager().get().map(|assistant| assistant.chat_id), Some(successor.clone()));
     assert!(manager_chat(&rig).is_none_or(|chat| chat != successor));
     // Only one successor was started.
     assert_eq!(rig.mock.turns().iter().filter(|turn| turn.prompt.contains("personal assistant role")).count(), 1);
@@ -2247,7 +2247,7 @@ async fn assistant_handoff_resumes_after_restart_with_one_successor() {
     settle(&rig, &source).await;
     let source_chat = rig.core.workspace.chat(&source).unwrap().unwrap();
     let tokens = rig.core.sessions.agent_tokens();
-    tokens.personal_assistant().set(&source_chat).unwrap();
+    tokens.mast_manager().set(&source_chat).unwrap();
     // The intent is saved, but no attempt may start before the restart.
     let block = Arc::new(AtomicBool::new(true));
     let blocking = block.clone();
@@ -2285,7 +2285,7 @@ async fn assistant_handoff_resumes_after_restart_with_one_successor() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(restarted.workspace.chat(&source).unwrap().unwrap().archived);
-    assert_eq!(restarted.sessions.agent_tokens().personal_assistant().get().map(|assistant| assistant.chat_id), Some(successor));
+    assert_eq!(restarted.sessions.agent_tokens().mast_manager().get().map(|assistant| assistant.chat_id), Some(successor));
     assert_eq!(mock.turns().iter().filter(|turn| turn.prompt.contains("personal assistant role")).count(), 1);
     restarted.shutdown().await;
 }
@@ -12128,7 +12128,7 @@ async fn an_assistant_successor_with_no_status_gets_the_directive_list_once() {
     wait_for_first_role_turn(&rig, &source).await;
     let (old, new) = seed_slot_supersession(&rig).await;
     let source_chat = rig.core.workspace.chat(&source).unwrap().unwrap();
-    rig.core.sessions.agent_tokens().personal_assistant().set(&source_chat).unwrap();
+    rig.core.sessions.agent_tokens().mast_manager().set(&source_chat).unwrap();
     continue_role_at_context(&rig, &source, "directive-assistant-at", "At threshold", 80).await;
     wait_for(|| assistant_chat(&rig).is_some_and(|chat| chat != source), "assistant successor").await;
     wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("personal assistant role") && turn.prompt.contains(&source)), "successor first turn").await;

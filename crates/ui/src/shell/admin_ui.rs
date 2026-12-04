@@ -114,7 +114,7 @@ impl Shell {
         self.state.update(cx, |state, cx| {
             state.admin_tick(polling, cx);
             if polling {
-                state.personal_assistant_tick(cx);
+                state.mast_manager_tick(cx);
             }
         });
     }

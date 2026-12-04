@@ -96,7 +96,7 @@ mod quota_override;
 pub mod quota_settings;
 pub mod space_manager;
 pub mod permission_rules;
-pub mod personal_assistant;
+pub mod mast_manager;
 pub mod mast_manager_authority;
 pub mod pr_chat_links;
 pub mod pr_dash;
@@ -590,8 +590,8 @@ impl EngineCore {
         // Load device-local grants before wiring sessions: wiring starts queue
         // drains, and a recovered Assistant turn must see its designation.
         sessions.agent_tokens().admin().set_store(data_dir.join("admin-grants.json"));
-        sessions.agent_tokens().personal_assistant().set_store(data_dir.join("personal-assistant.json"));
-        sessions.agent_tokens().personal_assistant().reconcile_start(&workspace);
+        sessions.agent_tokens().mast_manager().set_store(data_dir.join("personal-assistant.json"));
+        sessions.agent_tokens().mast_manager().reconcile_start(&workspace);
         sessions.agent_tokens().pending_handoffs.open(data_dir.join("pending-role-handoffs.json"))?;
         workspace.open_approval_proposals(data_dir.join("approval-proposals.json"));
         doc_host.set_sessions(sessions.clone());

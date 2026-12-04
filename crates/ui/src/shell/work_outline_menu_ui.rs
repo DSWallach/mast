@@ -159,17 +159,17 @@ impl Shell {
             return entries;
         }
         if !chat.is_background_task_run() {
-            let is_assistant = self.state.read(cx).is_personal_assistant(chat_id);
+            let is_assistant = self.state.read(cx).is_mast_manager(chat_id);
             entries.push(
                 MenuEntry::new(
                     "personal-assistant",
                     if is_assistant {
-                        crate::personal_assistant::CLEAR_LABEL
+                        crate::mast_manager::CLEAR_LABEL
                     } else {
-                        crate::personal_assistant::SET_LABEL
+                        crate::mast_manager::SET_LABEL
                     },
                     icons::BOT,
-                    MenuAction::TogglePersonalAssistant(chat_id.to_owned()),
+                    MenuAction::ToggleMastManager(chat_id.to_owned()),
                 )
                 .separated(),
             );
@@ -601,11 +601,11 @@ impl Shell {
             MenuAction::CloseOutChat(chat_id) => self.open_chat_closeout(chat_id, cx),
             MenuAction::GrantAdmin(chat_id) => self.open_admin_dialog(&chat_id, cx),
             MenuAction::RevokeAdmin(chat_id) => self.revoke_chat_admin(&chat_id, cx),
-            MenuAction::TogglePersonalAssistant(chat_id) => self.state.update(cx, |state, cx| {
-                if state.is_personal_assistant(&chat_id) {
-                    state.clear_personal_assistant(cx);
+            MenuAction::ToggleMastManager(chat_id) => self.state.update(cx, |state, cx| {
+                if state.is_mast_manager(&chat_id) {
+                    state.clear_mast_manager(cx);
                 } else {
-                    state.set_personal_assistant(&chat_id, cx);
+                    state.set_mast_manager(&chat_id, cx);
                 }
             }),
             MenuAction::ArchiveChat(chat_id) => self.archive_chat(chat_id, cx),
@@ -1114,22 +1114,22 @@ mod tests {
             right_click(cx, &key);
             assert_eq!(
                 row(&shell, cx, "personal-assistant").label,
-                crate::personal_assistant::SET_LABEL
+                crate::mast_manager::SET_LABEL
             );
             click(cx, "personal-assistant");
             settle(&shell, cx);
             shell.read_with(cx, |shell, cx| {
-                assert!(shell.state.read(cx).is_personal_assistant(CHAT_UI))
+                assert!(shell.state.read(cx).is_mast_manager(CHAT_UI))
             });
             right_click(cx, &key);
             assert_eq!(
                 row(&shell, cx, "personal-assistant").label,
-                crate::personal_assistant::CLEAR_LABEL
+                crate::mast_manager::CLEAR_LABEL
             );
             click(cx, "personal-assistant");
             settle(&shell, cx);
             shell.read_with(cx, |shell, cx| {
-                assert!(!shell.state.read(cx).is_personal_assistant(CHAT_UI))
+                assert!(!shell.state.read(cx).is_mast_manager(CHAT_UI))
             });
         }
     }

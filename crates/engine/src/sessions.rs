@@ -663,7 +663,7 @@ impl SessionsEngine {
                 && self
                     .inner
                     .agent_tokens
-                    .personal_assistant()
+                    .mast_manager()
                     .is_assistant(&chat, || workspace.read_chats().unwrap_or_default()) =>
             {
                 String::new()
@@ -753,7 +753,7 @@ impl SessionsEngine {
                 || self
                     .inner
                     .agent_tokens
-                    .personal_assistant()
+                    .mast_manager()
                     .is_assistant(chat, || workspace.read_chats().unwrap_or_default()),
             crate::agent_tools::assigned_catalog_role(spec.as_ref()),
         )

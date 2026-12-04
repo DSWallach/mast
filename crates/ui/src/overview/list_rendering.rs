@@ -298,7 +298,7 @@ impl Overview {
         let subagent_tiles = self.subagent_tiles_for(&chat_id, theme, show_all_subagents, cx);
         let detail = is_expanded.then(|| self.expanded_detail_for(row, theme, chat_id.clone(), cx));
         let session_badge =
-            crate::personal_assistant::session_badge(self.state.read(cx), &chat_id, theme);
+            crate::mast_manager::session_badge(self.state.read(cx), &chat_id, theme);
         let menu_id = chat_id.clone();
         let toggle_id = chat_id.clone();
         let row_selector = format!("overview-list-chat-{chat_id}");

@@ -8512,7 +8512,7 @@ impl DocHost {
                     chat.space_id.as_deref().is_none_or(str::is_empty)
                         && sessions
                             .agent_tokens()
-                            .personal_assistant()
+                            .mast_manager()
                             .is_assistant(&chat, || ws.read_chats().unwrap_or_default())
                 })
             };

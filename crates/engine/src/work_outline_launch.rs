@@ -1238,7 +1238,7 @@ impl WorkItemLaunchService {
             }
         } else {
             let chats = self.workspace.read_chats()?;
-            let designation = self.sessions.agent_tokens().personal_assistant().get();
+            let designation = self.sessions.agent_tokens().mast_manager().get();
             let existing = designation.as_ref().and_then(|d| d.current(&chats))
                 .filter(|chat| !chat.archived && chat.device_id == self.workspace.device_id())
                 .filter(|chat| chat.space_id.as_deref().is_some_and(|space|
@@ -1249,7 +1249,7 @@ impl WorkItemLaunchService {
                 self.workspace.persist_registry_now()?;
                 chat.id.clone()
             } else {
-                generation = self.sessions.agent_tokens().personal_assistant()
+                generation = self.sessions.agent_tokens().mast_manager()
                     .observe_empty_generation().map_err(|e| EngineError::Other(e.to_string()))?;
                 candidate.clone()
             }
@@ -1344,7 +1344,7 @@ impl WorkItemLaunchService {
             let holder = self.workspace.standing_role_chat(role, item).unwrap_or(target);
             let chat = self.workspace.chat(&holder)?
                 .ok_or_else(|| EngineError::Other("The standing assistant chat is missing".into()))?;
-            self.sessions.agent_tokens().personal_assistant()
+            self.sessions.agent_tokens().mast_manager()
                 .set_if_empty_generation(&chat, generation)
                 .map_err(|e| EngineError::Other(e.to_string()))?;
         }
@@ -3255,7 +3255,7 @@ No active workers.");
         {
             let chat = self.workspace.chat(&chat_id).map_err(engine_error)?
                 .ok_or_else(|| error(WorkOutlineErrorCode::NotFound, "Assistant chat not found"))?;
-            self.sessions.agent_tokens().personal_assistant()
+            self.sessions.agent_tokens().mast_manager()
                 .set_if_empty_generation(&chat, generation).map_err(|e| engine_error(e.into()))?;
         }
         if let Some(intent) = automatic {

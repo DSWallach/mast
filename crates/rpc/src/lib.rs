@@ -109,23 +109,23 @@ pub mod methods {
     /// Remove one `permissions.allow` rule by `{rule}`; replies the new view.
     pub const REMOVE_PERMISSION_RULE: &str = "RemovePermissionRule";
     /// This device's Mast Manager chat and whether it is turned on. No
-    /// params; replies `PersonalAssistantReply`. IPC-only, never forwarded,
+    /// params; replies `MastManagerReply`. IPC-only, never forwarded,
     /// and not in the `mast_manage` catalog.
     pub const GET_MAST_MANAGER: &str = "GetMastManager";
     /// Make a chat this device's Mast Manager (replacing any other, and
     /// turning it on): a chat in a Space, or a chat with no Space on this
-    /// device. Params `{chatId}`; replies `PersonalAssistantReply`. IPC-only,
+    /// device. Params `{chatId}`; replies `MastManagerReply`. IPC-only,
     /// user action: no agent tool reaches it.
     pub const SET_MAST_MANAGER: &str = "SetMastManager";
     /// Clear the Mast Manager designation (a parked one, when it is turned
-    /// off). No params; replies `PersonalAssistantReply`. IPC-only.
+    /// off). No params; replies `MastManagerReply`. IPC-only.
     pub const CLEAR_MAST_MANAGER: &str = "ClearMastManager";
     /// Turn the Mast Manager on or off. Off parks the designation; on
     /// restores it. Params `SetMastManagerEnabledParams`; replies
-    /// `PersonalAssistantReply`. IPC-only.
+    /// `MastManagerReply`. IPC-only.
     pub const SET_MAST_MANAGER_ENABLED: &str = "SetMastManagerEnabled";
     /// Create a new chat with no Space on this device and designate it.
-    /// Params `StartMastManagerParams`; replies `PersonalAssistantReply`.
+    /// Params `StartMastManagerParams`; replies `MastManagerReply`.
     /// Refused while turned off, or while the designation has an unarchived
     /// chat. IPC-only.
     pub const START_MAST_MANAGER: &str = "StartMastManager";
