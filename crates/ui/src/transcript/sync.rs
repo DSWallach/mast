@@ -188,6 +188,7 @@ impl Transcript {
             self.spring_settled_at = None;
             self.spring_kick = false;
             self.scroll_anim = None;
+            self.selection_press = None;
             self.stop_selection_scroll();
         }
 
@@ -594,7 +595,7 @@ impl Transcript {
         if self.own_turn.is_some() {
             self.own_turn_kick = true;
         }
-        if self.pinned {
+        if self.pinned && self.selection_press.is_none() {
             if live_following || baseline_changed {
                 self.list.scroll_to_end();
                 self.spring.reset();

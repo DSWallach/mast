@@ -225,7 +225,7 @@ impl Transcript {
     /// Advance the prompt glide or hand a filled reservation to tail-follow.
     /// Reservation sizing happens in the list layout, never in this callback.
     pub(super) fn step_own_turn(&mut self, cx: &mut Context<Self>) {
-        if self.route_exit_pending(cx) {
+        if self.route_exit_pending(cx) || self.selection_press.is_some() {
             return;
         }
         self.own_turn_kick = false;

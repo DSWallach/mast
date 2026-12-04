@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) struct PendingSelectionPress {
+    position: Point<Pixels>,
+    key: Arc<str>,
+    offset: usize,
+}
+
 impl Transcript {
     pub(super) fn on_selection_mouse_move(
         &mut self,
@@ -7,8 +13,8 @@ impl Transcript {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(origin) = self.selection_press_origin
-            && !self.promote_selection_press(origin, event, cx)
+        if let Some(press) = self.selection_press.take()
+            && !self.promote_selection_press(press, event, cx)
         {
             return;
         }
@@ -33,17 +39,21 @@ impl Transcript {
         // immediately: a stream commit can otherwise virtualize the anchor
         // before the first mouse move.
         if !crate::markdown::selection::is_dragging() {
-            // A press in a gap, padding or beside a short line may anchor at
-            // the nearest text once the pointer travels; a click does nothing.
-            // Until then the viewport is untouched, so a stream commit can
-            // virtualize that text first and the drag then anchors on whatever
-            // is nearest the press point.
-            self.selection_press_origin = Some(event.position);
+            self.selection_press = render::drag_anchor_near(event.position).map(|(key, offset)| {
+                PendingSelectionPress {
+                    position: event.position,
+                    key,
+                    offset,
+                }
+            });
+            if self.selection_press.is_some() {
+                // Keep the pressed row in view while waiting for pointer travel.
+                // Keep the follow intent so a click can resume it on release.
+                self.materialize_scroll_anchor();
+            }
             return;
         }
-        // Text claimed this press. A control that stops propagation never
-        // delivers its mouse-up here, so drop any origin it left behind.
-        self.selection_press_origin = None;
+        self.selection_press = None;
         self.selection_drag_position = Some(event.position);
         self.release_viewport_for_selection();
         cx.notify();
@@ -54,25 +64,36 @@ impl Transcript {
     /// abandoned (button released, or another control started its own drag).
     fn promote_selection_press(
         &mut self,
-        origin: Point<Pixels>,
+        press: PendingSelectionPress,
         event: &MouseMoveEvent,
         cx: &mut Context<Self>,
     ) -> bool {
         if !event.dragging() || cx.has_active_drag() {
-            self.selection_press_origin = None;
+            self.resume_following_after_selection_press(cx);
             return false;
         }
-        let travel = event.position - origin;
+        let travel = event.position - press.position;
         if f32::from(travel.x).hypot(f32::from(travel.y)) < SELECTION_PRESS_SLOP_PX {
+            self.selection_press = Some(press);
             return false;
         }
-        self.selection_press_origin = None;
-        if !render::begin_drag_near(origin) {
-            return false;
-        }
+        crate::markdown::selection::begin(&press.key, press.offset);
         self.cancel_user_hold();
         self.release_viewport_for_selection();
         true
+    }
+
+    pub(super) fn cancel_selection_press(&mut self, cx: &mut Context<Self>) {
+        if self.selection_press.take().is_some() {
+            self.resume_following_after_selection_press(cx);
+        }
+    }
+
+    fn resume_following_after_selection_press(&mut self, cx: &mut Context<Self>) {
+        if self.pinned && motion::reduced_motion(cx) {
+            self.list.scroll_to_end();
+        }
+        cx.notify();
     }
 
     fn release_viewport_for_selection(&mut self) {
@@ -89,7 +110,7 @@ impl Transcript {
         cx: &mut Context<Self>,
     ) {
         let was_selecting = self.selection_drag_position.is_some();
-        self.selection_press_origin = None;
+        self.cancel_selection_press(cx);
         self.stop_selection_scroll();
         if let Some(_text) = crate::markdown::selection::end_active_drag() {
             // X11 middle-click paste parity, including the case where the

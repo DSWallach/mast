@@ -1465,10 +1465,8 @@ pub struct Transcript {
     scroll_anim: Option<Task<()>>,
     /// Last pointer sample while markdown selection owns a left-button drag.
     selection_drag_position: Option<Point<Pixels>>,
-    /// Where a press landed that missed every text element. It becomes a
-    /// selection only after the pointer travels `SELECTION_PRESS_SLOP_PX`, so
-    /// a click on a row action leaves following and scrolling alone.
-    selection_press_origin: Option<Point<Pixels>>,
+    /// A press near text pauses following until it becomes a drag or ends.
+    selection_press: Option<selection::PendingSelectionPress>,
     /// One-shot timer rescheduled only while the pointer remains in an edge
     /// zone. Dropping it on mouse-up stops all selection scroll work.
     selection_scroll_task: Option<Task<()>>,
@@ -1764,7 +1762,7 @@ impl Transcript {
             spring_scheduled: false,
             scroll_anim: None,
             selection_drag_position: None,
-            selection_press_origin: None,
+            selection_press: None,
             selection_scroll_task: None,
             rail_enabled,
             bottom_clearance: 0.0,
@@ -2119,7 +2117,7 @@ impl Transcript {
             return;
         }
         self.spring_kick = false;
-        if !self.pinned {
+        if !self.pinned || self.selection_press.is_some() {
             self.spring_last_tick = None;
             return;
         }
@@ -4514,6 +4512,11 @@ impl Render for Transcript {
                 cx.listener(Self::on_selection_mouse_down),
             )
             .on_mouse_move(cx.listener(Self::on_selection_mouse_move))
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                if event.button == MouseButton::Left {
+                    this.cancel_selection_press(cx);
+                }
+            }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_selection_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_selection_mouse_up))
             // FIRST child ⇒ paints first: clears the frame's markdown text-

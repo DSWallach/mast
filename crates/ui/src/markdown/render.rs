@@ -1896,19 +1896,17 @@ fn registry_point(position: gpui::Point<gpui::Pixels>) -> Option<(usize, usize)>
 /// Farthest a press may land from transcript text and still anchor a drag.
 const SELECTION_PRESS_REACH_PX: f32 = 24.0;
 
-/// Start a transcript drag for a press that no text element claimed: in the
-/// gap between blocks, in row padding or beside a short line. Anchors at the
-/// nearest transcript text within reach; false when there is none.
-pub(crate) fn begin_drag_near(position: gpui::Point<gpui::Pixels>) -> bool {
-    let Some((ei, ix, distance)) = nearest_registered(position, "") else {
-        return false;
-    };
+/// Resolve a press in transcript padding or a gap to nearby text while the
+/// layout still matches the press. The caller can defer starting the drag.
+pub(crate) fn drag_anchor_near(
+    position: gpui::Point<gpui::Pixels>,
+) -> Option<(std::sync::Arc<str>, usize)> {
+    let (element, offset, distance) = nearest_registered(position, "")?;
     if distance > SELECTION_PRESS_REACH_PX {
-        return false;
+        return None;
     }
-    let key = REGISTRY.with(|r| r.borrow()[ei].key.clone());
-    super::selection::begin(&key, ix);
-    true
+    let key = REGISTRY.with(|registry| registry.borrow()[element].key.clone());
+    Some((key, offset))
 }
 
 /// Resolve the drag head into document-ordered spans over the frame's registry
