@@ -156,6 +156,27 @@ fn outline_role_rows_draw_rail_and_label_on_a_combined_row() {
     }
 }
 
+#[test]
+fn a_project_header_is_striped_only_for_a_live_combined_role() {
+    let mut live = combined_row(role_row(RoleRowKind::ProjectManager), "role-chat");
+    let mut vacant_role = role_row(RoleRowKind::ProjectManager);
+    vacant_role.chat_id = None;
+    vacant_role.title = None;
+    let mut vacant = combined_row(vacant_role, "role-chat");
+    for outline_row in [&mut live, &mut vacant] {
+        if let OutlineRowKind::Item(item) = &mut outline_row.kind {
+            item.is_project = true;
+        }
+    }
+    assert!(live.stripe_eligible(), "a live Manager folded into its project");
+    assert!(!vacant.stripe_eligible(), "a vacant Manager slot on a project header");
+    let mut plain_project = vacant;
+    if let OutlineRowKind::Item(item) = &mut plain_project.kind {
+        item.combined_role = None;
+    }
+    assert!(!plain_project.stripe_eligible(), "a project header with no role");
+}
+
 /// A row drawn plain: no role, so no rail, label or border, even with the
 /// Worker colour on; pinned, it wears only the pinned rail.
 fn assert_drawn_plain(theme: &Theme, outline_row: &OutlineRow, what: &str) {

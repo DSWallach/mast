@@ -362,6 +362,12 @@ pub(crate) struct RoleRow {
 }
 
 impl RoleRow {
+    /// A live holder: the role is held and its chat exists. A vacant slot
+    /// paints no stripe (D-68).
+    pub(crate) fn is_live(&self) -> bool {
+        self.chat_id.is_some() && self.title.is_some()
+    }
+
     /// The holder's title, else the role name ("Manager", "Lead", "Coordinator").
     pub(crate) fn label(&self) -> &str {
         self.title
@@ -545,15 +551,18 @@ impl OutlineRow {
 
     /// Whether this row may carry the D-68 role stripe at all, apart from
     /// which colour it takes and from its label and badges: chat and
-    /// work-item rows, and live role holders. Project headers, placeholders
-    /// and vacant role slots, missing chats, notices and the unassociated
-    /// group never do. A Space row carries one only for a live Space Manager
+    /// work-item rows, and live role holders. Project headers (unless a live
+    /// role holder is combined with them, as the row then stands for its
+    /// chat), placeholders and vacant role slots, missing chats, notices and
+    /// the unassociated group never do. A Space row carries one only for a live Space Manager
     /// combined with it, which the caller decides from
     /// [`OutlineModel::space_managers`].
     pub(crate) fn stripe_eligible(&self) -> bool {
         match &self.kind {
-            OutlineRowKind::Item(item) => !item.is_project,
-            OutlineRowKind::Role(role) => role.chat_id.is_some() && role.title.is_some(),
+            OutlineRowKind::Item(item) => {
+                !item.is_project || item.combined_role.as_deref().is_some_and(RoleRow::is_live)
+            }
+            OutlineRowKind::Role(role) => role.is_live(),
             OutlineRowKind::SpaceManager(row) => row.is_live(),
             OutlineRowKind::Chat(chat) => !chat.dangling,
             OutlineRowKind::Space { .. }
