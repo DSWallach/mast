@@ -139,13 +139,8 @@ fn nearest_hunk(hunks: &[Hunk], side: ReviewSide, start: u32, end: u32) -> Optio
             if last < first {
                 return None;
             }
-            let distance = if end < first {
-                first - end
-            } else if start > last {
-                start - last
-            } else {
-                0
-            };
+            // Lines before the hunk, or after it; 0 when they overlap.
+            let distance = first.saturating_sub(end).max(start.saturating_sub(last));
             Some((hunk, distance))
         })
         .min_by_key(|(_, distance)| *distance)
