@@ -175,10 +175,6 @@ pub struct StyleBehavior {
     /// Tables, KPI rows and forms show their detail columns and fields (the
     /// mockups' `.g`): Guided only.
     pub detail_columns: bool,
-    /// Pages keep a side column beside their main list: the item page's
-    /// glance rail and the origin-chat column on Needs you. Compact drops it
-    /// and folds what it holds into the page header or behind a button.
-    pub side_column: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -236,7 +232,6 @@ impl UiStyle {
             pane_fill: true,
             secondary_columns: true,
             detail_columns: false,
-            side_column: true,
         },
     };
     pub const COMPACT: Self = Self {
@@ -285,7 +280,6 @@ impl UiStyle {
             pane_fill: false,
             secondary_columns: false,
             detail_columns: false,
-            side_column: false,
         },
     };
     pub const GUIDED: Self = Self {
@@ -333,7 +327,6 @@ impl UiStyle {
             pane_fill: true,
             secondary_columns: true,
             detail_columns: true,
-            side_column: true,
         },
     };
     pub const fn of(id: UiStyleId) -> Self {
@@ -940,7 +933,6 @@ mod tests {
                 pane_fill: true,
                 secondary_columns: true,
                 detail_columns: false,
-                side_column: true,
             }
         );
     }

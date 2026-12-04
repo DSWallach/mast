@@ -33,6 +33,7 @@ fn chat(id: &str, status: ChatIndicator, activity: i64) -> OutlineChat {
         visible: true,
         activity,
         tool_failures: None,
+        launch_role: None,
     }
 }
 

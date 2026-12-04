@@ -1169,6 +1169,7 @@ pub(crate) fn preview_chats() -> Vec<OutlineChat> {
         visible: true,
         activity: now - minutes * 60_000,
         tool_failures: None,
+        launch_role: None,
     };
     vec![
         chat("lead-api", "Lead \u{00b7} API", ChatIndicator::Working, 2),
