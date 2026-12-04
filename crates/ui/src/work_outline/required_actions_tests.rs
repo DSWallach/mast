@@ -2026,7 +2026,7 @@ fn a_long_ask_keeps_its_actions_inside_the_capped_card(cx: &mut gpui::TestAppCon
     let open = row_bounds(vcx, format!("required-actions-open-{id}")).expect("Open is drawn");
     assert!(open.top() >= card.top() && open.bottom() <= card.bottom() + px(0.5), "Open {open:?} inside {card:?}");
 
-    click(vcx, format!("required-actions-resolve-{id}"));
+    click(vcx, format!("required-actions-reply-{id}"));
     draw(vcx);
     let card = inside(vcx, "resolve form open");
     let submit = row_bounds(vcx, "required-actions-resolve-submit".into()).expect("Resolve is drawn");
