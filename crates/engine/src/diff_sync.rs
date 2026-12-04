@@ -1620,24 +1620,10 @@ fn shared_watch(common: &Path) -> Option<Arc<Mutex<SharedWatch>>> {
     let common_path = common.to_path_buf();
     let watcher =
         crate::watch_budget::Watcher::new(move |event: Result<notify::Event, notify::Error>| {
-            if let Ok(event) = event
-                && is_checkout_change(&event)
-            {
-                for route in lock(&callback_routes).values() {
-                    if event.paths.is_empty()
-                        || event.paths.iter().any(|path| {
-                            // Shared references can affect any checkout. Private gitdir
-                            // and working tree events belong only to that checkout.
-                            path.starts_with(common_path.join("refs"))
-                                || path == &common_path.join("packed-refs")
-                                || ((path.starts_with(&route.root)
-                                    || path.starts_with(&route.git_dir))
-                                    && kick_relevant(std::slice::from_ref(path), &route.git_dir))
-                        })
-                    {
-                        route.kick.send();
-                    }
-                }
+            if let Ok(event) = event {
+                dispatch_watch_event(&callback_routes, &common_path, &event);
+            } else {
+                warn_watch_fallback();
             }
         })?;
     let shared = Arc::new(Mutex::new(SharedWatch {
@@ -1649,10 +1635,27 @@ fn shared_watch(common: &Path) -> Option<Arc<Mutex<SharedWatch>>> {
     registry.insert(common.to_path_buf(), Arc::downgrade(&shared));
     Some(shared)
 }
+fn warn_watch_fallback() {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("diff-sync: native watch unavailable; using repair polling");
+    }
+}
+
+fn dispatch_watch_event(routes: &Mutex<HashMap<u64, WatchRoute>>, common: &Path, event: &notify::Event) {
+    if !is_checkout_change(event) { return; }
+    for route in lock(routes).values() {
+        if event.paths.is_empty() || event.paths.iter().any(|path| {
+            path.starts_with(common.join("refs")) || path == &common.join("packed-refs")
+                || ((path.starts_with(&route.root) || path.starts_with(&route.git_dir))
+                    && kick_relevant(std::slice::from_ref(path), &route.git_dir))
+        }) { route.kick.send(); }
+    }
+}
 fn build_watchers(identity: &CheckoutIdentity, kick_tx: &Kicker) -> (Vec<WatchSubscription>, bool) {
     let common = common_dir_of(&identity.git_dir);
     let Some(shared) = shared_watch(&common) else {
-        tracing::warn!("diff-sync: native watcher unavailable; using repair polling");
+        warn_watch_fallback();
         return (Vec::new(), false);
     };
     let targets = watch_targets(identity);
@@ -1690,11 +1693,11 @@ fn build_watchers(identity: &CheckoutIdentity, kick_tx: &Kicker) -> (Vec<WatchSu
                 root_watched |= target == identity.root;
                 paths.push(target);
             } else {
-                tracing::warn!(path = %target.display(), "diff-sync: watch failed; using repair polling");
+                warn_watch_fallback();
             }
         }
         drop(state);
-        return (vec![WatchSubscription { shared, id, paths }], root_watched);
+        (vec![WatchSubscription { shared, id, paths }], root_watched)
     }
 }
 
@@ -4421,6 +4424,28 @@ mod repository_ref_budget_tests {
 #[cfg(test)]
 mod shared_watcher_tests {
     use super::*;
+
+    #[test]
+    fn events_route_to_private_checkout_and_shared_refs() {
+        let (one_tx, mut one_rx) = mpsc::unbounded_channel();
+        let (two_tx, mut two_rx) = mpsc::unbounded_channel();
+        let routes = Mutex::new(HashMap::from([
+            (1, WatchRoute { root: "/checkout/one".into(), git_dir: "/repo/worktrees/one".into(), kick: Kicker { tx: one_tx, sent: Arc::new(AtomicU64::new(0)) } }),
+            (2, WatchRoute { root: "/checkout/two".into(), git_dir: "/repo/worktrees/two".into(), kick: Kicker { tx: two_tx, sent: Arc::new(AtomicU64::new(0)) } }),
+        ]));
+        let event = notify::Event::new(notify::EventKind::Any).add_path("/repo/worktrees/two/HEAD".into());
+        dispatch_watch_event(&routes, Path::new("/repo"), &event);
+        assert!(one_rx.try_recv().is_err());
+        assert!(two_rx.try_recv().is_ok());
+        let event = notify::Event::new(notify::EventKind::Any).add_path("/repo/refs/heads/main".into());
+        dispatch_watch_event(&routes, Path::new("/repo"), &event);
+        assert!(one_rx.try_recv().is_ok());
+        assert!(two_rx.try_recv().is_ok());
+        lock(&routes).remove(&2);
+        dispatch_watch_event(&routes, Path::new("/repo"), &event);
+        assert!(one_rx.try_recv().is_ok());
+        assert!(two_rx.try_recv().is_err());
+    }
 
     #[test]
     fn subscriptions_share_and_release_watcher() {
