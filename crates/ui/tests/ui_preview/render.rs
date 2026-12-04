@@ -271,7 +271,7 @@ pub fn render(
                 "hand-off-directives" => mast_ui::snapshot::hand_off_directives_fixture(data_dir, cx).into(),
                 "hand-off-directives-small" => mast_ui::snapshot::hand_off_directives_long_fixture(data_dir, cx).into(),
                 "artifact" => mast_ui::snapshot::artifact_fixture(window, cx).into(),
-                "walkthrough" => mast_ui::snapshot::walkthrough_fixture(cx).into(),
+                "walkthrough" => mast_ui::snapshot::populated_walkthrough_fixture(cx).into(),
                 "appearance" => cx
                     .new(mast_ui::settings::appearance::AppearancePage::new)
                     .into(),

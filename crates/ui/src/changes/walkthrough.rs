@@ -1285,13 +1285,26 @@ pub(crate) fn snapshot_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
 
 #[cfg(feature = "snapshot")]
 pub(crate) fn snapshot_fixture_with_changes(populated: bool, cx: &mut App) -> Entity<impl Render + use<>> {
-    let document: ReviewDocument = serde_json::from_str(r#"{
-        "pr":{"repo":"o/r","number":1,"headSha":"a","baseSha":"b"},
-        "steps":[{"id":"s1","title":"Review the data flow","file":"src/hooks/decorated/main.rs",
-        "hunks":[{"newStart":3,"newEnd":5}],"what":"Update the request handler",
-        "why":"Keep the view synchronized","risk":"low","riskNote":"Check error handling","tags":[]}],
+    // The populated fixture walks every file of its diff, so Compact's
+    // current-step list and the risk chip have several steps to show; the
+    // bare one keeps its single step for the macOS baselines.
+    let extra_steps = if populated {
+        r#",{"id":"s2","title":"Check the model rename","file":"src/model.rs",
+        "hunks":[{"newStart":1,"newEnd":1}],"what":"Rename the model text",
+        "why":"Match the new wording","risk":"med","riskNote":"Callers may match the old text","tags":[]},
+        {"id":"s3","title":"Read the README update","file":"README.md",
+        "hunks":[{"newStart":1,"newEnd":1}],"what":"Refresh the summary",
+        "why":"Describe the new flow","risk":"none","riskNote":"","tags":[]}"#
+    } else {
+        ""
+    };
+    let document: ReviewDocument = serde_json::from_str(&format!(r#"{{
+        "pr":{{"repo":"o/r","number":1,"headSha":"a","baseSha":"b"}},
+        "steps":[{{"id":"s1","title":"Review the data flow","file":"src/hooks/decorated/main.rs",
+        "hunks":[{{"newStart":3,"newEnd":5}}],"what":"Update the request handler",
+        "why":"Keep the view synchronized","risk":"low","riskNote":"Check error handling","tags":[]}}{extra_steps}],
         "highlights":[],"questions":[]
-    }"#).unwrap();
+    }}"#)).unwrap();
     let (_, review) = document.into_review().unwrap();
     let changes = populated.then(|| super::snapshot_populated_changes(cx));
     if let Some(changes) = &changes {
