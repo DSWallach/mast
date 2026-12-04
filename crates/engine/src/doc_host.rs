@@ -8147,15 +8147,24 @@ impl DocHost {
             return Vec::new();
         }
         let Ok(chats) = workspace.read_chats() else { return Vec::new() };
-        // Only chats with a live session: any other chat takes the list at
-        // its next send (`capture_selected_revision`), so a push there would
-        // mint a revision nobody reads yet.
+        // Only chats with a live session: a running child, or a session this
+        // engine knows that has not errored (an idle chat between turns may
+        // have no run). Any other chat takes the list at its next send
+        // (`capture_selected_revision`), so a push there would mint a
+        // revision nobody reads yet.
         let Some(sessions) = self.sessions() else { return Vec::new() };
+        let live = |chat_id: &str| {
+            sessions.has_live_run(chat_id)
+                || sessions
+                    .session_status(chat_id)
+                    .is_some_and(|session| session.status != mast_proto::SessionStatus::Errored)
+        };
         let mut pushed = Vec::new();
         let mut failed = false;
-        for chat in chats.iter().filter(|chat| {
-            !chat.archived && chat.device_id == self.inner.config.device_id && sessions.has_live_run(&chat.id)
-        }) {
+        for chat in chats
+            .iter()
+            .filter(|chat| !chat.archived && chat.device_id == self.inner.config.device_id && live(&chat.id))
+        {
             match self.refresh_instruction_revision(&chat.id, None) {
                 Ok(Some(_)) => pushed.push(chat.id.clone()),
                 Ok(None) => {}
