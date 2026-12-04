@@ -1057,6 +1057,20 @@ fn child_role(args: &LaunchChildArgs) -> mast_proto::LaunchRole {
     }
 }
 
+/// The child's own role default model ([`child_role`]), with the item's,
+/// project's and Space's layers as the launch itself reads them.
+fn child_default_model(
+    snapshot: &mast_proto::WorkOutlineSnapshot,
+    args: &LaunchChildArgs,
+) -> Option<mast_proto::StandingRoleModel> {
+    mast_proto::resolve_layers(
+        &crate::model_defaults::role_layers(snapshot, &args.work_item_id, child_role(args), true),
+        &mast_proto::ExplicitChoice::default(),
+    )
+    .model
+    .value
+}
+
 /// The config of a child any caller but a Manager starts (D-107: every role
 /// launches on its defaults). The MCP server fills a config with the local
 /// default harness, and with the local default model when the caller named a
@@ -1076,13 +1090,7 @@ fn lead_worker_config(
     {
         config.model = None;
     }
-    let default = mast_proto::resolve_layers(
-        &crate::model_defaults::role_layers(snapshot, &args.work_item_id, child_role(args), true),
-        &mast_proto::ExplicitChoice::default(),
-    )
-    .model
-    .value;
-    match default {
+    match child_default_model(snapshot, args) {
         Some(default) => manager_worker_config(caller, Some(default), config, args.harness_omitted, args.model_omitted),
         None => config,
     }
@@ -4565,20 +4573,9 @@ impl AgentToolsService {
         {
             Some(_) => manager_worker_config(
                 caller.config.as_ref(),
-                mast_proto::resolve(
-                    &snapshot,
-                    &args.work_item_id,
-                    // A Manager child takes the project's Manager default,
-                    // not the Worker one.
-                    if args.standing_role == Some(mast_proto::StandingRoleKind::Manager) {
-                        mast_proto::LaunchRole::Manager
-                    } else {
-                        mast_proto::LaunchRole::Worker
-                    },
-                    &mast_proto::ExplicitChoice::default(),
-                )
-                .model
-                .value,
+                // A Manager, Lead or verifier child takes its own role's
+                // default, not the Worker one.
+                child_default_model(&snapshot, &args),
                 args.config,
                 args.harness_omitted,
                 args.model_omitted,
