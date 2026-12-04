@@ -3443,10 +3443,57 @@ fn hand_off_keeps_keystrokes_typed_during_the_switch_and_any_successor_draft(
         });
         // Typed after the frame, before the composer's observer ran.
         composer.input.update(cx, |input, cx| input.set_text("abcd", cx));
+        // The user is mid-selection on "bc".
+        composer.input.update(cx, |input, _| input.selected_range = 1..3);
         composer.on_state_changed(cx);
         assert_eq!(composer.input.read(cx).text(), "already here\n\nabcd");
+        // The waiting draft went in ahead; the selection moved with "bc".
+        let shift = "already here\n\n".len();
+        assert_eq!(composer.input.read(cx).selected_range, 1 + shift..3 + shift);
         assert!(!composer.drafts.contains_key("old"));
         assert!(!composer.drafts.contains_key("new"));
+    });
+}
+
+/// A hand-off while another chat is open still moves the predecessor's
+/// parked draft and staged material, and reopening the archived chat shows
+/// no stale copy.
+#[gpui::test]
+fn hand_off_of_a_chat_that_is_not_open_moves_its_parked_draft(cx: &mut gpui::TestAppContext) {
+    let state = cx.new(|_| AppState::new());
+    state.update(cx, |state, _| {
+        state.apply_chats(vec![hand_off_chat("old", None), hand_off_chat("other", None)]);
+        state.selected_chat = Some("old".into());
+    });
+    let composer = cx.new(|cx| Composer::new(state, cx));
+    composer.update(cx, |composer, cx| {
+        composer.input.update(cx, |input, cx| input.set_text("parked", cx));
+        composer.attachments.insert(
+            "old".into(),
+            vec![attachments::stage_png_bytes("image.png".into(), vec![1, 2, 3])],
+        );
+        composer.state.update(cx, |state, cx| state.select_chat(Some("other".into()), cx));
+        composer.on_state_changed(cx);
+        assert_eq!(composer.drafts.get("old").map(String::as_str), Some("parked"));
+        composer.state.update(cx, |state, cx| {
+            state.apply_chats_frame(hand_off_frame("old", "new"), cx);
+        });
+        // The pane stays where it is; the material moves anyway.
+        assert_eq!(composer.state.read(cx).selected_chat.as_deref(), Some("other"));
+        composer.on_state_changed(cx);
+        assert!(!composer.drafts.contains_key("old"));
+        assert!(!composer.attachments.contains_key("old"));
+        assert_eq!(composer.drafts.get("new").map(String::as_str), Some("parked"));
+        composer.state.update(cx, |state, cx| state.select_chat(Some("new".into()), cx));
+        composer.on_state_changed(cx);
+        assert_eq!(composer.input.read(cx).text(), "parked");
+        assert_eq!(composer.staged().len(), 1);
+        // Reopening the archived predecessor shows nothing left behind.
+        composer.state.update(cx, |state, cx| state.select_chat(Some("old".into()), cx));
+        composer.on_state_changed(cx);
+        assert!(composer.input.read(cx).text().is_empty());
+        assert!(composer.staged().is_empty());
+        assert_eq!(composer.drafts.get("new").map(String::as_str), Some("parked"));
     });
 }
 
@@ -3480,6 +3527,14 @@ fn hand_off_successor_needs_a_recorded_link() {
     assert!(!is_hand_off_successor(&chats, "old", "other"));
     assert!(!is_hand_off_successor(&chats, "", "new"));
     assert!(!is_hand_off_successor(&chats, "old", ""));
+    assert_eq!(parked_hand_off_target(&chats, "old").as_deref(), Some("new"));
+    assert_eq!(parked_hand_off_target(&chats, "new"), None, "a live chat keeps its draft");
+    assert_eq!(parked_hand_off_target(&chats, "other"), None);
+    // A chain of archived hand-offs ends at the live chat.
+    let mut chain = hand_off_frame("old", "mid");
+    chain[1].archived = true;
+    chain.push(hand_off_chat("new", Some("mid")));
+    assert_eq!(parked_hand_off_target(&chain, "old").as_deref(), Some("new"));
     assert_eq!(join_drafts("a".into(), "b".into()), "a\n\nb");
     assert_eq!(join_drafts(String::new(), "b".into()), "b");
     assert_eq!(join_drafts("a".into(), String::new()), "a");

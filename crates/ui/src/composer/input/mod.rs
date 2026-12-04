@@ -512,6 +512,40 @@ impl ComposerInput {
         cx.notify();
     }
 
+    /// Insert `prefix` ahead of the text without moving what the user is
+    /// doing: the cursor and selection shift by its length, and the undo
+    /// history stays (the insertion itself is one undoable step).
+    pub(crate) fn prepend_text(&mut self, prefix: &str, cx: &mut Context<Self>) {
+        if prefix.is_empty() {
+            return;
+        }
+        self.invalidate_mention_tooltip();
+        self.undo_stack.push(self.snapshot());
+        if self.undo_stack.len() > UNDO_LIMIT {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+        self.last_edit = None;
+        let prefix = if self.single_line {
+            prefix.replace(['\r', '\n'], " ")
+        } else {
+            prefix.to_owned()
+        };
+        let shift = prefix.len();
+        self.content.insert_str(0, &prefix);
+        self.refresh_projection();
+        self.selected_range = self.selected_range.start + shift..self.selected_range.end + shift;
+        self.marked_range = self
+            .marked_range
+            .take()
+            .map(|range| range.start + shift..range.end + shift);
+        self.follow_cursor = true;
+        self.reset_blink();
+        self.needs_measure = true;
+        cx.emit(ComposerInputEvent::Edited);
+        cx.notify();
+    }
+
     pub(super) fn invalidate_mention_tooltip(&mut self) {
         self.mention_tooltip_generation = self.mention_tooltip_generation.wrapping_add(1);
         self.mention_tooltip = MentionTooltipPhase::Hidden;

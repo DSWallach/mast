@@ -1315,17 +1315,16 @@ impl Composer {
         )
     }
 
-    /// A hand-off replaced the open chat: move the predecessor's staged
-    /// attachments, window captures, skills and stashed draft to `successor`
-    /// so nothing stays behind on the archived chat. The successor's own
-    /// material, if any, comes first.
-    fn carry_hand_off_material(&mut self, successor: &str) {
-        let from = self.current_key.clone();
-        if let Some(stashed) = self.drafts.remove(&from) {
-            let waiting = self.drafts.remove(successor).unwrap_or_default();
+    /// Move `from`'s staged attachments, window captures, skills and stashed
+    /// draft to its hand-off successor `to`, so nothing stays behind on the
+    /// archived chat. Material already on `to` comes first. Drafts are
+    /// memory-only, so removing the entry leaves no copy anywhere.
+    fn carry_hand_off_material(&mut self, from: &str, to: &str) {
+        if let Some(stashed) = self.drafts.remove(from) {
+            let waiting = self.drafts.remove(to).unwrap_or_default();
             let joined = join_drafts(waiting, stashed);
             if !joined.is_empty() {
-                self.drafts.insert(successor.to_owned(), joined);
+                self.drafts.insert(to.to_owned(), joined);
             }
         }
         fn carry<T>(map: &mut HashMap<String, Vec<T>>, from: &str, to: &str) {
@@ -1333,12 +1332,34 @@ impl Composer {
                 map.entry(to.to_owned()).or_default().extend(items);
             }
         }
-        carry(&mut self.attachments, &from, successor);
-        carry(&mut self.appshots, &from, successor);
-        carry(&mut self.skills, &from, successor);
-        if let Some(skills) = self.skills.get_mut(successor) {
+        carry(&mut self.attachments, from, to);
+        carry(&mut self.appshots, from, to);
+        carry(&mut self.skills, from, to);
+        if let Some(skills) = self.skills.get_mut(to) {
             let mut seen = std::collections::HashSet::new();
             skills.retain(|skill| seen.insert(skill.clone()));
+        }
+    }
+
+    /// Material parked on chats that are not open moves when those chats are
+    /// handed off, so it is waiting in the successor when the user opens it.
+    /// The open chat is left to the navigation swap, which owns the input.
+    fn carry_parked_hand_offs(&mut self, chats: &[mast_proto::Chat]) {
+        let parked: std::collections::BTreeSet<String> = self
+            .drafts
+            .keys()
+            .chain(self.attachments.keys())
+            .chain(self.appshots.keys())
+            .chain(self.skills.keys())
+            .filter(|key| !key.is_empty() && **key != self.current_key)
+            .cloned()
+            .collect();
+        for from in parked {
+            if let Some(to) = parked_hand_off_target(chats, &from)
+                && to != self.current_key
+            {
+                self.carry_hand_off_material(&from, &to);
+            }
         }
     }
 
@@ -1404,6 +1425,11 @@ impl Composer {
             self.clear_queue_edit(cx);
         }
 
+        {
+            let state = self.state.clone();
+            self.carry_parked_hand_offs(&state.read(cx).chats);
+        }
+
         // Draft swap on chat navigation — the input entity itself survives.
         if key != self.current_key {
             let new_thread_launch =
@@ -1420,13 +1446,22 @@ impl Composer {
             };
             // `None` keeps the input as it is: text, cursor, selection and
             // any keystroke typed while the switch was in flight.
+            // `Some(prefix)` puts a successor's waiting draft ahead of the
+            // input's text, shifting the cursor and selection with it.
+            let mut prefix = None;
             let draft = if handed_off {
-                self.carry_hand_off_material(&key);
+                let from = self.current_key.clone();
+                self.carry_hand_off_material(&from, &key);
                 let waiting = self.drafts.remove(&key).unwrap_or_default();
-                if waiting.is_empty() && !wizard_up {
-                    None
-                } else {
+                if wizard_up {
                     Some(join_drafts(waiting, old_text))
+                } else {
+                    if !waiting.is_empty() && !old_text.is_empty() {
+                        prefix = Some(format!("{waiting}\n\n"));
+                    } else if !waiting.is_empty() {
+                        prefix = Some(waiting);
+                    }
+                    None
                 }
             } else {
                 if old_text.is_empty() {
@@ -1475,6 +1510,8 @@ impl Composer {
             }
             if let Some(draft) = draft {
                 self.input.update(cx, |input, cx| input.set_text(draft, cx));
+            } else if let Some(prefix) = prefix {
+                self.input.update(cx, |input, cx| input.prepend_text(&prefix, cx));
             }
             // Landing on a chat is activity there; the restored draft decides
             // the flag.
@@ -2754,6 +2791,40 @@ fn is_hand_off_successor(chats: &[mast_proto::Chat], from: &str, to: &str) -> bo
         .iter()
         .any(|chat| chat.id == to && chat.hand_off_from.as_deref() == Some(from))
         || mast_proto::StandingRole::resolve_current(chats, from) == to
+}
+
+/// Where an archived chat's parked composer material belongs: the end of its
+/// hand-off chain (the standing role's current chat, else the newest chat
+/// recording it as its hand-off source, followed while those are archived
+/// too). `None` for a live chat or one with no successor.
+fn parked_hand_off_target(chats: &[mast_proto::Chat], from: &str) -> Option<String> {
+    let archived = |id: &str| chats.iter().any(|chat| chat.id == id && chat.archived);
+    if !archived(from) {
+        return None;
+    }
+    let mut current = from.to_owned();
+    for _ in 0..=chats.len() {
+        let role = mast_proto::StandingRole::resolve_current(chats, &current);
+        let next = if role != current {
+            Some(role.to_owned())
+        } else {
+            chats
+                .iter()
+                .filter(|chat| chat.hand_off_from.as_deref() == Some(current.as_str()))
+                .max_by_key(|chat| (!chat.archived, chat.created_at))
+                .map(|chat| chat.id.clone())
+        };
+        match next {
+            Some(next) if next != current && next != from => {
+                current = next;
+                if !archived(&current) {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    (current != from).then_some(current)
 }
 
 /// Both drafts, the successor's first, separated by a blank line.
