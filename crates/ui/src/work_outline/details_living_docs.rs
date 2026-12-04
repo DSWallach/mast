@@ -12,10 +12,11 @@ use mast_proto::{GetLivingDocsReply, LivingDocLedgerStatus, WorkOutlineSnapshot}
 use super::swarm_section::Load;
 use super::WorkItemDetails;
 use crate::components::{
-    self, ledger_cell, ledger_chip, ledger_delta, ledger_dot, ledger_field, ledger_filter,
-    ledger_group_heading, ledger_header_row, ledger_layout, ledger_mono, ledger_note, ledger_pane,
-    ledger_row, outline_detail_section, outline_input_frame, outline_secondary_text, ButtonSize,
-    ButtonVariant, LedgerLayout, LedgerTone, SummaryChip,
+    self, ledger_cell, ledger_chip, ledger_col, ledger_delta, ledger_dot, ledger_field,
+    ledger_filter, ledger_group_heading, ledger_header_row, ledger_layout, ledger_mono,
+    ledger_note, ledger_pane, ledger_row, ledger_table_scroll, outline_detail_section,
+    outline_input_frame, outline_secondary_text, ButtonSize, ButtonVariant, LedgerLayout,
+    LedgerTone, SummaryChip,
 };
 use crate::composer::{ComposerInput, ComposerInputEvent};
 use crate::theme::Theme;
@@ -382,9 +383,9 @@ impl WorkItemDetails {
             return;
         }
         let change = match edit {
-            PaneEdit::AddGlob => RegisterChange::AddWatchGlob {
+            PaneEdit::AddGlob => RegisterChange::AddWatchGlobs {
                 doc_id: row.doc_id.clone(),
-                glob: typed.join(" "),
+                globs: typed,
             },
             PaneEdit::LinkReq => {
                 let mut reqs: Vec<String> = row.reqs.iter().map(|(req, _)| req.clone()).collect();
@@ -605,7 +606,7 @@ impl WorkItemDetails {
                 .flex_wrap()
                 .items_start()
                 .gap(px(10.0))
-                .child(table)
+                .child(ledger_table_scroll(layout.table_min_width()).child(table))
                 .child(pane_column),
         )
         .into_any_element()
@@ -718,32 +719,32 @@ impl WorkItemDetails {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut header = ledger_header_row(theme)
-            .child(ledger_cell(Some(8.0)))
+            .child(ledger_cell(Some(ledger_col::DOT)))
             .child(ledger_cell(None).child("Document"));
         if layout.detail_columns {
-            header = header.child(ledger_cell(Some(64.0)).child("Class")).child(
-                ledger_cell(Some(110.0)).child(if layout.long_labels {
-                    "Owner item"
-                } else {
-                    "Owner"
-                }),
-            );
+            header = header
+                .child(ledger_cell(Some(ledger_col::CLASS)).child("Class"))
+                .child(
+                    ledger_cell(Some(ledger_col::OWNER)).child(if layout.long_labels {
+                        "Owner item"
+                    } else {
+                        "Owner"
+                    }),
+                );
         }
         header = header
-            .child(ledger_cell(Some(120.0)).child("Linked REQ"))
-            .child(
-                ledger_cell(Some(if layout.long_labels { 150.0 } else { 100.0 })).child("Status"),
-            );
+            .child(ledger_cell(Some(ledger_col::REQS)).child("Linked REQ"))
+            .child(ledger_cell(Some(layout.status_width())).child("Status"));
         if layout.since_column {
-            header = header.child(ledger_cell(Some(96.0)).child("Since"));
+            header = header.child(ledger_cell(Some(ledger_col::SINCE)).child("Since"));
         }
         if layout.detail_columns {
-            header = header.child(ledger_cell(Some(40.0)).child("Watch"));
+            header = header.child(ledger_cell(Some(ledger_col::WATCH)).child("Watch"));
         }
-        header = header.child(ledger_cell(Some(44.0)));
+        header = header.child(ledger_cell(Some(ledger_col::OPEN)));
         let mut table = div()
             .debug_selector(|| "living-docs-table".into())
-            .flex_1()
+            .w_full()
             .min_w(px(layout.table_min_width()))
             .flex()
             .flex_col()
@@ -771,8 +772,11 @@ impl WorkItemDetails {
             let selector = id.to_string();
             let doc_for_click = row.doc_id.clone();
             let doc_for_open = row.doc_id.clone();
+            let label: SharedString =
+                format!("{}, {}", row.name, ledger::status_label(row.status)).into();
             let mut line = ledger_row(
                 id,
+                label,
                 is_selected,
                 row.status == LivingDocLedgerStatus::Drifted,
                 theme,
@@ -783,7 +787,7 @@ impl WorkItemDetails {
                 this.living_docs.edit = None;
                 cx.notify();
             }))
-            .child(ledger_cell(Some(8.0)).child(ledger_dot(tone(row.status), theme)))
+            .child(ledger_cell(Some(ledger_col::DOT)).child(ledger_dot(tone(row.status), theme)))
             .child(ledger_cell(None).child(if row.artifact {
                 ledger_note(row.name.clone(), theme).text_color(theme.text)
             } else {
@@ -791,17 +795,17 @@ impl WorkItemDetails {
             }));
             if layout.detail_columns {
                 line = line
-                    .child(ledger_cell(Some(64.0)).child(ledger_chip(
+                    .child(ledger_cell(Some(ledger_col::CLASS)).child(ledger_chip(
                         row.class,
                         LedgerTone::Neutral,
                         theme,
                     )))
                     .child(
-                        ledger_cell(Some(110.0))
+                        ledger_cell(Some(ledger_col::OWNER))
                             .child(ledger_note(row.owner.clone(), theme).truncate()),
                     );
             }
-            let mut reqs = ledger_cell(Some(120.0));
+            let mut reqs = ledger_cell(Some(ledger_col::REQS));
             if row.reqs.is_empty() {
                 reqs = reqs.child(ledger_note("\u{2014}", theme));
             }
@@ -829,20 +833,26 @@ impl WorkItemDetails {
                 ledger::status_label(row.status).to_owned()
             };
             line = line.child(reqs).child(
-                ledger_cell(Some(if layout.long_labels { 150.0 } else { 100.0 }))
-                    .child(ledger_chip(status, tone(row.status), theme)),
+                ledger_cell(Some(layout.status_width())).child(ledger_chip(
+                    status,
+                    tone(row.status),
+                    theme,
+                )),
             );
             if layout.since_column {
-                line = line
-                    .child(ledger_cell(Some(96.0)).child(ledger_note(row.since.clone(), theme)));
+                line = line.child(
+                    ledger_cell(Some(ledger_col::SINCE))
+                        .child(ledger_note(row.since.clone(), theme)),
+                );
             }
             if layout.detail_columns {
                 line = line.child(
-                    ledger_cell(Some(40.0)).child(ledger_note(row.watch.to_string(), theme)),
+                    ledger_cell(Some(ledger_col::WATCH))
+                        .child(ledger_note(row.watch.to_string(), theme)),
                 );
             }
             line = line.child(
-                ledger_cell(Some(44.0)).child(
+                ledger_cell(Some(ledger_col::OPEN)).child(
                     components::button(
                         SharedString::from(format!("living-docs-open-{index}")),
                         "Open",

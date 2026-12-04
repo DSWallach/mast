@@ -529,11 +529,19 @@ impl Shell {
         prompt: &str,
         cx: &mut Context<Self>,
     ) {
-        self.open_start_chat_or_notice(space_id, item_id, cx);
-        if let Some(dialog) = self.start_chat_dialog() {
-            let input = dialog.input.clone();
-            input.update(cx, |input, cx| input.set_text(prompt, cx));
-            self.validate_start_chat(cx);
+        // Fill the prompt only when this call opened the dialog: a failed open
+        // leaves any other Start chat dialog untouched. Opening validated it.
+        match self.open_start_chat(space_id, item_id, cx) {
+            Ok(()) => {
+                if let Some(dialog) = self.start_chat_dialog() {
+                    let input = dialog.input.clone();
+                    input.update(cx, |input, cx| input.set_text(prompt, cx));
+                }
+            }
+            Err(notice) => {
+                self.set_sidebar_error(notice);
+                cx.notify();
+            }
         }
     }
 

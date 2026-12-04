@@ -181,19 +181,28 @@ fn register_changes_touch_only_what_they_name() {
     let add = register_params(
         "s",
         "p",
-        RegisterChange::AddWatchGlob {
+        RegisterChange::AddWatchGlobs {
             doc_id: "repo:a.md".into(),
-            glob: "src/**".into(),
+            globs: split_list("src/**, docs/**  a/b.md"),
         },
         "op".into(),
     );
+    // Several typed globs stay separate entries, never one joined glob.
     assert_eq!(
         (
             add.op.as_str(),
             add.watch_globs.as_slice(),
             add.linked_req_ids.as_ref()
         ),
-        ("register", &["src/**".to_owned()][..], None)
+        (
+            "register",
+            &[
+                "src/**".to_owned(),
+                "docs/**".to_owned(),
+                "a/b.md".to_owned()
+            ][..],
+            None
+        )
     );
     let links = register_params(
         "s",

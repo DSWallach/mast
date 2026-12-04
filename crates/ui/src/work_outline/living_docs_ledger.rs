@@ -484,9 +484,10 @@ pub(crate) enum RegisterChange {
         watch_globs: Vec<String>,
         reqs: Vec<String>,
     },
-    AddWatchGlob {
+    /// Add watch globs, each its own entry: one typed line may hold several.
+    AddWatchGlobs {
         doc_id: String,
-        glob: String,
+        globs: Vec<String>,
     },
     /// Replace the links with `reqs` (the current ones plus the new one).
     SetReqs {
@@ -532,9 +533,9 @@ pub(crate) fn register_params(
             params.watch_globs = watch_globs;
             params.linked_req_ids = (!reqs.is_empty()).then_some(reqs);
         }
-        RegisterChange::AddWatchGlob { doc_id, glob } => {
+        RegisterChange::AddWatchGlobs { doc_id, globs } => {
             params.doc_id = doc_id;
-            params.watch_globs = vec![glob];
+            params.watch_globs = globs;
         }
         RegisterChange::SetReqs { doc_id, reqs } => {
             params.doc_id = doc_id;

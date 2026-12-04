@@ -27,25 +27,49 @@ pub struct LedgerLayout {
     pub detail_width: f32,
 }
 
+/// Column widths of the ledger table, shared by its header, its rows and
+/// [`LedgerLayout::table_min_width`].
+pub mod ledger_col {
+    pub const DOT: f32 = 8.0;
+    pub const CLASS: f32 = 64.0;
+    pub const OWNER: f32 = 110.0;
+    pub const REQS: f32 = 120.0;
+    pub const STATUS: f32 = 100.0;
+    pub const STATUS_LONG: f32 = 150.0;
+    pub const SINCE: f32 = 96.0;
+    pub const WATCH: f32 = 40.0;
+    pub const OPEN: f32 = 44.0;
+    /// Room kept for the document name, which takes the rest of the row.
+    pub const NAME_MIN: f32 = 100.0;
+    /// Gap between cells and the row's horizontal padding (both sides).
+    pub const GAP: f32 = 8.0;
+    pub const PADDING: f32 = 12.0;
+}
+
 impl LedgerLayout {
-    /// The narrowest the table may get: its fixed columns, their gaps and
-    /// padding, and room for the document name. Below it the detail pane
-    /// wraps under the table instead of the columns squeezing out the name.
+    pub fn status_width(&self) -> f32 {
+        if self.long_labels {
+            ledger_col::STATUS_LONG
+        } else {
+            ledger_col::STATUS
+        }
+    }
+
+    /// The narrowest the table gets: its fixed columns, their gaps and
+    /// padding, and room for the document name. A wider space puts the
+    /// detail pane beside it; a narrower one (the right pane's Item tab)
+    /// scrolls the table sideways instead of cutting columns off.
     pub fn table_min_width(&self) -> f32 {
-        let mut fixed = vec![
-            8.0,
-            120.0,
-            if self.long_labels { 150.0 } else { 100.0 },
-            44.0,
-        ];
+        use ledger_col::*;
+        let mut fixed = vec![DOT, REQS, self.status_width(), OPEN];
         if self.detail_columns {
-            fixed.extend([64.0, 110.0, 40.0]);
+            fixed.extend([CLASS, OWNER, WATCH]);
         }
         if self.since_column {
-            fixed.push(96.0);
+            fixed.push(SINCE);
         }
-        let gaps = 8.0 * fixed.len() as f32;
-        fixed.iter().sum::<f32>() + gaps + 12.0 + 100.0
+        let gaps = GAP * fixed.len() as f32;
+        fixed.iter().sum::<f32>() + gaps + PADDING + NAME_MIN
     }
 }
 
@@ -63,6 +87,20 @@ pub fn ledger_layout(theme: &Theme) -> LedgerLayout {
         hints: guided,
         detail_width: if compact { 300.0 } else { 340.0 },
     }
+}
+
+/// The table's frame: it asks for the table's full width and shrinks to the
+/// space it gets, scrolling sideways when that is narrower, so no column is
+/// cut off. The table inside keeps `min_width`.
+pub fn ledger_table_scroll(min_width: f32) -> Stateful<Div> {
+    div()
+        .id("living-docs-table-scroll")
+        .debug_selector(|| "living-docs-table-scroll".into())
+        .flex_basis(px(min_width))
+        .flex_grow()
+        .flex_shrink()
+        .min_w_0()
+        .overflow_x_scroll()
 }
 
 /// The colour family of a ledger status.
@@ -139,10 +177,19 @@ pub fn ledger_header_row(theme: &Theme) -> Div {
 }
 
 /// One table row: selected rows take the hover colour, drifted rows a
-/// danger wash.
-pub fn ledger_row(id: SharedString, selected: bool, drifted: bool, theme: &Theme) -> Stateful<Div> {
+/// danger wash. `label` names the row for screen readers ("docs/a.md, Owed").
+pub fn ledger_row(
+    id: SharedString,
+    label: SharedString,
+    selected: bool,
+    drifted: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
     div()
         .id(id)
+        .role(gpui::Role::Row)
+        .aria_label(label)
+        .aria_selected(selected)
         .flex()
         .items_center()
         .gap(px(8.0))
@@ -244,6 +291,13 @@ pub fn ledger_filter(
     div()
         .id(id)
         .debug_selector(move || id.into())
+        .role(gpui::Role::Button)
+        .aria_label(SharedString::from(format!("{label} {count}")))
+        .aria_toggled(if on {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
         .flex()
         .items_center()
         .gap(px(4.0))
@@ -289,24 +343,18 @@ pub fn ledger_field(
 mod tests {
     use super::*;
 
-    fn layout(guided: bool, compact: bool) -> LedgerLayout {
-        LedgerLayout {
-            since_column: guided,
-            detail_columns: !compact,
-            pending_filter: !compact,
-            long_labels: guided,
-            register_form_open: guided,
-            history_open: !compact,
-            hints: guided,
-            detail_width: if compact { 300.0 } else { 340.0 },
-        }
+    fn layout(layout: UiLayout) -> LedgerLayout {
+        let mut theme = Theme::default();
+        theme.ui_style.layout = layout;
+        ledger_layout(&theme)
     }
 
     #[test]
-    fn table_min_width_leaves_room_for_the_document_name() {
-        // Fixed columns + 8 px per gap + 12 px padding + 100 px for the name.
-        assert_eq!(layout(false, true).table_min_width(), 272.0 + 32.0 + 112.0);
-        assert_eq!(layout(false, false).table_min_width(), 486.0 + 56.0 + 112.0);
-        assert_eq!(layout(true, false).table_min_width(), 632.0 + 64.0 + 112.0);
+    fn table_min_width_follows_each_layouts_columns() {
+        // Guided adds Since and the long Status column; Compact drops Class,
+        // Owner and Watch. Each keeps 100 px for the document name.
+        assert_eq!(layout(UiLayout::Guided).table_min_width(), 808.0);
+        assert_eq!(layout(UiLayout::Minimal).table_min_width(), 654.0);
+        assert_eq!(layout(UiLayout::Compact).table_min_width(), 416.0);
     }
 }
