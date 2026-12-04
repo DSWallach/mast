@@ -1432,6 +1432,7 @@ fn launch_decision_reserved(
             harness(provider),
             crate::quota_broker::RerouteWhy {
                 pinned_fits: true,
+                pinned_below_soft: false,
                 detail: String::new(),
             },
         ),

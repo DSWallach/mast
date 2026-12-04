@@ -89,6 +89,24 @@ struct Submissions {
     release_first: Notify,
 }
 
+/// A small, a mid-tier and a top-tier model for `id`, at medium reasoning.
+fn tier_catalog(id: HarnessId) -> Vec<Model> {
+    let ids: &[&str] = match id {
+        HarnessId::ClaudeCode => &["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"],
+        HarnessId::Codex => &["gpt-6.1-luna", "gpt-6.2-sol", "gpt-6-astra"],
+        _ => &[],
+    };
+    ids.iter()
+        .map(|&id| Model {
+            id: id.into(),
+            label: id.into(),
+            description: None,
+            reasoning_levels: vec![ReasoningLevel::Medium],
+            options: Vec::new(),
+        })
+        .collect()
+}
+
 struct RecordingHarness {
     id: HarnessId,
     submissions: Arc<Submissions>,
@@ -116,8 +134,9 @@ impl Harness for RecordingHarness {
         true
     }
 
+    /// One model per tier, so a failover can map the requested tier.
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
-        Ok(Vec::new())
+        Ok(tier_catalog(self.id))
     }
 
     async fn run(

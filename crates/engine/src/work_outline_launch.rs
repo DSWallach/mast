@@ -830,12 +830,12 @@ impl WorkItemLaunchService {
                 use crate::failover_tier::{harness_name, level_name};
                 let from = harness_name(config.harness);
                 // A harness or model the caller named is a choice, not a
-                // default to balance: it stays while its provider fits under
-                // its own hard cap. Failover moves it only when it does not.
-                if why.pinned_fits && self.route_is_explicit(&p.operation_id) {
+                // default to balance: it stays while its provider is under
+                // the soft cap. Past the soft cap, balancing moves it as before.
+                if why.pinned_below_soft && self.route_is_explicit(&p.operation_id) {
                     tracing::info!(target: "usage", harness = ?config.harness, why = %why.detail, "quota failover skipped for an explicit route that fits");
                     ticket.kept = Some(format!(
-                        "kept on {from} as requested (it fits under its hard cap); balanced failover alone would have moved it. {}",
+                        "kept on {from} as requested (it is under the soft cap); balanced failover alone would have moved it. {}",
                         why.detail
                     ));
                     return Ok(resumed);
@@ -5028,6 +5028,7 @@ mod launch_quota_tests {
         let script = |answers: Vec<(LaunchQuota, Option<u64>)>| *gate.script.lock().unwrap() = answers.into();
         let why = |pinned_fits| crate::quota_broker::RerouteWhy {
             pinned_fits,
+            pinned_below_soft: false,
             detail: "Balanced failover preferred Codex (the current provider, under the 78% soft cap); Codex Session 10%; Claude Code Session 12% / Week 74%.".into(),
         };
 
@@ -5097,6 +5098,7 @@ mod launch_quota_tests {
         stale_review.launch_role = Some(mast_proto::LaunchRole::Reviewer);
         let stale_why = crate::quota_broker::RerouteWhy {
             pinned_fits: false,
+            pinned_below_soft: false,
             detail: "Balanced failover preferred Codex; Claude Code's reading is stale (Session 20% + 0% in flight + 2% launch cost = 22% vs the 85% hard cap).".into(),
         };
         script(vec![
@@ -5353,13 +5355,20 @@ mod launch_quota_tests {
         }
 
         /// The broker's next answer: move to `to`; `pinned_fits` says whether
-        /// the requested provider was under its hard cap.
-        fn reroute(&self, to: HarnessId, pinned_fits: bool, reservation: Option<u64>) {
+        /// the requested provider was under its hard cap, `below_soft` whether
+        /// it was also under the soft cap.
+        fn reroute_why(&self, to: HarnessId, pinned_fits: bool, below_soft: bool, reservation: Option<u64>) {
             let why = crate::quota_broker::RerouteWhy {
                 pinned_fits,
+                pinned_below_soft: pinned_fits && below_soft,
                 detail: format!("Balanced failover preferred {to:?} (the current provider, kept while under the 78% soft cap)."),
             };
             *self.gate.script.lock().unwrap() = vec![(LaunchQuota::Reroute(to, why), reservation)].into();
+        }
+
+        /// [`Self::reroute_why`] with a pinned provider that fits also under the soft cap.
+        fn reroute(&self, to: HarnessId, pinned_fits: bool, reservation: Option<u64>) {
+            self.reroute_why(to, pinned_fits, pinned_fits, reservation);
         }
 
         async fn launch(&self, p: &CreateChatForWorkItemParams, explicit: bool) -> Result<CreateChatForWorkItemReply, WorkOutlineError> {
@@ -5477,6 +5486,10 @@ mod launch_quota_tests {
         let reply = f.launch(&asked("explicit-full", "claude-haiku-5-5", ReasoningLevel::Low), true).await.unwrap();
         assert_eq!(f.ran(&reply), (HarnessId::Codex, Some("gpt-6.1-luna".into()), Some(ReasoningLevel::Low)));
         assert!(reply.failover.is_some());
+        // Past the soft cap but under the hard cap, balancing still moves it.
+        f.reroute_why(HarnessId::Codex, true, false, Some(3));
+        let past_soft = f.launch(&asked("explicit-past-soft", "claude-haiku-5-5", ReasoningLevel::Low), true).await.unwrap();
+        assert_eq!(f.ran(&past_soft), (HarnessId::Codex, Some("gpt-6.1-luna".into()), Some(ReasoningLevel::Low)));
         // Without the mark (a defaulted harness and model), a fitting request
         // is still balanced as before, at its tier.
         f.reroute(HarnessId::Codex, true, Some(2));
