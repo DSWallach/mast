@@ -684,6 +684,9 @@ async fn a_row_queued_on_a_worker_during_its_swap_follows_the_work_to_the_succes
         mast_proto::TurnOrigin::User).await.unwrap();
     until("the redirected send", || runs_with(&rig, HarnessId::Codex, "sent after the swap") > 0).await;
     assert_eq!(runs_with(&rig, HarnessId::ClaudeCode, "sent after the swap"), 0);
+    let steer = mast_doc::SessionCommandPayload::Steer { prompt: "steer the old worker".into(), message_id: None };
+    let refused = rig.core.doc_host.queue_user_command(&chat, None, steer, Vec::new(), None).await.unwrap_err();
+    assert!(refused.to_string().contains(&format!("This worker was replaced by chat {successor}")), "{refused}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
