@@ -249,6 +249,25 @@ fn harness_of(model: &StandingRoleModel) -> Option<HarnessId> {
     serde_json::from_value(serde_json::Value::String(model.harness.clone())).ok()
 }
 
+/// The harness of `role`'s resolved default model for `item_id`, when this
+/// host offers it: the harness a launch with no config and no stored retry
+/// runs on (else the host's default harness). An `item_id` not in the
+/// snapshot resolves the Space's default alone, as a new top-level item does.
+pub(crate) fn role_default_harness(
+    snapshot: &WorkOutlineSnapshot,
+    item_id: &str,
+    role: LaunchRole,
+    worker_fallback: bool,
+    levels_of: HarnessLevels<'_>,
+) -> Option<HarnessId> {
+    resolve_layers(&role_layers(snapshot, item_id, role, worker_fallback), &ExplicitChoice::default())
+        .model
+        .value
+        .as_ref()
+        .and_then(harness_of)
+        .filter(|harness| levels_of(*harness).is_some())
+}
+
 /// `p` with its config filled from the launch's role defaults, and the notes
 /// that say what the host changed to fit the harness.
 ///
@@ -278,16 +297,10 @@ pub(crate) fn with_role_defaults(
     let unconfigured_harness = match (stored, role, snapshot) {
         _ if p.config.is_some() => default_harness,
         (Some(stored), _, _) => stored.harness,
-        (None, Some(role), Some(snapshot)) => resolve_layers(
-            &role_layers(snapshot, &p.work_item_id, role, p.parent_chat_id.is_some()),
-            &ExplicitChoice::default(),
-        )
-        .model
-        .value
-        .as_ref()
-        .and_then(harness_of)
-        .filter(|harness| levels_of(*harness).is_some())
-        .unwrap_or(default_harness),
+        (None, Some(role), Some(snapshot)) => {
+            role_default_harness(snapshot, &p.work_item_id, role, p.parent_chat_id.is_some(), levels_of)
+                .unwrap_or(default_harness)
+        }
         _ => default_harness,
     };
     let mut config = p.config.take().unwrap_or_else(|| ChatConfig {

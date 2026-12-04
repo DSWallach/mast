@@ -83,6 +83,25 @@ impl EngineRpc {
         if prepared.fresh.is_empty() {
             return RpcReply::value(&reply);
         }
+        // The worker runs read-only (see `DocHost::restrict_manager_request`),
+        // which an ACP or Cursor harness cannot enforce, so its run would be
+        // refused. Pick a harness that can, or refuse here, before any run,
+        // item or chat exists: never a launch that fails at every click.
+        let space_default = crate::model_defaults::role_default_harness(
+            &self.work_outline.snapshot(&p.space_id),
+            "",
+            mast_proto::LaunchRole::Worker,
+            false,
+            &|harness| self.sessions.reasoning_levels_of(harness),
+        )
+        .unwrap_or_else(|| self.doc_host.default_harness());
+        let registered = |harness| self.sessions.reasoning_levels_of(harness).is_some();
+        let Some(harness) = import_worker_harness(space_default, registered) else {
+            return Err(RpcError::Failed(no_read_only_harness_message(space_default)));
+        };
+        if harness != space_default {
+            tracing::info!(from = ?space_default, to = ?harness, "agents import: the default harness cannot run read-only; the worker runs on another");
+        }
         // One run, one item and one chat: a retry of the same click finds the
         // live run (its nonce is the clauses, not the time).
         let (import, service) = (self.agents_import.clone(), self.work_outline.clone());
@@ -112,7 +131,17 @@ impl EngineRpc {
                 text: agents_files::worker_prompt(&prepared.fresh),
                 attachments: Vec::new(),
             },
-            config: None,
+            // The Space's default when it can run read-only, as before; else
+            // the picked harness, on its own default model.
+            config: (harness != space_default).then(|| mast_proto::ChatConfig {
+                harness,
+                model: None,
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: mast_proto::SandboxLevel::ReadOnly,
+                auto_approve: false,
+                approval_rules: false,
+            }),
             execution_override: None,
             worktree_choice: None,
             operation_id: run.chat_operation_id.clone(),
@@ -139,6 +168,35 @@ impl EngineRpc {
         reply.work_item_id = Some(run.work_item_id);
         RpcReply::value(&reply)
     }
+}
+
+/// The harnesses that can run the import worker read-only, in the order one
+/// is picked when the Space's default cannot.
+const READ_ONLY_HARNESSES: [mast_proto::HarnessId; 2] = [mast_proto::HarnessId::ClaudeCode, mast_proto::HarnessId::Codex];
+
+/// The harness the import worker runs on: `space_default` when it can run
+/// read-only, else the first harness this host offers (`registered`) that
+/// can. `None` when none can: the import is refused up front.
+fn import_worker_harness(
+    space_default: mast_proto::HarnessId,
+    registered: impl Fn(mast_proto::HarnessId) -> bool,
+) -> Option<mast_proto::HarnessId> {
+    if mast_harness::capabilities(space_default).read_only {
+        return Some(space_default);
+    }
+    READ_ONLY_HARNESSES
+        .into_iter()
+        .find(|harness| mast_harness::capabilities(*harness).read_only && registered(*harness))
+}
+
+/// The refusal when no harness here can run the import worker read-only.
+fn no_read_only_harness_message(space_default: mast_proto::HarnessId) -> String {
+    format!(
+        "Import Agents Files needs Claude Code or Codex on this device, and neither is available. \
+         Its worker runs read-only, and {} (this Space's default) has no read-only mode. \
+         Set up Claude Code or Codex here, then import again.",
+        crate::instruction_delivery::harness_label(space_default)
+    )
 }
 
 /// How long a run's chat may stay unwritten, or idle before its first turn,
@@ -188,7 +246,29 @@ fn session_ended(status: Option<mast_proto::SessionStatus>, ran: bool, stalled: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mast_proto::SessionStatus;
+    use mast_proto::{HarnessId, SessionStatus};
+
+    #[test]
+    fn agents_import_the_worker_harness_is_one_that_runs_read_only() {
+        let all = |_| true;
+        // A default that can run read-only is kept.
+        assert_eq!(import_worker_harness(HarnessId::ClaudeCode, all), Some(HarnessId::ClaudeCode));
+        assert_eq!(import_worker_harness(HarnessId::Codex, all), Some(HarnessId::Codex));
+        // An ACP or Cursor default falls back to Claude Code, then Codex.
+        for default in [HarnessId::Cursor, HarnessId::Antigravity, HarnessId::Opencode, HarnessId::Devin] {
+            assert_eq!(import_worker_harness(default, all), Some(HarnessId::ClaudeCode), "{default:?}");
+            assert_eq!(
+                import_worker_harness(default, |h| h != HarnessId::ClaudeCode),
+                Some(HarnessId::Codex),
+                "{default:?}"
+            );
+            // Neither offered here: refused up front.
+            assert_eq!(import_worker_harness(default, |h| h == default), None, "{default:?}");
+        }
+        let message = no_read_only_harness_message(HarnessId::Cursor);
+        assert!(message.contains("Claude Code or Codex"), "{message}");
+        assert!(message.contains("Cursor"), "{message}");
+    }
 
     #[test]
     fn agents_import_a_run_idle_before_its_first_turn_ends_after_the_grace() {
