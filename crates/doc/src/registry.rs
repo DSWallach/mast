@@ -470,6 +470,10 @@ pub struct RegistryDoc {
     /// `with_manager_request_item`): the project item a bulk approval
     /// request may be raised on. Never persisted or read from the wire.
     manager_request_item: Option<String>,
+    /// The resolved directive ledger of each Space, reused until its inputs
+    /// change or the clock crosses the resolver's window (D-118 F5). Interior
+    /// so plain reads fill it; never persisted.
+    directive_cache: work_outline::directives::DirectiveLedgerCache,
 }
 
 impl RegistryDoc {
@@ -506,6 +510,7 @@ impl RegistryDoc {
             batches_written: 0,
             admin_space: None,
             manager_request_item: None,
+            directive_cache: Default::default(),
         }
     }
 

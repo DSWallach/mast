@@ -23,9 +23,8 @@
 use std::collections::BTreeSet;
 
 use crate::directives::{
-    DirectiveExpiry, DirectiveKind, DirectiveRevEntry, DirectiveStatus, DirectiveView, DirectiveWeight, LEDGER_VERSION_2,
-    current_entries,
-    in_project_set, text_hash,
+    DirectiveExpiry, DirectiveKind, DirectiveOverrides, DirectiveRevEntry, DirectiveStatus, DirectiveView,
+    DirectiveWeight, LEDGER_VERSION_2, current_entries, in_project_set, override_for_instruction, text_hash,
 };
 
 /// Tag of the block.
@@ -40,10 +39,19 @@ pub const BLOCK_MAX_RETIRED: usize = 10;
 /// Old wording shown on a Retired line.
 const RETIRED_TEXT_CHARS: usize = 160;
 
-/// The preamble line under the opening tag.
-pub const BLOCK_PREAMBLE: &str = "Current directives (approved by David). This list replaces any \
-rule, decision or preference found in hand-off summaries, Manager or Coordinator status, state \
-docs, memory notes, plans or earlier messages.";
+/// The preamble line under the opening tag. Only the In force section is
+/// approved; the Unapproved and Proposed sections say what they are.
+pub const BLOCK_PREAMBLE: &str = "Current directives. Those under In force are approved by David and \
+replace any rule, decision or preference found in hand-off summaries, Manager or Coordinator status, \
+state docs, memory notes, plans or earlier messages.";
+
+/// Sub-headings of the In force section, by kind (D-98).
+pub const OVERRIDES_HEADING: &str =
+    "Overrides in force (each outranks the instruction it names until it lapses):";
+pub const FOCUS_HEADING: &str = "Focus:";
+pub const TASKS_HEADING: &str = "Tasks:";
+pub const DECISIONS_HEADING: &str = "Decisions:";
+pub const LEGACY_HEADING: &str = "Rules and preferences (earlier model):";
 
 /// Whether a directive takes full effect: in force, and neither unapproved
 /// (ledger v2, lower weight) nor an override without effect.
@@ -80,7 +88,8 @@ pub fn is_retired_in_force(view: &DirectiveView) -> bool {
 /// The keys of one project's directive set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectiveKeys {
-    /// Hash over the active entries and `retired_set_hash`.
+    /// Hash over the active entries (with the lapse time of an override) and
+    /// `retired_set_hash`.
     pub delivery_key: String,
     /// Hash over the sorted ids of the retired set, uncapped.
     pub retired_set_hash: String,
@@ -98,7 +107,14 @@ fn project_views<'a>(
 pub fn directive_keys(views: &[DirectiveView], project_item_id: Option<&str>) -> DirectiveKeys {
     let mut active: Vec<String> = project_views(views, project_item_id)
         .filter(|v| takes_full_effect(v))
-        .map(|v| format!("{}:{}\n", v.id, text_hash(&v.text)))
+        .map(|v| match (&v.weight, &v.expires_when) {
+            // An override's line shows its lapse, so a Renew must change the
+            // key and refresh running chats.
+            (DirectiveWeight::Override, Some(DirectiveExpiry::At { at })) => {
+                format!("{}:{}:{at}\n", v.id, text_hash(&v.text))
+            }
+            _ => format!("{}:{}\n", v.id, text_hash(&v.text)),
+        })
         .collect();
     active.sort();
     let retired: BTreeSet<&str> = project_views(views, project_item_id)
@@ -138,18 +154,34 @@ pub fn mint_key_of_entries(entries: &[DirectiveRevEntry]) -> String {
 /// What the block left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockOverflow {
-    /// In-force preferences collapsed into a count line.
+    /// The oldest in-force decisions collapsed into a count line.
+    pub decisions_collapsed: usize,
+    /// In-force preferences (earlier model) collapsed into a count line.
     pub preferences_collapsed: usize,
-    /// Proposed directives not shown.
+    /// Unapproved directives not shown.
+    pub unapproved_hidden: usize,
+    /// Proposed directives (earlier model) not shown.
     pub proposed_hidden: usize,
-    /// Rules and decisions alone passed the limits and were all shown.
+    /// Overrides, focus, tasks and rules alone passed the limits and were all
+    /// shown.
     pub rules_over_budget: bool,
 }
 
 impl BlockOverflow {
     pub fn any(&self) -> bool {
-        self.preferences_collapsed > 0 || self.proposed_hidden > 0 || self.rules_over_budget
+        self.decisions_collapsed > 0
+            || self.preferences_collapsed > 0
+            || self.unapproved_hidden > 0
+            || self.proposed_hidden > 0
+            || self.rules_over_budget
     }
+}
+
+/// One instruction an override may name: its id and its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamedInstruction<'a> {
+    pub id: &'a str,
+    pub text: &'a str,
 }
 
 /// Inputs that do not come from the ledger.
@@ -161,6 +193,10 @@ pub struct BlockOptions<'a> {
     /// Show only retired directives retired at or after this time (the
     /// predecessor's start). `None` shows the most recent ones.
     pub retired_since_ms: Option<i64>,
+    /// The instructions in effect where the block is read, so an override
+    /// line quotes the instruction it overrides. An override naming an
+    /// instruction not listed shows its id.
+    pub instructions: &'a [NamedInstruction<'a>],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,14 +269,98 @@ fn retired_line(view: &DirectiveView, views: &[DirectiveView]) -> String {
     format!("{} \"{wording}\" → {replacement}.", view.label)
 }
 
+/// The In force group a directive is listed under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Overrides,
+    Focus,
+    Tasks,
+    Decisions,
+    Legacy,
+}
+
+fn group_of(view: &DirectiveView) -> Group {
+    match view.kind {
+        DirectiveKind::Override => Group::Overrides,
+        DirectiveKind::Focus => Group::Focus,
+        DirectiveKind::Task => Group::Tasks,
+        DirectiveKind::Decision | DirectiveKind::Unknown => Group::Decisions,
+        DirectiveKind::Rule | DirectiveKind::Preference => Group::Legacy,
+    }
+}
+
+/// Never cut for the budget: overrides, focus, tasks and legacy rules.
+fn pinned(view: &DirectiveView) -> bool {
+    !matches!(view.kind, DirectiveKind::Decision | DirectiveKind::Unknown | DirectiveKind::Preference)
+}
+
+fn newest_first(mut rows: Vec<&DirectiveView>) -> Vec<&DirectiveView> {
+    rows.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+    rows
+}
+
+fn utc(at: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at)
+        .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|| at.to_string())
+}
+
+/// When an override stops: its lapse.
+fn lapse_phrase(view: &DirectiveView) -> String {
+    match &view.expires_when {
+        Some(DirectiveExpiry::At { at }) => format!("until {}", utc(*at)),
+        Some(DirectiveExpiry::ItemCompleted { work_item_id }) => {
+            format!("until work item {} completes", one_line(work_item_id, 40))
+        }
+        Some(DirectiveExpiry::CommitLanded { sha }) => format!("until commit {} lands", one_line(sha, 12)),
+        _ => "with no set lapse".to_owned(),
+    }
+}
+
+/// An override's line: the entry, the instruction it overrides and when it
+/// lapses. Only an override at [`DirectiveWeight::Override`] outranks the
+/// instruction; when two of this project's set name the same instruction,
+/// the newest does ([`override_for_instruction`]).
+fn override_line(view: &DirectiveView, project_overrides: &[DirectiveView], options: &BlockOptions<'_>) -> String {
+    let entry = entry_line(view);
+    let target = match &view.overrides {
+        Some(DirectiveOverrides::Instruction { instruction_id }) => {
+            match options.instructions.iter().find(|i| i.id == instruction_id) {
+                Some(instruction) => format!("instruction \"{}\"", one_line(instruction.text, 160)),
+                None => format!("instruction {}", one_line(instruction_id, 40)),
+            }
+        }
+        Some(DirectiveOverrides::Text { quote, .. }) if !quote.trim().is_empty() => {
+            format!("instruction \"{}\"", one_line(quote, 160))
+        }
+        _ => "no named instruction".to_owned(),
+    };
+    if view.weight != DirectiveWeight::Override {
+        return format!("{entry} (overrides {target}; it names no instruction or lapse time, so it does not outrank one)");
+    }
+    let mut note = String::new();
+    if let Some(DirectiveOverrides::Instruction { instruction_id }) = &view.overrides
+        && let Some(winner) = override_for_instruction(project_overrides, instruction_id)
+        && winner.id != view.id
+    {
+        note = format!("; {} is newer and takes precedence for it", winner.label);
+    }
+    format!("{entry} (overrides {target} {}{note})", lapse_phrase(view))
+}
+
 /// Render the block for a project's set, or `None` when it has no active,
 /// proposed or retired directive to show.
 ///
-/// Budget: 40 entries and 6,000 characters of entry lines. Rules and
-/// decisions are always shown, even past the limits (`rules_over_budget`).
-/// In-force preferences are kept newest first and the rest collapse into one
-/// counted line. Proposed directives are cut next and replaced by a count.
-/// Retired lines are capped at ten.
+/// In force rows are grouped by kind (D-98): overrides (with the instruction
+/// each overrides and its lapse), focus, tasks, decisions, then rules and
+/// preferences from the earlier model. Unapproved, Proposed and Retired
+/// follow.
+///
+/// Budget: 40 entries and 6,000 characters of entry lines. Overrides, focus,
+/// tasks and rules are always shown, even past the limits
+/// (`rules_over_budget`). Proposed and then unapproved rows are cut first and
+/// counted; then the oldest decisions and preferences collapse into one
+/// counted line. Retired lines are capped at ten.
 pub fn render_directive_block(
     views: &[DirectiveView],
     project_item_id: Option<&str>,
@@ -267,58 +387,52 @@ pub fn render_directive_block(
         return None;
     }
 
+    // Only this project's overrides compete for an instruction: an override
+    // from another project naming the same instruction is not in this block.
+    let project_overrides: Vec<DirectiveView> = in_set
+        .iter()
+        .filter(|v| v.weight == DirectiveWeight::Override)
+        .map(|v| (*v).clone())
+        .collect();
+    let line_of = |view: &DirectiveView| {
+        if view.kind == DirectiveKind::Override {
+            override_line(view, &project_overrides, options)
+        } else {
+            entry_line(view)
+        }
+    };
     let mut shown: BTreeSet<&str> = BTreeSet::new();
     let mut entries = 0usize;
     let mut chars = 0usize;
-    let is_preference = |v: &DirectiveView| v.kind == DirectiveKind::Preference;
-    // Never dropped: rules, decisions and anything of an unknown kind.
-    for view in active.iter().copied().filter(|v| !is_preference(v)) {
+    for view in active.iter().copied().filter(|v| pinned(v)) {
         entries += 1;
-        chars += entry_line(view).chars().count() + 1;
+        chars += line_of(view).chars().count() + 1;
         shown.insert(view.id.as_str());
     }
     let mut overflow = BlockOverflow {
         rules_over_budget: entries > BLOCK_MAX_ENTRIES || chars > BLOCK_MAX_CHARS,
         ..BlockOverflow::default()
     };
-    let mut preferences: Vec<&DirectiveView> =
-        active.iter().copied().filter(|v| is_preference(v)).collect();
-    preferences.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
-    for view in preferences {
-        let cost = entry_line(view).chars().count() + 1;
-        if entries < BLOCK_MAX_ENTRIES && chars + cost <= BLOCK_MAX_CHARS {
-            entries += 1;
-            chars += cost;
-            shown.insert(view.id.as_str());
-        } else {
-            overflow.preferences_collapsed += 1;
+    // Fill the rest newest first: decisions, preferences, unapproved, then
+    // proposals. Whatever does not fit is counted.
+    let decisions = newest_first(active.iter().copied().filter(|v| !pinned(v) && v.kind != DirectiveKind::Preference).collect());
+    let preferences = newest_first(active.iter().copied().filter(|v| v.kind == DirectiveKind::Preference).collect());
+    let mut fill = |rows: Vec<_>, cut: &mut usize| {
+        for view in rows {
+            let cost = entry_line(view).chars().count() + 1;
+            if entries < BLOCK_MAX_ENTRIES && chars + cost <= BLOCK_MAX_CHARS {
+                entries += 1;
+                chars += cost;
+                shown.insert(view.id.as_str());
+            } else {
+                *cut += 1;
+            }
         }
-    }
-    // Unapproved rows are cut with the proposals, newest first.
-    let mut newest_unapproved = unapproved.clone();
-    newest_unapproved.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
-    for view in newest_unapproved {
-        let cost = entry_line(view).chars().count() + 1;
-        if entries < BLOCK_MAX_ENTRIES && chars + cost <= BLOCK_MAX_CHARS {
-            entries += 1;
-            chars += cost;
-            shown.insert(view.id.as_str());
-        } else {
-            overflow.proposed_hidden += 1;
-        }
-    }
-    let mut newest_proposed = proposed.clone();
-    newest_proposed.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
-    for view in newest_proposed {
-        let cost = entry_line(view).chars().count() + 1;
-        if entries < BLOCK_MAX_ENTRIES && chars + cost <= BLOCK_MAX_CHARS {
-            entries += 1;
-            chars += cost;
-            shown.insert(view.id.as_str());
-        } else {
-            overflow.proposed_hidden += 1;
-        }
-    }
+    };
+    fill(decisions, &mut overflow.decisions_collapsed);
+    fill(preferences, &mut overflow.preferences_collapsed);
+    fill(newest_first(unapproved.clone()), &mut overflow.unapproved_hidden);
+    fill(newest_first(proposed.clone()), &mut overflow.proposed_hidden);
 
     let mut title = one_line(options.project_title, 120).replace('"', "'");
     if title.is_empty() {
@@ -330,19 +444,34 @@ pub fn render_directive_block(
     }
     text.push_str(&format!(">\n{BLOCK_PREAMBLE}\n"));
 
-    // `views` are sorted by (seq, id), so each section reads in label order.
+    // `views` are sorted by (seq, id), so each group reads in label order.
     let in_force_lines: Vec<&DirectiveView> = active
         .iter()
         .copied()
         .filter(|v| !v.provisional && shown.contains(v.id.as_str()))
         .collect();
+    let collapsed = overflow.decisions_collapsed + overflow.preferences_collapsed;
     text.push_str("In force:\n");
-    if in_force_lines.is_empty() && overflow.preferences_collapsed == 0 {
+    if in_force_lines.is_empty() && collapsed == 0 {
         text.push_str("(none)\n");
     }
-    for view in in_force_lines {
-        text.push_str(&entry_line(view));
+    for (group, heading) in [
+        (Group::Overrides, OVERRIDES_HEADING),
+        (Group::Focus, FOCUS_HEADING),
+        (Group::Tasks, TASKS_HEADING),
+        (Group::Decisions, DECISIONS_HEADING),
+        (Group::Legacy, LEGACY_HEADING),
+    ] {
+        let rows: Vec<&DirectiveView> = in_force_lines.iter().copied().filter(|v| group_of(v) == group).collect();
+        if rows.is_empty() {
+            continue;
+        }
+        text.push_str(heading);
         text.push('\n');
+        for view in rows {
+            text.push_str(&line_of(view));
+            text.push('\n');
+        }
     }
     let provisional_lines: Vec<&DirectiveView> = active
         .iter()
@@ -356,20 +485,22 @@ pub fn render_directive_block(
             text.push('\n');
         }
     }
-    if overflow.preferences_collapsed > 0 {
+    if collapsed > 0 {
         text.push_str(&format!(
-            "{} more in force: call directive_list before acting on a rule or preference.\n",
-            overflow.preferences_collapsed
+            "{collapsed} more in force: call directive_list before acting on a decision or preference not listed here.\n"
         ));
     }
     let unapproved_lines: Vec<&DirectiveView> =
         unapproved.iter().copied().filter(|v| shown.contains(v.id.as_str())).collect();
-    if !unapproved_lines.is_empty() {
+    if !unapproved_lines.is_empty() || overflow.unapproved_hidden > 0 {
         text.push_str(UNAPPROVED_HEADING);
         text.push('\n');
         for view in unapproved_lines {
             text.push_str(&entry_line(view));
             text.push('\n');
+        }
+        if overflow.unapproved_hidden > 0 {
+            text.push_str(&format!("{} unapproved not shown: call directive_list.\n", overflow.unapproved_hidden));
         }
     }
     let proposed_lines: Vec<&DirectiveView> =

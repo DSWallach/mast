@@ -75,7 +75,20 @@ impl EngineRpc {
                 other => return Err(RpcError::Failed(format!("{other} is not a directive method"))),
             };
             let service = self.work_outline.clone();
-            let reply = tokio::task::spawn_blocking(move || service.mutate(&mutation))
+            // An Accept resolves the ledger off the registry lock first, so
+            // the mutation itself finds the resolve cached (D-118 F7).
+            let warm = match &mutation {
+                mast_proto::WorkOutlineMutation::ReviewDirectives(p) => {
+                    Some((self.workspace.clone(), p.space_id.clone()))
+                }
+                _ => None,
+            };
+            let reply = tokio::task::spawn_blocking(move || {
+                if let Some((workspace, space_id)) = warm {
+                    workspace.directive_views_shared(&space_id, now);
+                }
+                service.mutate(&mutation)
+            })
                 .await
                 .map_err(|e| RpcError::Failed(e.to_string()))?
                 .map_err(failed)?;

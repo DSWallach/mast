@@ -492,3 +492,38 @@ fn directive_a_v2_cited_row_supersedes_a_legacy_rule() {
     assert!(matches!(views[0].status, DirectiveStatus::Superseded { ref by, .. } if by == &vec!["new".to_owned()]));
     assert!(views[1].approved && views[1].in_force());
 }
+
+#[test]
+fn directive_resolution_window_holds_the_same_views_throughout() {
+    // D-118 F5: a resolve cached at `now` is reused anywhere in its window.
+    let mut legacy_cited = v2("c", 1, DirectiveKind::Decision, cited());
+    legacy_cited.ledger_version = 0;
+    legacy_cited.expires_when = None;
+    let mut legacy_proposal = v2("p", 2, DirectiveKind::Decision, agent_source());
+    legacy_proposal.ledger_version = 0;
+    legacy_proposal.expires_when = None;
+    let records = vec![
+        legacy_cited,
+        legacy_proposal,
+        v2("u", 3, DirectiveKind::Decision, agent_source()),
+        approve(v2("o", 4, DirectiveKind::Override, agent_source()), T0 + 2 * HOUR),
+        approve(v2("f", 5, DirectiveKind::Focus, agent_source()), T0 + DAY / 2),
+    ];
+    let mut now = T0;
+    let mut windows = 0;
+    while now < T0 + 10 * DAY {
+        let (from, until) = resolution_window(&records, now);
+        assert!(from <= now && now < until, "{from} <= {now} < {until}");
+        let views = resolve(&records, now);
+        let mut probes = vec![now, until.saturating_sub(1), now + (until.min(T0 + 20 * DAY) - now) / 2];
+        if from > i64::MIN {
+            probes.push(from);
+        }
+        for probe in probes {
+            assert_eq!(resolve(&records, probe), views, "window [{from}, {until}) at {probe}");
+        }
+        windows += 1;
+        now = if until == i64::MAX { break } else { until };
+    }
+    assert!(windows >= 6, "every lapse instant starts a new window ({windows})");
+}

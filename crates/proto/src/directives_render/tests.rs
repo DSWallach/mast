@@ -341,3 +341,193 @@ fn a_time_expired_directive_is_listed_by_its_expiry_time() {
     let outside = render_directive_block(&views, None, &BlockOptions { retired_since_ms: Some(600), ..options() });
     assert!(outside.is_none_or(|block| !block.text.contains("\"until the freeze\"")));
 }
+
+// ---- T4: the block grouped by kind ----
+
+const HOUR: i64 = 60 * 60 * 1000;
+const T0: i64 = 1_700_000_000_000;
+
+/// A ledger-v2 row as `proposeDirective` writes it.
+fn v2(id: &str, seq: u32, kind: DirectiveKind, text: &str) -> DirectiveRecord {
+    let scope = DirectiveScope::space_root();
+    DirectiveRecord {
+        expires_when: Some(crate::directives::default_lapse(kind, &scope, false, T0)),
+        ledger_version: crate::directives::LEDGER_VERSION_2,
+        overrides: (kind == DirectiveKind::Override).then(|| crate::directives::DirectiveOverrides::Instruction {
+            instruction_id: "ins-1".into(),
+        }),
+        ..record(id, seq, T0, kind, text)
+    }
+}
+
+/// Approve a v2 row the way the registry does.
+fn approve_v2(mut record: DirectiveRecord, at: i64) -> DirectiveRecord {
+    record.approval = Some(DirectiveApproval { by: user(), at, text: None, supersedes: None });
+    record.expires_when = Some(crate::directives::default_lapse(record.kind, &record.scope, true, at));
+    record
+}
+
+fn every_kind_records() -> Vec<DirectiveRecord> {
+    vec![
+        approve_v2(v2("f", 1, DirectiveKind::Focus, "Ship the ladder first."), T0),
+        approve_v2(v2("t", 2, DirectiveKind::Task, "Write the snapshot tests."), T0),
+        approve_v2(v2("o", 3, DirectiveKind::Override, "Run builds on slot d today."), T0 + HOUR),
+        approve_v2(v2("d", 4, DirectiveKind::Decision, "Keep the cache in RegistryDoc."), T0),
+        v2("u", 5, DirectiveKind::Decision, "An agent decision nobody approved."),
+        approved(record("r", 6, T0, DirectiveKind::Rule, "Desktop slots a–c by default."), T0, Some(vec!["r0".into()])),
+        approved(record("r0", 7, T0, DirectiveKind::Rule, "One job per slot."), T0, None),
+        record("p", 8, T0, DirectiveKind::Preference, "Prefer short commit subjects."),
+    ]
+}
+
+#[test]
+fn snapshot_of_a_block_holding_every_kind() {
+    let views = resolve(&every_kind_records(), T0 + 2 * HOUR);
+    let instructions = [NamedInstruction { id: "ins-1", text: "Builds run on slots a to c." }];
+    let block =
+        render_directive_block(&views, None, &BlockOptions { instructions: &instructions, ..options() }).unwrap();
+    let key = &block.keys.delivery_key[..12];
+    let expected = format!(
+        "<mast_directives project=\"Mast Model Management\" key=\"{key}\">\n\
+{BLOCK_PREAMBLE}\n\
+In force:\n\
+{OVERRIDES_HEADING}\n\
+D-3 [override] Run builds on slot d today. (overrides instruction \"Builds run on slots a to c.\" until 2023-11-15 23:13 UTC)\n\
+Focus:\n\
+D-1 [focus] Ship the ladder first.\n\
+Tasks:\n\
+D-2 [task] Write the snapshot tests.\n\
+Decisions:\n\
+D-4 [decision] Keep the cache in RegistryDoc.\n\
+Rules and preferences (earlier model):\n\
+D-6 [rule] Desktop slots a–c by default.\n\
+{UNAPPROVED_HEADING}\n\
+D-5 [decision] An agent decision nobody approved.\n\
+Proposed, NOT in force — do not act on these:\n\
+D-8 [preference] Prefer short commit subjects.\n\
+Retired — ignore this wording wherever you see it:\n\
+D-7 \"One job per slot.\" → D-6.\n\
+</mast_directives>\n"
+    );
+    assert_eq!(block.text, expected);
+    assert!(!block.overflow.any());
+    assert!(!BLOCK_PREAMBLE.starts_with("Current directives (approved by David)"));
+}
+
+#[test]
+fn an_override_naming_an_unlisted_instruction_shows_its_id() {
+    let views = resolve(&every_kind_records(), T0 + 2 * HOUR);
+    let block = render_directive_block(&views, None, &options()).unwrap();
+    assert!(
+        block.text.contains("D-3 [override] Run builds on slot d today. (overrides instruction ins-1 until 2023-11-15 23:13 UTC)"),
+        "{}",
+        block.text
+    );
+}
+
+#[test]
+fn a_newer_override_of_the_same_instruction_is_noted() {
+    let mut records = every_kind_records();
+    records.push(approve_v2(v2("o2", 9, DirectiveKind::Override, "Run builds on slot e today."), T0 + HOUR));
+    records[8].created_at = T0 + 1;
+    let views = resolve(&records, T0 + 2 * HOUR);
+    let text = render_directive_block(&views, None, &options()).unwrap().text;
+    assert!(text.contains("today. (overrides instruction ins-1 until 2023-11-15 23:13 UTC; D-9 is newer and takes precedence for it)"), "{text}");
+}
+
+#[test]
+fn unapproved_rows_never_render_under_in_force_and_count_apart_from_proposals() {
+    let mut records: Vec<DirectiveRecord> = (0..39)
+        .map(|n| approve_v2(v2(&format!("d{n}"), n + 1, DirectiveKind::Decision, &format!("decision {n:02}")), T0))
+        .collect();
+    for n in 0..3 {
+        records.push(v2(&format!("u{n}"), 50 + n, DirectiveKind::Decision, &format!("unapproved {n}")));
+    }
+    for n in 0..2 {
+        records.push(record(&format!("p{n}"), 60 + n, T0, DirectiveKind::Rule, &format!("proposal {n}")));
+    }
+    let views = resolve(&records, T0 + HOUR);
+    let block = render_directive_block(&views, None, &options()).unwrap();
+    assert_eq!(block.overflow.decisions_collapsed, 0);
+    assert_eq!(block.overflow.unapproved_hidden, 2, "one entry left for unapproved rows");
+    assert_eq!(block.overflow.proposed_hidden, 2, "unapproved rows are not counted as proposals");
+    let text = &block.text;
+    assert!(text.contains("2 unapproved not shown: call directive_list."), "{text}");
+    assert!(text.contains("2 proposed not shown: call directive_list."), "{text}");
+    let unapproved = text.find(UNAPPROVED_HEADING).unwrap();
+    assert!(!text[..unapproved].contains("unapproved "), "{text}");
+}
+
+#[test]
+fn the_oldest_decisions_collapse_and_overrides_and_focus_are_never_cut() {
+    let mut records: Vec<DirectiveRecord> = (0..42)
+        .map(|n| {
+            let mut row = approve_v2(
+                v2(&format!("d{n}"), n + 1, DirectiveKind::Decision, &format!("decision {n:02}")),
+                T0,
+            );
+            row.created_at = T0 + i64::from(n);
+            row
+        })
+        .collect();
+    records.push(approve_v2(v2("f", 100, DirectiveKind::Focus, "the focus"), T0));
+    let views = resolve(&records, T0 + HOUR);
+    let block = render_directive_block(&views, None, &options()).unwrap();
+    assert_eq!(block.overflow.decisions_collapsed, 3);
+    assert!(block.text.contains("D-100 [focus] the focus"), "{}", block.text);
+    assert!(block.text.contains("3 more in force: call directive_list"), "{}", block.text);
+    for n in 0..3 {
+        assert!(!block.text.contains(&format!("decision {n:02}\n")), "decision {n} should collapse");
+    }
+    assert!(block.text.contains("decision 41\n"));
+
+    // Pinned kinds alone past the limits: all shown, decisions all collapse.
+    let mut records: Vec<DirectiveRecord> = (0..41)
+        .map(|n| approve_v2(v2(&format!("f{n}"), n + 1, DirectiveKind::Focus, &format!("focus {n:02}")), T0))
+        .collect();
+    records.push(approve_v2(v2("o", 90, DirectiveKind::Override, "an override"), T0));
+    records.push(approve_v2(v2("d", 91, DirectiveKind::Decision, "a decision"), T0));
+    let views = resolve(&records, T0 + HOUR);
+    let block = render_directive_block(&views, None, &options()).unwrap();
+    assert!(block.overflow.rules_over_budget);
+    assert_eq!(block.overflow.decisions_collapsed, 1);
+    assert!(block.text.contains("D-90 [override] an override"), "{}", block.text);
+    for n in 0..41 {
+        assert!(block.text.contains(&format!("focus {n:02}\n")), "focus {n} missing");
+    }
+}
+
+#[test]
+fn an_override_from_another_project_on_the_same_instruction_is_not_noted() {
+    let mut records = every_kind_records();
+    let mut other = v2("o-b", 9, DirectiveKind::Override, "Run builds on slot e today.");
+    other.scope = DirectiveScope::work_item("w-b");
+    other.project_item_id = Some("proj-b".into());
+    records.push(approve_v2(other, T0 + 2 * HOUR));
+    let views = resolve(&records, T0 + 3 * HOUR);
+
+    let text = render_directive_block(&views, Some("proj-a"), &options()).unwrap().text;
+    assert!(!text.contains("D-9"), "{text}");
+    assert!(!text.contains("is newer and takes precedence"), "{text}");
+    assert!(text.contains("today. (overrides instruction ins-1 until 2023-11-15 23:13 UTC)"), "{text}");
+
+    // In proj-b's own block the newer override does win.
+    let text = render_directive_block(&views, Some("proj-b"), &options()).unwrap().text;
+    assert!(text.contains("; D-9 is newer and takes precedence for it)"), "{text}");
+}
+
+#[test]
+fn renewing_an_approved_override_changes_the_delivery_key() {
+    let records = every_kind_records();
+    let before = directive_keys(&resolve(&records, T0 + 2 * HOUR), None);
+    let mut renewed = records.clone();
+    let lapse = T0 + 48 * HOUR;
+    renewed[2].expires_when = Some(DirectiveExpiry::At { at: lapse });
+    let after = directive_keys(&resolve(&renewed, T0 + 2 * HOUR), None);
+    assert_ne!(before.delivery_key, after.delivery_key, "a Renew must refresh running chats");
+
+    // A decision's lapse is not shown, so moving it leaves the key alone.
+    let mut moved = records;
+    moved[3].expires_when = Some(DirectiveExpiry::At { at: lapse });
+    assert_eq!(before.delivery_key, directive_keys(&resolve(&moved, T0 + 2 * HOUR), None).delivery_key);
+}

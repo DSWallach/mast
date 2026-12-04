@@ -13979,6 +13979,52 @@ async fn a_cited_supersession_applies_at_once_and_a_retry_returns_the_same_direc
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_engine_resolves_the_directive_ledger_once_per_change_and_off_the_lock() {
+    // D-118 F5/F7: WorkspaceHost::directive_views_shared resolves a cache miss
+    // outside the registry lock, and concurrent misses resolve once.
+    let a = answer_rig().await;
+    let workspace = a.rig.core.workspace.clone();
+    a.rig
+        .client
+        .call(
+            methods::PROPOSE_DIRECTIVE,
+            json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "decision",
+                    "text": PM_007, "operationId": "pm-007" }),
+        )
+        .await
+        .unwrap();
+    // A time no other reader uses, so the counts below are this test's own.
+    let later = now_ms() + 400 * 24 * 60 * 60 * 1000;
+    let before = workspace.directive_resolve_count();
+    let readers: Vec<_> = (0..8)
+        .map(|_| {
+            let workspace = workspace.clone();
+            std::thread::spawn(move || workspace.directive_views_shared(SPACE, later))
+        })
+        .collect();
+    let views: Vec<_> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+    assert_eq!(workspace.directive_resolve_count(), before + 1, "concurrent misses resolve once");
+    assert!(views.iter().all(|v| std::sync::Arc::ptr_eq(v, &views[0])), "every reader shares the one resolve");
+    assert_eq!(views[0].len(), 1);
+
+    // A warm read costs no resolve; a write makes the next read resolve again.
+    workspace.directive_views_shared(SPACE, later);
+    assert_eq!(workspace.directive_resolve_count(), before + 1);
+    a.rig
+        .client
+        .call(
+            methods::PROPOSE_DIRECTIVE,
+            json!({ "spaceId": SPACE, "scope": { "scope": "spaceRoot" }, "kind": "decision",
+                    "text": SLOTS_A_F, "operationId": "slots" }),
+        )
+        .await
+        .unwrap();
+    let after_write = workspace.directive_resolve_count();
+    assert_eq!(workspace.directive_views_shared(SPACE, later).len(), 2);
+    assert_eq!(workspace.directive_resolve_count(), after_write + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_forged_or_unverifiable_source_is_recorded_as_the_agents_own_proposal() {
     let a = answer_rig().await;
     let at = now_ms();
@@ -14028,6 +14074,49 @@ async fn a_forged_or_unverifiable_source_is_recorded_as_the_agents_own_proposal(
     .await
     .unwrap();
     assert_eq!((reply["status"].as_str(), reply["approved"].as_bool()), (Some("active"), Some(true)), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_relayed_via_the_manager_and_cited_yields_an_unapproved_directive() {
+    // D-96: a relayed message stays the agent's, even when it quotes the user.
+    let a = answer_rig().await;
+    let at = now_ms();
+    let relayed = "[Message from Mast chat Manager (92a090d1) (the project's manager chat; this is not the user's own message). Reply to it with the Mast `report_to_parent` tool.]\n\nDavid, via the manager: run builds on slot d today";
+    assert!(matches!(
+        mast_proto::message_source::classify(relayed).0,
+        mast_proto::message_source::MessageSource::OtherChat { .. }
+    ));
+    push_message(&a.rig, CHAT, "m-via-manager", mast_doc::MessageRole::User, relayed, at);
+    let reply = tool(
+        &a.rig,
+        &a.orchestrator,
+        "directive_propose",
+        json!({ "text": "Run builds on slot d today.", "sourceMessageId": "m-via-manager",
+                "coexists": true, "idempotencyKey": "via-manager" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!((reply["approved"].as_bool(), reply["weight"].as_str()), (Some(false), Some("unapproved")), "{reply}");
+    assert!(reply["sourceRejected"].as_str().unwrap().contains("relayed"), "{reply}");
+    let view = directive(&a.rig, reply["directiveId"].as_str().unwrap());
+    assert!(view.unapproved(), "{view:?}");
+    assert_eq!(view.source, mast_proto::directives::DirectiveSource::Agent { chat_id: CHAT.into() });
+    // The block lists it as Unapproved, never under In force.
+    // Render it in the Space-root set, whatever item it was scoped to.
+    let views = vec![mast_proto::directives::DirectiveView {
+        scope: mast_proto::directives::DirectiveScope::space_root(),
+        ..view.clone()
+    }];
+    let block = mast_proto::directives_render::render_directive_block(
+        &views,
+        None,
+        &mast_proto::directives_render::BlockOptions { project_title: "p", ..Default::default() },
+    )
+    .expect("the directive's project has a block")
+    .text;
+    let unapproved = block.find(mast_proto::directives_render::UNAPPROVED_HEADING).expect("an Unapproved section");
+    assert!(!block[..unapproved].contains("Run builds on slot d today."), "{block}");
+    assert!(block[unapproved..].contains("Run builds on slot d today."), "{block}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

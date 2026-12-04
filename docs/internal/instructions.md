@@ -85,7 +85,7 @@ instructions add detail only where they do not contradict Mast-global ones;
 among them, later, more specific instructions win. `INSTRUCTION_PRECEDENCE_RULE`
 (shown in Details) says this, as does `ENVELOPE_V3_PREAMBLE`. Versions 1 and 2
 keep `ENVELOPE_V1_PREAMBLE` byte for byte. The ladder appended to every envelope
-(`PRECEDENCE_LADDER_GUIDANCE`) is T4's.
+(`PRECEDENCE_LADDER_GUIDANCE`) has nine rungs; see [directives.md](directives.md#precedence-ladder).
 
 The built-in Manager role entry is stacked after the leading Mast-global
 entries and before the Space root (`stack_manager_role_entry`).

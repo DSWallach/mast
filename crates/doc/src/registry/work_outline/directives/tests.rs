@@ -795,6 +795,32 @@ mod enforcement {
     }
 
     #[test]
+    fn renewing_an_approved_override_refreshes_running_chats() {
+        let mut doc = doc_with_spaces("dev-a");
+        let work = started(&mut doc);
+        let target = DirectiveOverrides::Text { scope: DirectiveScope::space_root(), quote: "No builds on the laptop".into() };
+        let id = directive_id(apply(
+            &mut doc,
+            propose_kind("o1", DirectiveKind::Override, DirectiveScope::space_root(), Some(target)),
+        ));
+        let before = view(&doc, &id);
+        assert_eq!(before.weight, DirectiveWeight::Override);
+        assert!(matches!(before.expires_when, Some(DirectiveExpiry::At { .. })));
+        let rev = revision(&mut doc, "r1", &work, None, true);
+        select(&mut doc, "s1", "c1", &rev);
+        assert_eq!(doc.directive_refresh("c1", NOW, false), DirectiveRefresh::NotNeeded);
+
+        user_at(&mut doc, review("renew", vec![decide(&id, DirectiveDecisionAction::Renew)], None), NOW + HOUR).unwrap();
+        assert_ne!(view_at(&doc, &id, NOW + HOUR).expires_when, before.expires_when);
+        let DirectiveRefresh::Needed { from_delivery_key, to_delivery_key, .. } =
+            doc.directive_refresh("c1", NOW + HOUR, false)
+        else {
+            panic!("the override's new lapse must reach running chats");
+        };
+        assert_ne!(from_delivery_key, to_delivery_key);
+    }
+
+    #[test]
     fn a_chat_on_a_version_1_revision_is_refreshed_once_the_project_has_directives() {
         let mut doc = doc_with_spaces("dev-a");
         let work = started(&mut doc);
@@ -1246,3 +1272,105 @@ fn directive_an_override_needs_an_at_lapse() {
     assert_eq!(live.weight, DirectiveWeight::Override);
     assert_eq!(live.expires_when, Some(DirectiveExpiry::At { at: NOW + 2 * DAY }));
 }
+
+// ---- D-118 F5: the resolved-ledger cache ----
+
+fn fresh_views(doc: &RegistryDoc, at: i64) -> Vec<DirectiveView> {
+    mast_proto::directives::resolve_directives(
+        &doc.directive_records(SPACE),
+        &doc.directive_copies(SPACE),
+        &doc.completed_work_items(SPACE),
+        at,
+    )
+}
+
+#[test]
+fn directive_cache_resolves_once_per_change() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    directive_id(apply(&mut doc, propose("op-1", "One job per slot a/b/c, cap 3 total", &[], None)));
+    let mut params = match propose("op-2", "Until W lands, run tests serially", &[], None) {
+        WorkOutlineMutation::ProposeDirective(p) => p,
+        _ => unreachable!(),
+    };
+    params.expires_when = Some(DirectiveExpiry::ItemCompleted { work_item_id: w.clone() });
+    let until_w = directive_id(apply(&mut doc, WorkOutlineMutation::ProposeDirective(params)));
+
+    // Repeated reads resolve once.
+    let first = doc.directive_views(SPACE, NOW);
+    let base = doc.directive_resolve_count();
+    for at in [NOW, NOW + 1, NOW + HOUR] {
+        assert_eq!(doc.directive_views(SPACE, at), fresh_views(&doc, at));
+    }
+    assert_eq!(doc.directive_views(SPACE, NOW), first);
+    assert_eq!(doc.directive_resolve_count(), base, "cache hits");
+
+    // A directive change resolves once, however many reads follow.
+    directive_id(apply(&mut doc, propose("op-3", "Item page uses option A", &[], None)));
+    let after_change = doc.directive_resolve_count();
+    for _ in 0..3 {
+        assert_eq!(doc.directive_views(SPACE, NOW), fresh_views(&doc, NOW));
+    }
+    let resolved = doc.directive_resolve_count() - base;
+    assert_eq!(resolved, 1, "one resolve for one change ({after_change} after the write)");
+
+    // An unrelated work-item edit keeps the cache; a completion drops it.
+    let base = doc.directive_resolve_count();
+    item(&mut doc, "op-other", None);
+    doc.directive_views(SPACE, NOW);
+    assert_eq!(doc.directive_resolve_count(), base, "no item completed");
+    apply(
+        &mut doc,
+        WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+            work_item_id: w,
+            changes: WorkItemChanges { status: Some(WorkItemStatus::Completed), ..Default::default() },
+            operation_id: "done".into(),
+        }),
+    )
+    .unwrap();
+    assert!(matches!(status(&doc, &until_w), DirectiveStatus::Expired { .. }));
+    assert_eq!(doc.directive_resolve_count(), base + 1);
+    assert_eq!(doc.directive_views(SPACE, NOW), fresh_views(&doc, NOW));
+
+    // Crossing a lapse instant resolves again, and the result is current.
+    let base = doc.directive_resolve_count();
+    let later = NOW + 8 * 24 * HOUR;
+    assert_eq!(doc.directive_views(SPACE, later), fresh_views(&doc, later));
+    assert_eq!(doc.directive_resolve_count(), base + 1);
+    assert_eq!(doc.directive_views(SPACE, later + 1), fresh_views(&doc, later + 1));
+    assert_eq!(doc.directive_resolve_count(), base + 1);
+}
+
+#[test]
+fn directive_review_reads_the_warm_cache() {
+    let mut doc = doc_with_spaces("dev-a");
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let ids: Vec<String> = (0..3)
+        .map(|n| directive_id(apply_as(&mut doc, &agent("c1"), propose(&format!("op-{n}"), &format!("Use option {n}"), &[], None))))
+        .collect();
+    doc.directive_views(SPACE, NOW);
+    let base = doc.directive_resolve_count();
+    apply(&mut doc, review("rv", vec![decide(&ids[0], DirectiveDecisionAction::Approve)], None)).unwrap();
+    // The review read the cached resolve; its write invalidates it once.
+    doc.directive_views(SPACE, NOW);
+    assert!(doc.directive_resolve_count() <= base + 1, "{} resolves", doc.directive_resolve_count() - base);
+    let base = doc.directive_resolve_count();
+    apply(&mut doc, review("rv-all", vec![], Some(DirectiveAcceptScope::All))).unwrap();
+    doc.directive_views(SPACE, NOW);
+    assert!(doc.directive_resolve_count() <= base + 1, "{} resolves", doc.directive_resolve_count() - base);
+    assert!(ids.iter().all(|id| view(&doc, id).approved));
+}
+
+#[test]
+fn directive_cache_drops_a_resolve_that_raced_a_write() {
+    let mut doc = doc_with_spaces("dev-a");
+    directive_id(apply(&mut doc, propose("op-1", "One job per slot a/b/c, cap 3 total", &[], None)));
+    // Inputs copied out, then a write lands before the resolve is stored.
+    let inputs = doc.directive_ledger_inputs(SPACE);
+    directive_id(apply(&mut doc, propose("op-2", "Item page uses option A", &[], None)));
+    doc.store_resolved_ledger(SPACE, inputs.resolve(NOW));
+    assert!(doc.cached_directive_views(SPACE, NOW).is_none_or(|views| views.len() == 2));
+    assert_eq!(doc.directive_views(SPACE, NOW).len(), 2);
+}
+

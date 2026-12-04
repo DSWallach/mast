@@ -9,7 +9,7 @@
 
 use mast_proto::directives::{DirectiveSetRevision, DirectiveView, in_project_set};
 use mast_proto::directives_render::{
-    BlockOptions, BlockOverflow, directive_mint_key, mint_key_of_entries, render_directive_block,
+    BlockOptions, BlockOverflow, NamedInstruction, directive_mint_key, mint_key_of_entries, render_directive_block,
 };
 use mast_proto::work_outline::{
     WorkOutlineActor, WorkOutlineActorKind, WorkOutlineError, WorkOutlineErrorCode,
@@ -173,6 +173,36 @@ pub fn raise_directive_notice(
     }
 }
 
+/// The instructions in effect for `scope_item_id` as (id, text), so an
+/// override line quotes what it overrides. Read only when the project's set
+/// has an override in force: the outline is materialized for it.
+fn override_targets(
+    workspace: &WorkspaceHost,
+    space_id: &str,
+    scope_item_id: &str,
+    views: &[DirectiveView],
+    project: Option<&str>,
+) -> Vec<(String, String)> {
+    let any_override = views.iter().any(|v| {
+        in_project_set(v, project) && v.kind == mast_proto::directives::DirectiveKind::Override && v.has_effect()
+    });
+    if !any_override {
+        return Vec::new();
+    }
+    let snapshot = mast_doc::materialize_work_outline(space_id, &workspace.work_outline_inputs(space_id));
+    let global = workspace.mast_global_instructions();
+    snapshot
+        .effective_instructions_with_global(scope_item_id, &global)
+        .entries
+        .into_iter()
+        .map(|entry| (entry.instruction_id, entry.text))
+        .collect()
+}
+
+fn named(targets: &[(String, String)]) -> Vec<NamedInstruction<'_>> {
+    targets.iter().map(|(id, text)| NamedInstruction { id, text }).collect()
+}
+
 /// Raise the overflow notice for the project of `scope_item_id` when its
 /// current block leaves something out. Best effort.
 pub fn note_overflow(workspace: &WorkspaceHost, space_id: &str, scope_item_id: &str, now_ms: i64) {
@@ -198,14 +228,20 @@ fn overflow_notice(
             mast_proto::directives::limits::MAX_REVISION_ENTRIES
         ));
     }
+    if overflow.decisions_collapsed > 0 {
+        parts.push(format!("{} of the oldest decisions were collapsed into a count", overflow.decisions_collapsed));
+    }
     if overflow.preferences_collapsed > 0 {
         parts.push(format!("{} preferences were collapsed into a count", overflow.preferences_collapsed));
+    }
+    if overflow.unapproved_hidden > 0 {
+        parts.push(format!("{} unapproved directives were not shown", overflow.unapproved_hidden));
     }
     if overflow.proposed_hidden > 0 {
         parts.push(format!("{} proposals were not shown", overflow.proposed_hidden));
     }
     if overflow.rules_over_budget {
-        parts.push("the rules and decisions alone pass the limits".to_owned());
+        parts.push("the overrides, focus, tasks and rules alone pass the limits".to_owned());
     }
     let detail = format!(
         "A hand-off or a live update shows at most {} entries and {} characters. {}. Retire or merge directives so the whole list fits.",
@@ -243,10 +279,12 @@ pub fn handoff_directives(
     let views = workspace.directive_views(space_id, now_ms);
     let (_, project) = workspace.item_ancestry(space_id, scope_item_id);
     let project = project.as_deref();
+    let targets = override_targets(workspace, space_id, scope_item_id, &views, project);
+    let instructions = named(&targets);
     let block = render_directive_block(
         &views,
         project,
-        &BlockOptions { retired_since_ms: predecessor_started_ms, ..BlockOptions::default() },
+        &BlockOptions { retired_since_ms: predecessor_started_ms, instructions: &instructions, ..BlockOptions::default() },
     )?;
     let (revision_id, record_error) = match record_generation(workspace, space_id, project, &views) {
         Ok(id) => (id, None),
@@ -257,7 +295,12 @@ pub fn handoff_directives(
         Some(id) => render_directive_block(
             &views,
             project,
-            &BlockOptions { retired_since_ms: predecessor_started_ms, revision_id: Some(id), ..BlockOptions::default() },
+            &BlockOptions {
+                retired_since_ms: predecessor_started_ms,
+                revision_id: Some(id),
+                instructions: &instructions,
+                ..BlockOptions::default()
+            },
         )
         .unwrap_or(block),
         None => block,
@@ -332,7 +375,10 @@ pub fn current_block_text(
 ) -> Option<String> {
     let views = workspace.directive_views(space_id, now_ms);
     let (_, project) = workspace.item_ancestry(space_id, scope_item_id);
-    render_directive_block(&views, project.as_deref(), &BlockOptions::default()).map(|block| block.text)
+    let targets = override_targets(workspace, space_id, scope_item_id, &views, project.as_deref());
+    let instructions = named(&targets);
+    render_directive_block(&views, project.as_deref(), &BlockOptions { instructions: &instructions, ..BlockOptions::default() })
+        .map(|block| block.text)
 }
 
 /// A status document with the bodies of `## Decisions` and

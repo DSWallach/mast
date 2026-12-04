@@ -227,6 +227,10 @@ struct WorkspaceHostInner {
     #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     before_ensure_chat_work_item: Mutex<Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>>>,
     chat_archive_transition: Mutex<()>,
+    /// One directive ledger resolve at a time (D-118 F5/F7): a second reader
+    /// that missed the cache waits here, not on the registry lock, and then
+    /// finds the first one's result.
+    directive_resolve: Mutex<()>,
     devices_tx: watch::Sender<Vec<Device>>,
     sessions_tx: watch::Sender<Vec<Session>>,
     spaces_tx: watch::Sender<Vec<Space>>,
@@ -537,6 +541,7 @@ impl WorkspaceHost {
                 before_chat_unarchive: Mutex::new(None),
                 before_ensure_chat_work_item: Mutex::new(None),
                 chat_archive_transition: Mutex::new(()),
+                directive_resolve: Mutex::new(()),
                 devices_tx,
                 sessions_tx,
                 spaces_tx,
@@ -953,7 +958,39 @@ impl WorkspaceHost {
         space_id: &str,
         now_ms: i64,
     ) -> Vec<mast_proto::directives::DirectiveView> {
-        self.read(|doc| doc.directive_views(space_id, now_ms))
+        self.directive_views_shared(space_id, now_ms).as_ref().clone()
+    }
+
+    /// A Space's directive ledger resolved at `now_ms`, shared (D-118 F5/F7).
+    /// A cache hit costs one short registry read. On a miss the inputs are
+    /// copied out under the registry lock, resolved without it, and stored,
+    /// so a resolve never holds the lock an Accept click needs; concurrent
+    /// misses resolve once.
+    pub fn directive_views_shared(
+        &self,
+        space_id: &str,
+        now_ms: i64,
+    ) -> Arc<Vec<mast_proto::directives::DirectiveView>> {
+        if let Some(views) = self.read(|doc| doc.cached_directive_views(space_id, now_ms)) {
+            return views;
+        }
+        let _gate = lock(&self.inner.directive_resolve);
+        let inputs = match self.read(|doc| {
+            doc.cached_directive_views(space_id, now_ms).ok_or_else(|| doc.directive_ledger_inputs(space_id))
+        }) {
+            Ok(views) => return views,
+            Err(inputs) => inputs,
+        };
+        let resolved = inputs.resolve(now_ms);
+        let views = resolved.views.clone();
+        self.read(|doc| doc.store_resolved_ledger(space_id, resolved));
+        views
+    }
+
+    /// How many directive ledger resolves the registry cache has stored (a
+    /// test hook for the D-118 budget of one resolve per change).
+    pub fn directive_resolve_count(&self) -> u64 {
+        self.read(|doc| doc.directive_resolve_count())
     }
 
     /// A Space's directive set revisions, oldest generation first.

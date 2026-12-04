@@ -434,17 +434,77 @@ nudge), `crates/doc/src/registry/work_outline/instructions.rs`
 ### The block and its keys
 
 `render_directive_block` writes a `<mast_directives>` block for a project's set
-(the Space root plus the project's items): **In force**, **Provisional** (in
-force, pending confirmation), **Unapproved (lower weight; never overrides an
-instruction)** (ledger-v2 rows in force without approval), **Proposed, NOT in
-force** and **Retired**. Only rows that take full effect
-(`takes_full_effect`: in force, approved or legacy, and not an inert
-override) are listed under In force. An unapproved override has no effect
-and is not shown. T4 replaces this with the by-kind grouping.
-Rules and decisions are never dropped. Over 40 entries or 6,000 characters the
-oldest in-force preferences collapse into a counted line, then proposals are
-cut with a count; Retired is capped at ten lines. A set too long for a
-hand-off adds a one-line note to the prompt.
+(the Space root plus the project's items). Its preamble says only the In force
+rows are approved by David. **In force** groups the rows that take full
+effect (`takes_full_effect`: in force, approved or legacy, and not an inert
+override) by kind (D-98): **Overrides in force**, **Focus**, **Tasks**,
+**Decisions** (an unknown kind reads as a decision) and **Rules and
+preferences (earlier model)**. Each override line names the instruction it
+overrides and when it lapses: `(overrides instruction "<text>" until
+YYYY-MM-DD HH:MM UTC)`, "until work item X completes" or "until commit X
+lands". The text comes from `BlockOptions::instructions` (the instructions in
+effect where the block is read); an instruction not listed shows its id, and a
+`Text` override its quote. When two approved overrides name the same
+instruction, the older line says the newer one takes precedence
+(`override_for_instruction`). Then come **Provisional** (in force, pending
+confirmation), **Unapproved (lower weight; never overrides an instruction)**
+(ledger-v2 rows in force without approval; never under In force),
+**Proposed, NOT in force** (legacy proposals) and **Retired**. An unapproved
+override has no effect and is not shown.
+
+Budget: 40 entries and 6,000 characters of entry lines. Overrides, focus,
+tasks and legacy rules are never cut, even past the limits
+(`rules_over_budget`). The rest fill newest first in this order: decisions,
+preferences, unapproved rows, proposals. What does not fit is counted:
+the oldest decisions and preferences collapse into one "N more in force"
+line (`decisions_collapsed`, `preferences_collapsed`), unapproved rows into
+"N unapproved not shown" (`unapproved_hidden`) and proposals into "N proposed
+not shown" (`proposed_hidden`, which never counts an unapproved row). Retired
+is capped at ten lines. A set too long for a hand-off adds a one-line note to
+the prompt.
+
+The engine reads the instruction text only when the project's set has an
+override in force (`override_targets` in `engine/src/directives/render.rs`);
+the doc-side envelope passes the revision's effective entries. The delivery
+key does not depend on the rendered text, so the instruction text never sends
+an update.
+
+### Precedence ladder
+
+`PRECEDENCE_LADDER_GUIDANCE` is appended by the host to every delivered
+envelope (D-96, D-88; no repository or harness-file rung, D-90):
+
+1. Runtime safety.
+2. The user's latest message in this chat (this chat only).
+3. Approved override directives, for the instruction each names, until they lapse.
+4. Mast-global instructions.
+5. Space instructions.
+6. Work-item instructions (the more specific item wins).
+7. Approved focus, task and decision directives.
+8. Unapproved directives (lower weight; never override an instruction).
+9. History, for facts only.
+
+`INSTRUCTION_PRECEDENCE_RULE` (the Effective Instructions view) says the same
+for the instruction levels and the directive weights.
+
+### The resolved-ledger cache (D-118 F5/F7)
+
+`RegistryDoc` keeps one resolved ledger per Space (`DirectiveLedgerCache`).
+An entry holds while the directive and copy kind generation is unchanged, the
+completed work items are the same (checked only when the work-items
+generation moved), and the read time is inside the resolver's window
+(`resolution_window`: the last and next instants at which any row's status
+can change with time: a legacy auto-confirm or unreviewed lapse, an `at`
+lapse and its margin). Every doc-side reader (the review mutation, the set
+revision, the envelope's directive section, copy retirement) shares it.
+
+`WorkspaceHost::directive_views_shared` checks the cache under one short
+registry read; on a miss it takes a single-flight gate, copies the inputs out
+(`directive_ledger_inputs`), resolves without the registry lock and stores
+the result (dropped if a directive row changed meanwhile). The
+`ReviewDirectives` RPC warms the cache this way before its mutation, so an
+Accept click never resolves under the lock. `directive_resolve_count` is the
+test hook: one resolve per change.
 
 Three hashes, none of them the stored `set_hash` (which includes the state, and
 state changes with time and no write):
