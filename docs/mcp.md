@@ -518,7 +518,7 @@ cannot authorize dispatch. The call itself still changes no work.
 
 `quota_status` takes no arguments, is listed only
 for Managers, Leads and Coordinators, including release coordinators and
-Coordinator-stamped hand-off successors. The caller needs a live scope item. The same call works from
+reserved Manager hand-off successors. The caller needs a live scope item. The same call works from
 a shell as `mast agent-tool quota_status --json '{}'` (`--peer <name>` uses a
 saved pairing).
 

@@ -1881,6 +1881,9 @@ impl AgentToolsService {
             Some(StandingRoleKind::Manager) => Some(AgentRoleProfile::Manager),
             Some(StandingRoleKind::Lead) => Some(AgentRoleProfile::Lead),
             Some(StandingRoleKind::Coordinator) => Some(AgentRoleProfile::Coordinator),
+            None if self.workspace.manager_scope_item_of_chat(&context.grant.chat_id).is_some() => {
+                Some(AgentRoleProfile::Manager)
+            }
             // A Lead a paired Manager started here holds no role row.
             _ if self.workspace.peer_lead_item(&context.grant.chat_id).is_some() => Some(AgentRoleProfile::Lead),
             _ => {
@@ -2240,7 +2243,11 @@ impl AgentToolsService {
                 role.role,
                 mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator
             ) => Some(role.scope_item_id),
-            None if self.catalog_role(&context) == Some(mast_proto::AgentRoleProfile::Coordinator) => context.current_item_id(),
+            None => match self.catalog_role(&context) {
+                Some(mast_proto::AgentRoleProfile::Manager) => self.workspace.manager_scope_item_of_chat(&context.grant.chat_id),
+                Some(mast_proto::AgentRoleProfile::Coordinator) => context.current_item_id(),
+                _ => None,
+            },
             _ => None,
         };
         let allowed = scope.is_some_and(|scope| self

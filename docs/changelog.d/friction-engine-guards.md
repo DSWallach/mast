@@ -3,5 +3,5 @@
 - Antigravity starts a fresh session when its saved trajectory is gone. Cursor's missing-agent recovery was already on main (C69).
 - Completion and progress reports with an archived or missing parent try the nearest live Lead, then the Manager (C75).
 - Quota failover clamps the context window and maps Sonnet and Opus to Antigravity's Neon and Carbon tiers. Lead-started workers already inherit project worker defaults, and Codex tier and reasoning mapping already shipped (C78, C89).
-- Coordinator-stamped hand-off successors can read quota status alongside standing Coordinators, including release coordinators (C87).
+- hand-off successors can read quota status alongside standing Coordinators, including release coordinators (C87).
 - Clean mid-turn harness exits leave the session resumable (C90).
