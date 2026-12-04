@@ -11494,6 +11494,14 @@ fn wake_count(rig: &Rig, chat: &str, id: &str) -> usize {
         + doc.read_entries().unwrap().iter().filter(|entry| entry.id == id).count()
 }
 
+/// The wake's text once it is readable. A drain takes the row out of the
+/// queue before the dispatch writes it as an entry, so for a moment after
+/// `wake_count` saw it the wake is in neither place.
+async fn wake_text(rig: &Rig, chat: &str, id: &str) -> String {
+    wait_for(|| wake_text_of(rig, chat, id).is_some(), "the wake to be readable").await;
+    wake_text_of(rig, chat, id).unwrap()
+}
+
 fn wake_text_of(rig: &Rig, chat: &str, id: &str) -> Option<String> {
     let doc = rig.core.doc_host.open(chat).unwrap();
     let doc = doc.doc();
@@ -11603,7 +11611,7 @@ async fn a_finished_watched_job_wakes_the_chat_and_clears_its_waiting_state() {
     std::fs::write(format!("/tmp/{name}.done"), "name=x\nexit=0\n").unwrap();
     wait_for(|| wake_count(&rig, chat, &id) == 1, "the job-finish wake").await;
     wait_for(|| mast_engine::agent_tools::chat_job_waits(chat).is_empty(), "the waiting state to clear").await;
-    assert!(!wake_text_of(&rig, chat, &id).unwrap().contains("is lost"), "the job finished, it was not lost");
+    assert!(!wake_text(&rig, chat, &id).await.contains("is lost"), "the job finished, it was not lost");
     let _ = std::fs::remove_file(format!("/tmp/{name}.done"));
     let _ = std::fs::remove_file(format!("/tmp/{name}.claim"));
 }
@@ -11619,7 +11627,7 @@ async fn a_watched_job_that_was_never_registered_wakes_the_chat_as_lost() {
     let since = mast_engine::agent_tools::chat_job_waits(chat)[0].since_ms;
     let id = mast_proto::work_outline::derive_id(&format!("{chat}:{name}:{since}"), "job-wake");
     wait_for(|| wake_count(&rig, chat, &id) == 1, "the lost-job wake").await;
-    assert!(wake_text_of(&rig, chat, &id).unwrap().contains("is lost"));
+    assert!(wake_text(&rig, chat, &id).await.contains("is lost"));
     wait_for(|| mast_engine::agent_tools::chat_job_waits(chat).is_empty(), "the waiting state to clear").await;
 }
 
@@ -11781,7 +11789,7 @@ async fn run_command_wakes_the_chat_once_with_the_exit_code_and_failure_summary(
     let id = wake_message_id(CHAT, &key);
     assert_eq!(wake_count(&rig, CHAT, &id), 0, "no wake while the command runs");
     wait_for(|| wake_count(&rig, CHAT, &id) == 1, "the exit wake").await;
-    let text = wake_text_of(&rig, CHAT, &id).unwrap();
+    let text = wake_text(&rig, CHAT, &id).await;
     assert!(text.contains("exit code 3") && text.contains("engine::broken"), "{text}");
     let status = tool(&rig, lease.token(), "command_status", json!({ "idempotencyKey": key })).await.unwrap();
     assert_eq!((status["state"].as_str(), status["exitCode"].as_i64()), (Some("exited"), Some(3)));
@@ -11895,7 +11903,7 @@ async fn a_remote_job_wait_that_times_out_wakes_the_chat_with_what_the_exit_code
     assert_eq!(started["state"], "running");
     let id = wake_message_id(CHAT, &key);
     wait_for(|| wake_count(&rig, CHAT, &id) == 1, "the exit wake").await;
-    let text = wake_text_of(&rig, CHAT, &id).unwrap();
+    let text = wake_text(&rig, CHAT, &id).await;
     assert!(text.contains("exit code 124") && text.contains("Note: the wait timed out and the remote job is still running"), "{text}");
     let status = tool(&rig, lease.token(), "command_status", json!({ "idempotencyKey": key })).await.unwrap();
     assert!(status["note"].as_str().unwrap().contains("still running"), "{status}");
@@ -11950,7 +11958,7 @@ async fn a_run_left_by_a_dead_engine_is_interrupted_with_exactly_one_wake() {
     let id = wake_message_id(CHAT, &key);
     service(&rig).recover_command_runs();
     wait_for(|| wake_count(&rig, CHAT, &id) == 1, "the interrupted wake").await;
-    assert!(wake_text_of(&rig, CHAT, &id).unwrap().contains("interrupted"));
+    assert!(wake_text(&rig, CHAT, &id).await.contains("interrupted"));
     // A second restart finds the marker and wakes nobody again.
     service(&rig).recover_command_runs();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -11987,7 +11995,7 @@ async fn a_run_that_exited_while_no_engine_watched_wakes_with_its_result_once() 
     let id = wake_message_id(CHAT, &key);
     service.recover_command_runs();
     wait_for(|| wake_count(&rig, CHAT, &id) == 1, "the wake for the unobserved exit").await;
-    assert!(wake_text_of(&rig, CHAT, &id).unwrap().contains("succeeded"));
+    assert!(wake_text(&rig, CHAT, &id).await.contains("succeeded"));
     wait_for(|| dir.join(format!("{run_id}.woken")).exists(), "the delivered marker").await;
     service.recover_command_runs();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -12042,7 +12050,7 @@ async fn an_interrupted_marker_beats_a_late_exit_file_on_retry() {
     let id = wake_message_id(CHAT, &key);
     service.recover_command_runs();
     wait_for(|| wake_count(&rig, CHAT, &id) == 1, "the retried wake").await;
-    assert!(wake_text_of(&rig, CHAT, &id).unwrap().contains("interrupted"));
+    assert!(wake_text(&rig, CHAT, &id).await.contains("interrupted"));
 }
 
 fn recovery_service(rig: &Rig) -> mast_engine::agent_tools::AgentToolsService {
@@ -12141,7 +12149,7 @@ async fn a_wake_follows_the_manager_hand_off_chain_to_the_successor_once() {
     rig.core.workspace.import_chat_row(&row).unwrap();
     let id = wake_message_id(CHAT, &key);
     wait_for(|| wake_count(&rig, successor, &id) == 1, "the wake at the successor").await;
-    let text = wake_text_of(&rig, successor, &id).unwrap();
+    let text = wake_text(&rig, successor, &id).await;
     assert!(text.contains("handed to you") && text.contains("built"), "{text}");
     assert_eq!(wake_count(&rig, CHAT, &id), 0, "the archived predecessor gets nothing");
     // A restart finds the wake delivered and sends nothing more.
@@ -12168,7 +12176,7 @@ async fn a_wake_follows_a_recorded_coordinator_hand_off_to_the_successor_once() 
     assert!(rig.core.workspace.chat(CHAT).unwrap().unwrap().standing_role_successor.is_none());
     let id = wake_message_id(CHAT, &key);
     wait_for(|| wake_count(&rig, successor, &id) == 1, "the wake at the successor").await;
-    let text = wake_text_of(&rig, successor, &id).unwrap();
+    let text = wake_text(&rig, successor, &id).await;
     assert!(text.contains("handed its work to you") && text.contains("built"), "{text}");
     assert_eq!(wake_count(&rig, CHAT, &id), 0, "the archived predecessor gets nothing");
     wait_for(|| runs_dir_of(&rig).join(format!("{}.woken", run_id_of(CHAT, &key))).exists(), "the delivered marker").await;
@@ -12270,7 +12278,7 @@ async fn a_sigpipe_exit_left_by_a_dead_engine_is_reported_as_interrupted_not_as_
     let id = wake_message_id(CHAT, &key);
     recovery_service(&rig).recover_command_runs();
     wait_for(|| wake_count(&rig, CHAT, &id) == 1, "the interrupted wake").await;
-    let text = wake_text_of(&rig, CHAT, &id).unwrap();
+    let text = wake_text(&rig, CHAT, &id).await;
     assert!(text.contains("interrupted") && !text.contains("failed with exit code"), "{text}");
     let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-sigpipe", SPACE, &rig.core.device_id);
     let status = tool(&rig, lease.token(), "command_status", json!({ "idempotencyKey": key })).await.unwrap();
@@ -12328,7 +12336,7 @@ async fn recovery_stops_the_command_an_engine_left_running_and_only_that_command
     assert!(bystander.try_wait().unwrap().is_none(), "an unrelated process was stopped");
     bystander.kill().unwrap();
     bystander.wait().unwrap();
-    assert!(wake_text_of(&rig, CHAT, &id).unwrap().contains("interrupted"));
+    assert!(wake_text(&rig, CHAT, &id).await.contains("interrupted"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -12349,7 +12357,7 @@ async fn a_runaway_log_is_capped_and_the_wake_still_reads_the_end() {
     assert!(size("log") + size("log.old") < 40_000_000, "the oldest output was dropped");
     let log = std::fs::read_to_string(dir.join(format!("{run_id}.log"))).unwrap();
     assert!(log.ends_with("done-marker\n"));
-    let text = wake_text_of(&rig, CHAT, &id).unwrap();
+    let text = wake_text(&rig, CHAT, &id).await;
     assert!(text.contains("failed with exit code 1") && text.contains("done-marker"), "{text}");
     // Tens of megabytes are not left in the temp directory.
     let _ = std::fs::remove_file(dir.join(format!("{run_id}.log")));
