@@ -189,6 +189,10 @@ impl SaveCoalescer {
 struct SnapshotStats {
     written: std::sync::atomic::AtomicU64,
     skipped: std::sync::atomic::AtomicU64,
+    /// Test hook: the next save signals the first channel after encoding and
+    /// waits on the second before writing.
+    #[cfg(test)]
+    write_gate: Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 /// Initial-join retry backoff (base, cap). A first registry-room join that
 /// fails must not strand the device offline until an app restart — retry until
@@ -4554,7 +4558,25 @@ impl WorkspaceHost {
         report: &str,
         keep_chat: bool,
     ) -> Result<mast_doc::registry::final_handback::FinalHandbackIntent, String> {
-        let intent = self.mutate(|doc| {
+        let intent = self.record_final_handback_intent(
+            operation_id, worker_chat_id, expected_space, expected_generation, report, keep_chat,
+        )?;
+        self.persist_registry_now().map_err(|error| error.to_string())?;
+        Ok(intent)
+    }
+
+    /// The registry half of [`Self::prepare_final_handback`]: record the
+    /// intent, or check a replay's local authentication, without saving.
+    fn record_final_handback_intent(
+        &self,
+        operation_id: &str,
+        worker_chat_id: &str,
+        expected_space: &str,
+        expected_generation: &str,
+        report: &str,
+        keep_chat: bool,
+    ) -> Result<mast_doc::registry::final_handback::FinalHandbackIntent, String> {
+        self.mutate(|doc| {
             let existing = doc.final_handback_intent(operation_id)?.is_some();
             if !existing && !doc.chat(worker_chat_id)?.is_some_and(|chat| {
                 chat.device_id == self.device_id() && !chat.archived
@@ -4573,9 +4595,7 @@ impl WorkspaceHost {
                 return Err(mast_doc::DocError::Schema("final handback has no local authentication receipt".into()));
             }
             Ok(intent)
-        }).map_err(|error| error.to_string())?;
-        self.persist_registry_now().map_err(|error| error.to_string())?;
-        Ok(intent)
+        }).map_err(|error| error.to_string())
     }
 
     fn final_handback_ledger_key(intent: &mast_doc::registry::final_handback::FinalHandbackIntent) -> String {
@@ -5113,11 +5133,18 @@ impl WorkspaceHostInner {
                 return Ok(());
             }
             let bytes = doc.to_bytes()?;
-            // Taken under the registry lock: exactly the marks whose writes
-            // are in `bytes` (see `WorkspaceHost::work_outline_mutate`).
-            let marks = std::mem::take(&mut *lock(&self.pending_ledger_marks));
+            // Copied under the registry lock: exactly the marks whose writes
+            // are in `bytes` (see `WorkspaceHost::work_outline_mutate`). They
+            // stay pending until the write lands, so a replay that checks
+            // them while this save is in flight still finds them.
+            let marks = lock(&self.pending_ledger_marks).clone();
             (bytes, marks, mark)
         };
+        #[cfg(test)]
+        if let Some((reached, release)) = lock(&self.snapshot_stats.write_gate).take() {
+            let _ = reached.send(());
+            let _ = release.recv();
+        }
         let saved = if marks.is_empty() {
             self.store.save_snapshot(REGISTRY_DOC_ID, &bytes)
         } else {
@@ -5126,18 +5153,17 @@ impl WorkspaceHostInner {
         };
         match saved {
             Ok(()) => {
+                if !marks.is_empty() {
+                    // Now in the ledger. Marks pushed during the write stay
+                    // pending for the next save.
+                    lock(&self.pending_ledger_marks).retain(|key| !marks.contains(key));
+                }
                 *saved_mark = Some(mark);
                 self.snapshot_stats.written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
-            Err(error) => {
-                if !marks.is_empty() {
-                    let mut pending = lock(&self.pending_ledger_marks);
-                    let newer = std::mem::replace(&mut *pending, marks);
-                    pending.extend(newer);
-                }
-                Err(EngineError::Other(format!("registry snapshot save failed: {error}")))
-            }
+            // The marks were never removed, so the next save retries them.
+            Err(error) => Err(EngineError::Other(format!("registry snapshot save failed: {error}"))),
         }
     }
 

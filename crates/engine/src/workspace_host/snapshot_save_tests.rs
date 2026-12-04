@@ -261,3 +261,131 @@ async fn shutdown_flushes_a_change_the_schedule_has_not_saved_yet() {
         Some(mast_proto::SessionStatus::Working)
     );
 }
+
+// ── final handback ledger marks across an in-flight save ───────────────────
+
+/// A Space with a parent chat and a worker assigned to an item under a
+/// project, all on this device. Returns the assignment generation.
+fn handback_fixture(host: &WorkspaceHost) -> String {
+    use mast_proto::{
+        AssignChatToWorkItemParams, CreateWorkItemParams, UpdateWorkItemParams, WorkItemChanges,
+        WorkOutlineActor, WorkOutlineActorKind, WorkOutlineMutation, WorkOutlinePlacement,
+    };
+    use serde_json::json;
+    let actor = WorkOutlineActor {
+        kind: WorkOutlineActorKind::User,
+        device_id: "test-device".into(),
+        chat_id: None,
+        message_id: None,
+    };
+    let chat = |id: &str, parent: Option<&str>| -> mast_proto::Chat {
+        serde_json::from_value(json!({
+            "id": id, "deviceId": "test-device", "createdAt": "2026-12-01T00:00:00Z",
+            "archived": false, "spaceId": "sp", "parentChatId": parent,
+        }))
+        .expect("chat fixture")
+    };
+    let create = |doc: &mut mast_doc::RegistryDoc, op: &str, parent: Option<&str>| {
+        doc.apply_work_outline_mutation(
+            &WorkOutlineMutation::CreateWorkItem(CreateWorkItemParams {
+                space_id: "sp".into(),
+                parent_work_item_id: parent.map(str::to_owned),
+                placement: WorkOutlinePlacement::Last,
+                title: op.into(),
+                description: None,
+                status: None,
+                operation_id: op.into(),
+            }),
+            &actor,
+            1_700_000_000_000,
+        )
+        .unwrap()
+        .work_item_id
+        .unwrap()
+    };
+    host.mutate(|doc| {
+        let space: mast_proto::Space = serde_json::from_value(json!({
+            "id": "sp", "deviceId": "test-device", "path": "/tmp/sp",
+            "createdAt": "2026-12-01T00:00:00Z",
+        }))
+        .expect("space fixture");
+        doc.upsert_space(&space).unwrap();
+        doc.upsert_chat(&chat("parent", None)).unwrap();
+        doc.upsert_chat(&chat("worker", Some("parent"))).unwrap();
+        let project = create(doc, "handback-project", None);
+        doc.apply_work_outline_mutation(
+            &WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+                work_item_id: project.clone(),
+                changes: WorkItemChanges { is_project: Some(true), ..Default::default() },
+                operation_id: "handback-mark-project".into(),
+            }),
+            &actor,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let item = create(doc, "handback-item", Some(&project));
+        doc.apply_work_outline_mutation(
+            &WorkOutlineMutation::AssignChatToWorkItem(AssignChatToWorkItemParams {
+                chat_id: "worker".into(),
+                work_item_id: item,
+                operation_id: "handback-assign".into(),
+            }),
+            &actor,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        doc.work_outline_snapshot("sp", true)
+            .assignments
+            .iter()
+            .find(|a| a.chat_id == "worker")
+            .and_then(|a| a.generation.clone())
+            .expect("worker assignment generation")
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_final_handback_replay_during_an_in_flight_save_is_still_authenticated() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+    let host = WorkspaceHost::open(store, config()).unwrap();
+    let generation = handback_fixture(&host);
+    // Saved now, so a background save before the first call has nothing to
+    // write and skips before the gate.
+    host.persist_registry_now().unwrap();
+
+    let (reached_tx, reached) = std::sync::mpsc::sync_channel(0);
+    let (release, release_rx) = std::sync::mpsc::sync_channel(0);
+    *super::lock(&host.inner.snapshot_stats.write_gate) = Some((reached_tx, release_rx));
+
+    let first_host = host.clone();
+    let first_generation = generation.clone();
+    let first = std::thread::spawn(move || {
+        first_host.prepare_final_handback("handback-op", "worker", "sp", &first_generation, "Done", false)
+    });
+    // The first call's save has encoded its snapshot and copied the mark, and
+    // is paused before the disk write.
+    reached.recv().unwrap();
+    let key = WorkspaceHost::final_handback_ledger_key(
+        &host.mutate(|doc| doc.final_handback_intent("handback-op")).unwrap().unwrap(),
+    );
+    assert!(!host.ledger_holds(&key), "the write has not landed yet");
+    // A same-operation replay checks local authentication now.
+    let replayed = host
+        .record_final_handback_intent("handback-op", "worker", "sp", &generation, "Done", false)
+        .expect("a replay during the save is still authenticated");
+
+    release.send(()).unwrap();
+    let intent = first.join().unwrap().expect("the first call is saved");
+    assert_eq!(replayed, intent);
+    assert!(host.ledger_holds(&key), "the save recorded the mark");
+    assert!(
+        super::lock(&host.inner.pending_ledger_marks).is_empty(),
+        "a saved mark leaves the pending list"
+    );
+    // And a replay after the save still succeeds through the full path.
+    assert_eq!(
+        host.prepare_final_handback("handback-op", "worker", "sp", &generation, "Done", false)
+            .unwrap(),
+        intent
+    );
+}
