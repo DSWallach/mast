@@ -903,29 +903,57 @@ fn git_branch_lists_only(args: &[String]) -> bool {
         .all(|a| FLAGS.contains(&a.as_str()) || VALUED.iter().any(|p| a.starts_with(p)))
 }
 
-/// Operations that save their result to a positional output file. They are
-/// left out by name, whatever their arguments look like.
+/// Operations that save their result to a positional output file, left out
+/// by name whatever their arguments look like (a value-less flag can hide
+/// the file name). Every `get-`/`describe-` operation in the aws-cli 2.40
+/// botocore models whose output payload is a blob (aws-cli adds an `outfile`
+/// for those), whatever the service, plus a few older names.
 const AWS_OUTFILE_OPERATIONS: &[&str] = &[
-    "get-object",
-    "get-object-torrent",
-    "get-job-output",
-    "get-media",
+    "describe-input-device-thumbnail",
+    "get-chunk",
     "get-clip",
+    "get-code-binding-source",
+    "get-configuration",
+    "get-connection-function",
+    "get-dash-streaming-session-url",
     "get-export",
-    "get-sdk",
+    "get-function",
+    "get-glyphs",
+    "get-hls-streaming-session-url",
+    "get-hosted-configuration-version",
+    "get-image-frame",
+    "get-image-set-metadata",
+    "get-images",
     "get-introspection-schema",
-    "get-snapshot-block",
+    "get-job-output",
+    "get-latest-configuration",
+    "get-lineage-event",
+    "get-map-glyphs",
+    "get-map-sprites",
+    "get-map-style-descriptor",
+    "get-map-tile",
+    "get-media",
+    "get-media-for-fragment-list",
+    "get-object",
+    "get-object-annotation",
+    "get-object-metadata",
+    "get-object-torrent",
     "get-package-version-asset",
+    "get-position-estimate",
+    "get-profile",
     "get-raw-message-content",
-    "get-work-unit-results",
     "get-read-set",
     "get-reference",
-    "get-chunk",
-    "get-object-metadata",
-    "get-images",
-    "get-hls-streaming-session-url",
-    "get-dash-streaming-session-url",
-    "get-media-for-fragment-list",
+    "get-resource-position",
+    "get-sdk",
+    "get-skill-file",
+    "get-snapshot-block",
+    "get-sprites",
+    "get-static-map",
+    "get-style-descriptor",
+    "get-thing-shadow",
+    "get-tile",
+    "get-work-unit-results",
 ];
 
 /// `cd`, `pushd` and `popd` (also behind `builtin` or `command`) move the shell.
@@ -989,6 +1017,11 @@ fn aws_read_only(args: &[String]) -> Option<&'static str> {
     }
     let mut previous_takes_value = false;
     for arg in &args[2..] {
+        // A bare `--` ends the options: the word after it is a positional
+        // output file, not a value.
+        if arg == "--" {
+            return None;
+        }
         let option = arg.starts_with("--");
         if !option && !previous_takes_value {
             return None;
@@ -1103,10 +1136,32 @@ mod tests {
             "aws ec2 describe-instances --endpoint http://x",
             "aws ec2 describe-instances --ca=/tmp/x",
             "aws ec2 describe-vpcs --endpoint-u=http://x",
-            "aws lambda get-function --function-name f --ca-b /tmp/x",
+            "aws ec2 describe-instances --ca-b /tmp/x",
         ] {
             assert_eq!(default_command_rule(&argv(command)), None, "{command}");
         }
         assert!(default_command_rule(&argv("aws ec2 describe-instances --region us-east-1")).is_some());
+    }
+
+    #[test]
+    fn aws_outfile_operations_and_bare_double_dash_are_refused() {
+        for command in [
+            // The word after `--` is the outfile, never an option's value.
+            "aws geo-maps get-style-descriptor --style Standard -- ~/.bashrc",
+            "aws ec2 describe-instances --region us-east-1 -- out.json",
+            // Operations whose outfile a value-less flag can hide.
+            "aws geo-maps get-static-map --file-name m --crop-labels out.png",
+            "aws iot-data get-thing-shadow --thing-name t out.json",
+            "aws appconfig get-configuration --application a --environment e --configuration c --client-id x out",
+            "aws cloudfront get-function --name f out",
+            "aws location get-map-tile --map-name m --x 1 --y 1 --z 1 out",
+            "aws medialive describe-input-device-thumbnail --input-device-id d --accept image/jpeg out.jpg",
+        ] {
+            assert_eq!(default_command_rule(&argv(command)), None, "{command}");
+            assert!(read_only_check(&Value::String(command.into()), &mut || true).is_err(), "{command}");
+        }
+        for command in ["aws ec2 describe-instances --region us-east-1 --output json", "aws iam get-user --user-name u"] {
+            assert!(read_only_check(&Value::String(command.into()), &mut || true).is_ok(), "{command}");
+        }
     }
 }
