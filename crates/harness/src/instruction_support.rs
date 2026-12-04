@@ -482,10 +482,13 @@ mod declared_strategy_tests {
     #[test]
     fn native_agent_files_declarations_and_the_d101_warning() {
         use HarnessId::*;
-        for harness in [ClaudeCode, Codex, Mock] {
+        for harness in [ClaudeCode, Codex] {
             assert!(!declared_reads_native_agent_files(harness), "{harness:?}");
             assert_eq!(native_context_warning(harness), None, "{harness:?}");
         }
+        // The test harness reads no files but has no declared channel either.
+        assert!(!declared_reads_native_agent_files(Mock));
+        assert!(native_context_warning(Mock).is_some());
         for harness in [Antigravity, Cursor, Devin, Grok, Hermes, Pi, Opencode] {
             assert!(declared_reads_native_agent_files(harness), "{harness:?}");
             assert_eq!(
