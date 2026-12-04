@@ -14178,23 +14178,39 @@ async fn the_engine_resolves_the_directive_ledger_once_per_change_and_off_the_lo
         )
         .await
         .unwrap();
-    // A time no other reader uses, so the counts below are this test's own.
+    // The engine's card and retire loops read the same ledger at the real
+    // time and so evict this test's entry and add resolves of their own. An
+    // attempt only counts when nothing else resolved during it; a cache that
+    // did not share one resolve between readers would fail every attempt.
     let later = now_ms() + 400 * 24 * 60 * 60 * 1000;
-    let before = workspace.directive_resolve_count();
-    let readers: Vec<_> = (0..8)
-        .map(|_| {
-            let workspace = workspace.clone();
-            std::thread::spawn(move || workspace.directive_views_shared(SPACE, later))
-        })
-        .collect();
-    let views: Vec<_> = readers.into_iter().map(|r| r.join().unwrap()).collect();
-    assert_eq!(workspace.directive_resolve_count(), before + 1, "concurrent misses resolve once");
-    assert!(views.iter().all(|v| std::sync::Arc::ptr_eq(v, &views[0])), "every reader shares the one resolve");
-    assert_eq!(views[0].len(), 1);
+    let concurrent_misses_share_one_resolve = |rows: usize| {
+        for _ in 0..50 {
+            // Evict: a read at the real time holds a different window.
+            workspace.directive_views_shared(SPACE, now_ms());
+            let before = workspace.directive_resolve_count();
+            let readers: Vec<_> = (0..8)
+                .map(|_| {
+                    let workspace = workspace.clone();
+                    std::thread::spawn(move || workspace.directive_views_shared(SPACE, later))
+                })
+                .collect();
+            let views: Vec<_> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+            // A warm read costs no resolve and returns the same views.
+            let warm = workspace.directive_views_shared(SPACE, later);
+            if workspace.directive_resolve_count() == before + 1
+                && views.iter().all(|v| std::sync::Arc::ptr_eq(v, &views[0]))
+                && std::sync::Arc::ptr_eq(&warm, &views[0])
+            {
+                assert_eq!(views[0].len(), rows);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("concurrent misses never shared one resolve in 50 attempts");
+    };
+    concurrent_misses_share_one_resolve(1);
 
-    // A warm read costs no resolve; a write makes the next read resolve again.
-    workspace.directive_views_shared(SPACE, later);
-    assert_eq!(workspace.directive_resolve_count(), before + 1);
+    // A write makes the next read resolve again.
     a.rig
         .client
         .call(
@@ -14204,9 +14220,7 @@ async fn the_engine_resolves_the_directive_ledger_once_per_change_and_off_the_lo
         )
         .await
         .unwrap();
-    let after_write = workspace.directive_resolve_count();
-    assert_eq!(workspace.directive_views_shared(SPACE, later).len(), 2);
-    assert_eq!(workspace.directive_resolve_count(), after_write + 1);
+    concurrent_misses_share_one_resolve(2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
