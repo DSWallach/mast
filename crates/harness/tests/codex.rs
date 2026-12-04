@@ -167,10 +167,14 @@ async fn native_agent_files_codex_canary_never_reaches_the_launch() {
     std::fs::write(worktree.join("AGENTS.md"), format!("project {TOKEN}")).unwrap();
     std::fs::write(worktree.join("AGENTS.override.md"), format!("override {TOKEN}")).unwrap();
     std::fs::write(home.join("AGENTS.md"), format!("home {TOKEN}")).unwrap();
+    std::fs::write(home.join("AGENTS.override.md"), format!("home override {TOKEN}")).unwrap();
     std::fs::write(home.join("memories/note.md"), format!("memory {TOKEN}")).unwrap();
+    std::fs::write(home.join("auth.json"), "{\"auth\":\"kept\"}").unwrap();
+    let shadows = dir.path().join("shadows");
     let harness = CodexHarness::new()
         .with_executable(fixture_path())
-        .with_account_home(&home);
+        .with_account_home(&home)
+        .with_shadow_home_root(&shadows);
     let mut req = request("scenario:native-agent-files");
     req.cwd = worktree.to_string_lossy().into_owned();
     req.sandbox = SandboxLevel::DangerFullAccess;
@@ -191,6 +195,74 @@ async fn native_agent_files_codex_canary_never_reaches_the_launch() {
     assert_eq!(thread["params"]["config"]["project_doc_max_bytes"], 0);
     assert_eq!(thread["params"]["config"]["features.memories"], false);
     assert!(!mast_harness::Harness::reads_native_agent_files(&harness));
+
+    // The home agents files: Codex ran in a Mast shadow home without them, so
+    // nothing reached the model's instructions, while auth was read and the
+    // rollout written through to the real home, which is otherwise untouched.
+    let instructions = std::fs::read_to_string(worktree.join(".canary-instructions")).unwrap();
+    assert_eq!(instructions, "", "the home agents file reached the model");
+    let codex_home = env
+        .lines()
+        .find_map(|line| line.strip_prefix("CODEX_HOME="))
+        .expect("CODEX_HOME is set");
+    assert!(PathBuf::from(codex_home).starts_with(&shadows), "{codex_home}");
+    assert_eq!(std::fs::read_to_string(worktree.join(".canary-auth")).unwrap(), "{\"auth\":\"kept\"}");
+    assert!(home.join("sessions/rollout-th-1.jsonl").is_file(), "the rollout stays in the real home");
+    assert_eq!(std::fs::read_to_string(home.join("AGENTS.md")).unwrap(), format!("home {TOKEN}"));
+    assert_eq!(
+        std::fs::read_to_string(home.join("AGENTS.override.md")).unwrap(),
+        format!("home override {TOKEN}")
+    );
+}
+
+/// D-90: a thread whose rollout lives in the real account home resumes
+/// through the shadow home, and the next run reuses that shadow.
+#[tokio::test]
+async fn native_agent_files_codex_resume_through_the_shadow_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("codex-home");
+    std::fs::create_dir_all(home.join("sessions")).unwrap();
+    std::fs::write(home.join("AGENTS.md"), "home rules").unwrap();
+    std::fs::write(home.join("sessions/rollout-shadow-resume.jsonl"), "{}").unwrap();
+    let shadows = dir.path().join("shadows");
+    let harness = CodexHarness::new()
+        .with_executable(fixture_path())
+        .with_account_home(&home)
+        .with_shadow_home_root(&shadows);
+    for round in 0..2 {
+        let mut req = request("scenario:resumed");
+        req.resume = Some("shadow-resume".into());
+        let (controls, _steer, _token) = controls("Yes");
+        let events = run_to_end(&harness, req, controls).await;
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::SessionStarted { session_id, .. } if session_id == "th-resumed"
+            )),
+            "round {round}: resumed thread expected: {events:?}"
+        );
+        let made = std::fs::read_dir(&shadows).unwrap().count();
+        assert_eq!(made, 1, "one shadow per real home");
+    }
+
+    // Without a shadow (no agents file, none made yet) the real home is used.
+    let plain = dir.path().join("plain-home");
+    std::fs::create_dir_all(plain.join("sessions")).unwrap();
+    std::fs::write(plain.join("sessions/rollout-shadow-resume.jsonl"), "{}").unwrap();
+    let plain_shadows = dir.path().join("plain-shadows");
+    let harness = CodexHarness::new()
+        .with_executable(fixture_path())
+        .with_account_home(&plain)
+        .with_shadow_home_root(&plain_shadows);
+    let mut req = request("scenario:resumed");
+    req.resume = Some("shadow-resume".into());
+    let (controls, _steer, _token) = controls("Yes");
+    let events = run_to_end(&harness, req, controls).await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::SessionStarted { session_id, .. } if session_id == "th-resumed"
+    )), "{events:?}");
+    assert!(!plain_shadows.exists());
 }
 
 #[tokio::test]

@@ -72,6 +72,7 @@ mod context;
 mod context_profile;
 pub mod instructions;
 mod normalize;
+mod shadow_home;
 mod usage;
 mod subagents;
 
@@ -154,6 +155,8 @@ pub struct CodexHarness {
     instruction_probe: crate::instruction_support::ProbeCache,
     /// Managed account home (`CODEX_HOME`); `None` = the Default login.
     account_home: Option<PathBuf>,
+    /// Where shadow `CODEX_HOME`s live (D-90); `None` = the Mast data dir.
+    shadow_home_root: Option<PathBuf>,
 }
 
 impl Default for CodexHarness {
@@ -166,6 +169,7 @@ impl Default for CodexHarness {
             kill_grace: Duration::from_secs(3),
             instruction_probe: Default::default(),
             account_home: None,
+            shadow_home_root: None,
         }
     }
 }
@@ -185,6 +189,29 @@ impl CodexHarness {
     pub fn with_account_home(mut self, home: impl Into<PathBuf>) -> Self {
         self.account_home = Some(home.into());
         self
+    }
+
+    /// Keep shadow `CODEX_HOME`s under `root` instead of the Mast data dir.
+    pub fn with_shadow_home_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.shadow_home_root = Some(root.into());
+        self
+    }
+
+    /// The `CODEX_HOME` a non-title run uses: a shadow without the home
+    /// agents file when the effective home has one (or already has a shadow),
+    /// else `None` for the unchanged home. Logs when the file would still be
+    /// delivered.
+    fn shadow_codex_home(&self) -> Option<PathBuf> {
+        let real = effective_codex_home(self.account_home.as_deref())?;
+        let shadow = self
+            .shadow_home_root
+            .clone()
+            .or_else(shadow_home::default_root)
+            .and_then(|root| shadow_home::prepare(&real, &root));
+        if shadow.is_none() {
+            log_home_agents_file(&real);
+        }
+        shadow
     }
 
     /// Point a spawn at this harness's account home (no-op for Default).
@@ -659,6 +686,7 @@ impl Harness for CodexHarness {
             interrupt_grace: self.interrupt_grace,
             kill_grace: self.kill_grace,
             account_home: Some(home.to_path_buf()),
+            shadow_home_root: self.shadow_home_root.clone(),
             ..Self::default()
         }))
     }
@@ -830,6 +858,11 @@ impl CodexHarness {
             requested_sandbox,
             agent_tools.as_ref(),
         );
+        // D-90: hide the home agents file. Set after the scrub, which
+        // re-applies the account home.
+        if let Some(shadow) = (!title_only).then(|| self.shadow_codex_home()).flatten() {
+            cmd.as_std_mut().env("CODEX_HOME", shadow);
+        }
         if !request.cwd.is_empty() {
             cmd.current_dir(&request.cwd);
         }
@@ -1178,22 +1211,6 @@ fn with_agent_instructions(params: &mut serde_json::Map<String, Value>, text: Op
     }
 }
 
-/// `thread/resume` params: the start params (instructions included, so the
-/// session's exact applied revision is always re-supplied) plus the thread id.
-/// The account home's agents file Codex would deliver, if any: Codex reads
-/// `$CODEX_HOME/AGENTS.override.md`, else `$CODEX_HOME/AGENTS.md`, and skips
-/// an empty one. Codex 0.169 has no switch that turns this off
-/// (`project_doc_max_bytes` covers project files only; verified with a
-/// canary, F-13), so the launch logs it instead.
-fn home_agents_file(codex_home: &std::path::Path) -> Option<std::path::PathBuf> {
-    ["AGENTS.override.md", "AGENTS.md"]
-        .into_iter()
-        .map(|name| codex_home.join(name))
-        .find(|path| {
-            std::fs::read_to_string(path).is_ok_and(|text| !text.trim().is_empty())
-        })
-}
-
 /// The `CODEX_HOME` a run uses: the managed account home, else the inherited
 /// `CODEX_HOME`, else `~/.codex`.
 fn effective_codex_home(account_home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
@@ -1203,16 +1220,19 @@ fn effective_codex_home(account_home: Option<&std::path::Path>) -> Option<std::p
         .or_else(|| crate::executable::home_dir().map(|home| home.join(".codex")))
 }
 
-fn log_home_agents_file(account_home: Option<&std::path::Path>) {
-    if let Some(path) = effective_codex_home(account_home).as_deref().and_then(home_agents_file) {
+/// Logs a home agents file the run could not hide (no shadow: non-Unix, or
+/// the shadow failed).
+fn log_home_agents_file(codex_home: &std::path::Path) {
+    if let Some(path) = shadow_home::home_agents_file(codex_home) {
         tracing::warn!(
             path = %path.display(),
-            "Codex account home has an agents file; Mast ignores it, but Codex has no switch to \
-             keep it from the model (D-90)"
+            "Codex account home has an agents file Mast could not hide; Codex will give it to the model (D-90)"
         );
     }
 }
 
+/// `thread/resume` params: the start params (instructions included, so the
+/// session's exact applied revision is always re-supplied) plus the thread id.
 fn thread_resume_params(
     start: &serde_json::Map<String, Value>,
     thread_id: &str,
@@ -1262,9 +1282,6 @@ async fn run_session(session: Session) {
     let effort = to_effort(request.reasoning);
     let service_tier = service_tier(&request);
     let mut start_params = thread_start_params(&request, title_only);
-    if !title_only {
-        log_home_agents_file(account_home.as_deref());
-    }
     with_agent_instructions(&mut start_params, agent_instructions.as_deref());
     let profile = context_profile.as_ref().filter(|_| !title_only);
     if let Some(profile) = profile {
@@ -2521,14 +2538,14 @@ mod tests {
     #[test]
     fn native_agent_files_codex_home_agents_file_is_detected() {
         let home = tempfile::tempdir().unwrap();
-        assert_eq!(home_agents_file(home.path()), None);
+        assert_eq!(shadow_home::home_agents_file(home.path()), None);
         std::fs::write(home.path().join("AGENTS.md"), "  \n").unwrap();
-        assert_eq!(home_agents_file(home.path()), None, "an empty file is not delivered");
+        assert_eq!(shadow_home::home_agents_file(home.path()), None, "an empty file is not delivered");
         std::fs::write(home.path().join("AGENTS.md"), "CANARY-T7-CODEX-HOME").unwrap();
-        assert_eq!(home_agents_file(home.path()), Some(home.path().join("AGENTS.md")));
+        assert_eq!(shadow_home::home_agents_file(home.path()), Some(home.path().join("AGENTS.md")));
         std::fs::write(home.path().join("AGENTS.override.md"), "override").unwrap();
         assert_eq!(
-            home_agents_file(home.path()),
+            shadow_home::home_agents_file(home.path()),
             Some(home.path().join("AGENTS.override.md"))
         );
         assert_eq!(effective_codex_home(Some(home.path())).as_deref(), Some(home.path()));

@@ -54,6 +54,16 @@ if has "$line" '"method":"thread/resume"'; then
     emit "{\"id\":$(rid "$line"),\"result\":{\"thread\":{\"id\":\"th-resumed\",\"turns\":[{\"items\":[{\"type\":\"collabAgentToolCall\",\"id\":\"spawn-alpha\",\"tool\":\"spawnAgent\",\"status\":\"completed\",\"receiverThreadIds\":[\"child-alpha\"]}]}]}}}"
   elif has "$line" '"threadId":"resume-with-child-v2"'; then
     emit "{\"id\":$(rid "$line"),\"result\":{\"thread\":{\"id\":\"th-resumed\",\"turns\":[{\"items\":[{\"type\":\"subAgentActivity\",\"id\":\"spawn-alpha\",\"kind\":\"started\",\"agentThreadId\":\"child-alpha\",\"agentPath\":\"/root/alpha\"},{\"type\":\"subAgentActivity\",\"id\":\"subagent-completed-old\",\"kind\":\"completed\",\"agentThreadId\":\"child-alpha\",\"agentPath\":\"/root/alpha\"}]}]}}}"
+  elif has "$line" '"threadId":"shadow-resume"'; then
+    # D-90 shadow home: resume only when the rollout is reachable through
+    # this run's CODEX_HOME, as real Codex does.
+    if [ -f "$CODEX_HOME/sessions/rollout-shadow-resume.jsonl" ]; then
+      emit "{\"id\":$(rid "$line"),\"result\":{\"thread\":{\"id\":\"th-resumed\"}}}"
+    else
+      emit "{\"id\":$(rid "$line"),\"error\":{\"code\":-32600,\"message\":\"rollout not found\"}}"
+      read -r line || exit 1
+      emit "{\"id\":$(rid "$line"),\"result\":{\"thread\":{\"id\":\"th-fresh\"}}}"
+    fi
   elif has "$line" '"threadId":"resume-fail"'; then
     # Missing/foreign rollout: reject, expect the fresh-start fallback.
     emit "{\"id\":$(rid "$line"),\"error\":{\"code\":-32600,\"message\":\"rollout not found\"}}"
@@ -129,6 +139,17 @@ case "$turnline" in
   printf '%s\0' "$@" > .canary-argv
   env > .canary-env
   printf '%s\n%s\n' "$thread_line" "$turnline" > .canary-wire
+  # Like Codex: the first non-empty home agents file is part of the model's
+  # instructions, auth comes from the home, and the rollout is written there.
+  for f in AGENTS.override.md AGENTS.md; do
+    if [ -n "$(tr -d ' \n\t' < "$CODEX_HOME/$f" 2>/dev/null)" ]; then
+      cat "$CODEX_HOME/$f" > .canary-instructions
+      break
+    fi
+  done
+  touch .canary-instructions
+  cat "$CODEX_HOME/auth.json" > .canary-auth 2>/dev/null
+  mkdir -p "$CODEX_HOME/sessions" && printf '{}\n' > "$CODEX_HOME/sessions/rollout-th-1.jsonl"
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
   ;;

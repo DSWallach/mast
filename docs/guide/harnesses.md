@@ -5,7 +5,7 @@ Mast gives a harness its instructions through Mast's own channel: the Work Outli
 | Harness | Agents files and memory on a Mast run | Work Outline warning |
 | --- | --- | --- |
 | Claude Code | None. No `CLAUDE.md`, `CLAUDE.local.md`, `.claude/rules`, user, project or local `settings.json`, or auto-memory. Mast passes its own settings instead. | No |
-| Codex | No project `AGENTS.md` and no memories. Codex has no switch for `AGENTS.md` in the account home (`~/.codex` or the account's home). Mast logs it when one is present, but Codex still gives it to the model. | No |
+| Codex | None. No project `AGENTS.md`, no `AGENTS.md` from the account home (`~/.codex` or the account's home), and no memories. | No |
 | Antigravity | `AGENTS.md` and `GEMINI.md` from the worktree. `agy` has no switch to turn them off. | Yes |
 | OpenCode | `AGENTS.md` and opencode's own config. Mast turns off its fallback to `~/.claude/CLAUDE.md` and `.claude/skills`. | Yes |
 | Cursor | `.cursor/rules` and `AGENTS.md`. | Yes |
@@ -14,6 +14,10 @@ Mast gives a harness its instructions through Mast's own channel: the Work Outli
 A Work Outline chat on a harness marked **Yes** shows the warning *This harness has no Mast instruction channel*. The chat still runs, but the model may also follow the harness's own files.
 
 Title runs (the short run that names a chat) are unchanged.
+
+## Codex account-home AGENTS.md
+
+Codex has no setting that stops it reading `AGENTS.md` from its home. When the home has one, Mast runs Codex in its own copy of the home under `~/.mast/codex-homes/`. That copy links to every entry of the real home except `AGENTS.md` and `AGENTS.override.md`. Your login, config, sessions and history stay in the real home, and resuming a thread works as before. Mast never changes the real home. If Codex creates a new top-level entry during a Mast run, that entry stays in Mast's copy.
 
 ## Existing Claude memory notes
 
