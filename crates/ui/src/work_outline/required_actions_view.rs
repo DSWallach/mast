@@ -2542,7 +2542,6 @@ impl RequiredActionsList {
     /// kinds that block a worker; native approvals count as Approvals and
     /// native questions as Asks.
     fn render_filter_strip(&self, open: &[RequiredActionRow], native: &[NativeInputRow], theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
-        use required_actions::NeedsFilter;
         let kinds: Vec<_> = open.iter().map(|row| row.kind).collect();
         let filters = Self::offered_filters(theme);
         let current = self.effective_filter(theme);
