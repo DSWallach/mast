@@ -15,6 +15,10 @@ use crate::state::AppState;
 /// How many turns the card shows.
 pub(crate) const ORIGIN_TAIL_TURNS: usize = 3;
 
+/// Turn text kept per turn, in chars. The card clamps to a few lines, so the
+/// cache never needs a long message whole.
+pub(crate) const ORIGIN_TURN_MAX_CHARS: usize = 600;
+
 /// One turn on the card: who spoke and the visible text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TailTurn {
@@ -47,13 +51,20 @@ pub(crate) fn tail_turns(entries: &[SessionMessageEntry], n: usize) -> Vec<TailT
             };
             (!text.trim().is_empty()).then(|| TailTurn {
                 from_user: entry.role == MessageRole::User,
-                text,
+                text: clip(text),
             })
         })
         .take(n)
         .collect();
     turns.reverse();
     turns
+}
+
+fn clip(text: String) -> String {
+    match text.char_indices().nth(ORIGIN_TURN_MAX_CHARS) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text,
+    }
 }
 
 /// The watch the origin column holds, and the turns it has seen per request.
@@ -153,5 +164,10 @@ mod tests {
             [false, true, false]
         );
         assert!(tail_turns(&[], 3).is_empty());
+
+        let long = "é".repeat(ORIGIN_TURN_MAX_CHARS + 50);
+        let clipped = &tail_turns(&[entry("7", MessageRole::Assistant, &long)], 3)[0].text;
+        assert_eq!(clipped.chars().count(), ORIGIN_TURN_MAX_CHARS + 1);
+        assert!(clipped.ends_with('…'));
     }
 }
