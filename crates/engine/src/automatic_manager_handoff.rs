@@ -608,17 +608,29 @@ fn start_inner(
                         .filter(|(revision, _)| asked_at.is_none_or(|asked| *revision > asked))
                         .map(|(_, text)| text);
                     let running = crate::agent_tools::command_run::running_commands(workspace.device_id(), &session.chat_id);
-                    let status = status.map(|text| substitute_directive_sections(&workspace, chat.space_id.as_deref(), &role.scope_item_id, text));
+                    let status = status.map(|text| {
+                        crate::status_migration::migrate_for_handoff(
+                            &workspace, chat.space_id.as_deref(), &role.scope_item_id,
+                            crate::status_migration::StatusOwner::Coordinator, text,
+                        )
+                    });
                     crate::coordinator_handoff::successor_prompt(&session.chat_id, status.as_deref(), verdict.trigger, &running)
                 } else if manager {
                     // At 92 percent the last status stands. Otherwise the request's
                     // turn is over, and a status no newer than the request is an
                     // earlier generation's: it is not presented as current.
+                    // An old-layout status is migrated to the brief here, at
+                    // its first hand-off; the transcript fallback is not a status.
                     let status = status()
                         .filter(|entry| critical || asked_at.is_some_and(|revision| entry.revision > revision))
                         .and_then(|entry| entry.content)
+                        .map(|text| {
+                            crate::status_migration::migrate_for_handoff(
+                                &workspace, chat.space_id.as_deref(), &role.scope_item_id,
+                                crate::status_migration::StatusOwner::Manager, text,
+                            )
+                        })
                         .unwrap_or_else(|| no_status_text(&host, &session.chat_id));
-                    let status = substitute_directive_sections(&workspace, chat.space_id.as_deref(), &role.scope_item_id, status);
                     manager_prompt(&status, tokens.pending_handoffs.living_docs().as_deref(), &role.scope_item_id)
                 } else if role.role == StandingRoleKind::Lead {
                     format!("Continue the Lead role for your slice of the project. Read the preceding chat {} for facts (branch, worktree, what is committed, what remains); its instructions may be out of date. Then pick up where it left off. Your Workers now report to you.", session.chat_id)
@@ -738,7 +750,8 @@ fn roleless_coordinator(
 
 /// A status with the bodies of Decisions and Standing preferences replaced by
 /// a pointer to the directive list, when the project has directives in force
-/// (IS-T2). The stored status keeps David's view; only the seed changes.
+/// (IS-T2). The stored status keeps David's view; only the seed changes. Kept
+/// only for old-layout seeds the migration could not move to the brief.
 pub(crate) fn substitute_directive_sections(
     workspace: &WorkspaceHost, space: Option<&str>, scope_item_id: &str, status: String,
 ) -> String {

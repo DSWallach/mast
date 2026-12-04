@@ -117,6 +117,21 @@ pub(crate) fn absolute_limit(role: StandingRoleKind, setting: u64) -> u64 {
 pub(crate) fn status_of(
     artifacts: &crate::artifacts::ArtifactsService, workspace: &WorkspaceHost, space: &str, item: &str, source: &str,
 ) -> Option<(u32, String)> {
+    status_revision(artifacts, workspace, space, item, Some(source))
+}
+
+/// The newest agent-written Coordinator status on `item`, from any chat: the
+/// publish uses it to tell whether the item's coordinators write the brief yet.
+pub(crate) fn latest_status(
+    artifacts: &crate::artifacts::ArtifactsService, workspace: &WorkspaceHost, space: &str, item: &str,
+) -> Option<String> {
+    status_revision(artifacts, workspace, space, item, None).map(|(_, text)| text)
+}
+
+fn status_revision(
+    artifacts: &crate::artifacts::ArtifactsService, workspace: &WorkspaceHost, space: &str, item: &str,
+    source: Option<&str>,
+) -> Option<(u32, String)> {
     // The fixed title and role together name the artifact; a look-alike under
     // the role alone (a file publish) is never the status.
     let artifact = workspace.artifacts_of_space(space).into_iter().find(|artifact| {
@@ -127,7 +142,7 @@ pub(crate) fn status_of(
     })?;
     let revision = artifact.revisions.iter()
         .filter(|revision| revision.by.kind == mast_proto::WorkOutlineActorKind::Agent
-            && revision.by.chat_id.as_deref() == Some(source))
+            && source.is_none_or(|source| revision.by.chat_id.as_deref() == Some(source)))
         .map(|revision| revision.id).max()?;
     let bytes = artifacts.revision_bytes(&crate::briefing::pinned_to(artifact, revision)).ok()?;
     // The publish refuses a document over MANAGER_STATUS_MAX_BYTES, so nothing is cut here.
@@ -180,11 +195,12 @@ pub(crate) fn status_nudge_text(baseline_revision: u32) -> String {
     };
     format!(
         "{} for the Coordinator status]\nThis chat's context is large and Mast will hand it off to a fresh chat at the next quiet point. \
-Publish your Coordinator status now with `artifact_publish`: `role: \"{COORDINATOR_STATUS_ROLE}\"`, `title: \"Coordinator status\"`, the whole document as inline `content` (no `path`), a one-line `note` and an `idempotencyKey` ({basis}). \
-Start with a line `Updated: <current date and time>`, then these level-two sections in order: Goal; Workers and what each is doing; Pending wakes and reports; Decisions; Open questions; Next steps. \
-Write \"None\" under an empty section. End every Decisions bullet with \"(user, <date>)\" and delete a bullet the user reversed instead of keeping it or appending a correction. The successor starts from this document, not from this chat's transcript. {checkpoint} Then stop; do not do other work in this turn.",
+Publish your Coordinator status brief now with `artifact_publish`: `role: \"{COORDINATOR_STATUS_ROLE}\"`, `title: \"Coordinator status\"`, the whole brief as inline `content` (no `path`), a one-line `note` and an `idempotencyKey` ({basis}). \
+{shape} {ledger} The successor starts from this brief and the hand-off packet, not from this chat's transcript. {checkpoint} Then stop; do not do other work in this turn.",
         mast_proto::SYSTEM_MESSAGE_PREFIX,
         checkpoint = mast_proto::DIRECTIVE_CHECKPOINT_SENTENCE,
+        shape = mast_proto::STATUS_BRIEF_SHAPE,
+        ledger = mast_proto::STATUS_BRIEF_LEDGER,
     )
 }
 
@@ -307,13 +323,15 @@ mod tests {
     }
 
     #[test]
-    fn the_status_request_dates_decisions_and_deletes_reversals() {
+    fn coordinator_status_request_asks_for_the_brief() {
         let text = status_nudge_text(2);
-        assert!(text.contains("\"(user, <date>)\""));
-        assert!(text.contains("delete a bullet the user reversed"));
         assert!(text.contains(mast_proto::DIRECTIVE_CHECKPOINT_SENTENCE));
-        for section in ["Goal", "Workers and what each is doing", "Decisions", "Next steps"] {
+        assert!(text.contains(mast_proto::STATUS_BRIEF_LEDGER) && text.contains("1,500"));
+        for section in mast_proto::MANAGER_STATUS_SECTIONS {
             assert!(text.contains(section), "{section}");
+        }
+        for old in ["(user, <date>)", "Decisions", "Next steps", "Workers and what each is doing"] {
+            assert!(!text.contains(old), "{old}");
         }
     }
 

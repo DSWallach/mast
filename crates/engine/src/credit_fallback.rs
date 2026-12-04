@@ -1002,6 +1002,12 @@ impl CreditFallback {
         config.reasoning = None;
         config.model_options.clear();
         let status = manager_status(&self.artifacts, &space, &role.scope_item_id)
+            .map(|text| {
+                crate::status_migration::migrate_for_handoff(
+                    &self.workspace, Some(&space), &role.scope_item_id,
+                    crate::status_migration::StatusOwner::Manager, text,
+                )
+            })
             .unwrap_or_else(|| no_status_text(&self.host, chat_id));
         // Only what the user typed: Mast's own queued rows (a status nudge) are not theirs.
         let queued: Vec<_> = self.host.open(chat_id).ok().and_then(|handle| handle.doc().read_queue().ok())

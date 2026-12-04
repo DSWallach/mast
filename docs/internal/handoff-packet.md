@@ -46,10 +46,31 @@ Each section ends with `… N more not shown; call <tool> for the rest.` when ro
 
 `create_swap_successor` derives the trigger from the successor id (`handoff_packet::derived_trigger`), defaulting to `Credit`. When it routes through a real orchestrator hand-off it records the trigger in `continuation_triggers` for the successor, and the seed block reads it there (or derives it from the ids) before falling back to the origin, so a standing chat's context swap is never labelled credit and a coordinator's never dialog.
 
+## Brief
+
+The predecessor's part of the seed is the brief (D-94, `crates/proto/src/manager_status.rs`): an `Updated:` line and exactly `## What I was doing`, `## What is next` and `## What I am waiting on`, each at most `STATUS_BRIEF_SECTION_MAX_CHARS` (1,500) characters. The Manager status and the Coordinator status use the same brief. `MANAGER_STATUS_RULE`, `manager_status_nudge_text` and `coordinator_handoff::status_nudge_text` ask for it; goals go to `directive_propose` `kind: focus` and decisions to `kind: decision` (`DIRECTIVE_CHECKPOINT_SENTENCE`), and rules never go in the brief.
+
+| Check | Where | Rule |
+|---|---|---|
+| Publish, Manager | `ArtifactsService::publish_manager_status`, `validate_manager_status_publish` | a brief always; the old six-section layout only while the project's current Manager status is not a brief; a brief with a Goals, Decisions or Standing preferences section never |
+| Publish, Coordinator | `ArtifactsService::publish_coordinator_status`, `validate_coordinator_status_publish` | a brief always; free text without a brief heading only while the item's newest agent-written Coordinator status is not a brief |
+| Seed | `status_migration::migrate_for_handoff`, from the automatic Manager and Coordinator hand-offs and `credit_fallback::manager_intent` | a brief passes through with no write; an old layout is migrated |
+
+Migration of an old layout at its first hand-off (`status_migration::plan`):
+
+1. each Goals bullet becomes an unapproved `focus` proposal on the scope item (locator `managerStatus:<item>/goals` or `coordinatorStatus:<item>/goals`);
+2. Decisions and Standing preferences bullets go through the import scanner (`directives::import::status_sources`, `import::write`) as `decision` proposals;
+3. Open questions become What I am waiting on, Next steps What is next, and any other section or preamble text follows a fixed line under What I was doing;
+4. Active work items and workers, Workers and what each is doing, Pending wakes and reports, and Recent user requests are dropped.
+
+Rows whose wording the ledger already holds in any state are skipped (`without_recorded`, ignoring a trailing `(user, <date>)` marker), so a retired decision is not proposed again. The writes use the system actor and the import's operation ids, so a repeated hand-off adds nothing. Stored revisions are not touched. If the ledger refuses a row, the seed falls back to `substitute_status_sections` on the old text, which is the only use left for it.
+
+D-118: nothing here reacts to a directive review. Review and auto-accept are user Work Outline mutations (`ReviewDirectives`, `SetDirectiveAutoAccept`), never agent tools, so they are not in `manager_status::STATE_CHANGING_TOOLS` and never make a status owed; the migration runs only inside a hand-off. Test: `status_migration_and_manager_status_ignore_directive_review_commits`.
+
 ## Records wiring
 
 Build jobs and scheduled tasks live outside the launch service. `Engine` startup hands them in with `set_packet_build_jobs` and `set_packet_scheduled_tasks` (a reader from `ScheduledTasks::tasks_reader`, which does not hold the scheduler). Without them the Queue section lists only the wake.
 
 ## Tests
 
-`cargo nextest run -p mast-engine -E 'test(handoff_packet)'`. Re-bless the golden file with `MAST_BLESS=1` and review the diff.
+`cargo nextest run -p mast-engine -E 'test(handoff_packet)'`. Re-bless the golden file with `MAST_BLESS=1` and review the diff. The brief and its migration: `cargo nextest run --workspace -E 'test(manager_status) | test(coordinator_status) | test(status_migration)'`.

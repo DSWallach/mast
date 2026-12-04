@@ -3338,7 +3338,11 @@ impl ArtifactsService {
         if space_id != caller.space_id {
             return Err(invalid("the project is in another Space"));
         }
-        mast_proto::validate_manager_status(content).map_err(ArtifactError::invalid)?;
+        // The old six-section layout is accepted until the role publishes its
+        // first brief (D-94); after that only a brief is.
+        let legacy_allowed = crate::automatic_manager_handoff::manager_status(self, &space_id, &project_item)
+            .is_none_or(|current| mast_proto::status_layout(&current) != mast_proto::StatusLayout::Brief);
+        mast_proto::validate_manager_status_publish(content, legacy_allowed).map_err(ArtifactError::invalid)?;
         // A private folder per call, removed on every path out.
         let dir = tempfile::tempdir().map_err(|e| ArtifactError::io(e.to_string()))?;
         let source = dir.path().join("manager-status.md");
@@ -3407,6 +3411,11 @@ impl ArtifactsService {
         let Some(item) = caller.work_item_id.clone() else {
             return Err(invalid("a chat with no work item has nowhere to record a Coordinator status"));
         };
+        // Free text is accepted until a coordinator on this item publishes its
+        // first brief (D-94); after that only a brief is.
+        let legacy_allowed = crate::coordinator_handoff::latest_status(self, self.workspace(), &caller.space_id, &item)
+            .is_none_or(|current| mast_proto::status_layout(&current) != mast_proto::StatusLayout::Brief);
+        mast_proto::validate_coordinator_status_publish(content, legacy_allowed).map_err(ArtifactError::invalid)?;
         let dir = tempfile::tempdir().map_err(|e| ArtifactError::io(e.to_string()))?;
         let source = dir.path().join("coordinator-status.md");
         std::fs::write(&source, content)

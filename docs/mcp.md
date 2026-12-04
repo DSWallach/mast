@@ -674,10 +674,14 @@ instead of `path`, because a manager cannot write files. `title` must be
 every revision, from any chat that held the manager role, adds to one artifact.
 Only the current chat of a project's manager may publish it. Any other caller,
 a file `path` with that role, `pinAsPlan`, or another title or role is refused.
-The document must start with `Updated: <date and time>` and have exactly the
-level-two sections Goals and priorities, Active work items and workers,
-Decisions, Open questions, Standing preferences and Recent user requests, in that
-order. `content` and `kind` are optional fields: a host that predates them
+The document is a brief: it starts with `Updated: <date and time>` and has
+exactly the level-two sections What I was doing, What is next and What I am
+waiting on, in that order, each at most 1,500 characters. A Goals, Decisions or
+Standing preferences section is refused: goals go to `directive_propose`
+`kind: focus` and decisions to `kind: decision`. The old six-section layout is
+accepted only until the role publishes its first brief. The Coordinator status
+(`role: coordinator-status`, title `Coordinator status`) follows the same rules,
+with old free text accepted until the item's first brief. `content` and `kind` are optional fields: a host that predates them
 rejects the call or reads the default kind, and nothing else changes.
 
 `report_to_parent` is not a direct send (calling `send_message` targeting your

@@ -1,6 +1,7 @@
 //! The Manager status record: one artifact on a project's item that holds
-//! what a replacement manager needs to carry on. Every update is a new
-//! revision of the same artifact, with the same fixed sections.
+//! the short brief a replacement manager starts from (D-94). Every update is
+//! a new revision of the same artifact, with the same three sections. Goals
+//! and decisions live in the directive ledger, never in the brief.
 
 /// Role of the artifact. The briefing lookup finds it by this, never by title.
 pub const MANAGER_STATUS_ROLE: &str = "manager-status";
@@ -9,14 +10,21 @@ pub const MANAGER_STATUS_TITLE: &str = "Manager status";
 pub const MANAGER_STATUS_KIND: &str = "manager-status";
 /// Largest document the inline publish accepts.
 pub const MANAGER_STATUS_MAX_BYTES: usize = 64 * 1024;
-/// How many of the user's latest requests the record keeps, verbatim.
-pub const MANAGER_STATUS_RECENT_REQUESTS: usize = 5;
-/// The checkpoint step added to every status nudge (IS-T2, design §4.4): one
-/// `directive_list` call per generation keeps the ledger current.
-pub const DIRECTIVE_CHECKPOINT_SENTENCE: &str = "Before publishing, call `directive_list`. Propose any decision, rule or preference David stated this session that is missing (cite his message), and mark any he replaced with `supersedes`.";
+/// The checkpoint step added to every status nudge (IS-T2, design §4.4, D-94,
+/// D-98): one `directive_list` call per generation keeps the ledger current,
+/// and nothing that belongs in the ledger is written into the brief.
+pub const DIRECTIVE_CHECKPOINT_SENTENCE: &str = "Before publishing, call `directive_list`. Propose what David stated this session that is missing, citing his message: each goal with `directive_propose` `kind: focus`, each decision with `kind: decision`, and mark any he replaced with `supersedes`. Never put goals, decisions or rules in the brief.";
 
-/// The sections, in order. Each is a level-two heading.
-pub const MANAGER_STATUS_SECTIONS: [&str; 6] = [
+/// The sections of the brief, in order (D-94). Each is a level-two heading.
+/// The Manager status and the Coordinator status use the same brief.
+pub const MANAGER_STATUS_SECTIONS: [&str; 3] = ["What I was doing", "What is next", "What I am waiting on"];
+/// The most characters one section of the brief may hold.
+pub const STATUS_BRIEF_SECTION_MAX_CHARS: usize = 1_500;
+
+/// The six sections of the status before the brief. A record in this layout
+/// is still read, and migrated at its first hand-off; the publish accepts it
+/// only until the role has published a brief.
+pub const LEGACY_MANAGER_STATUS_SECTIONS: [&str; 6] = [
     "Goals and priorities",
     "Active work items and workers",
     "Decisions",
@@ -25,17 +33,43 @@ pub const MANAGER_STATUS_SECTIONS: [&str; 6] = [
     "Recent user requests",
 ];
 
+/// Old headings that belong in the directive ledger, never in the brief.
+const LEDGER_HEADINGS: [&str; 5] = ["Goals and priorities", "Goal", "Goals", "Decisions", "Standing preferences"];
+
 const STATUS_DATE_PLACEHOLDER: &str = "<date and time>";
 const STATUS_SECTION_PLACEHOLDER: &str = "<Content from the current record>";
+
+/// Which layout a status document is written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusLayout {
+    /// The three-field brief.
+    Brief,
+    /// Anything else: the six-section Manager status, or an old free-form
+    /// Coordinator status.
+    Legacy,
+}
 
 /// Whether `role` names the status record, in any case.
 pub fn is_manager_status_role(role: &str) -> bool {
     role.trim().eq_ignore_ascii_case(MANAGER_STATUS_ROLE)
 }
 
-/// Check a status document: size, and every section heading present once, in
-/// order. Section bodies are free text; an empty section says "None".
-pub fn validate_manager_status(content: &str) -> Result<(), String> {
+fn headings(content: &str) -> Vec<&str> {
+    content.lines().filter_map(|line| line.strip_prefix("## ")).map(str::trim).collect()
+}
+
+fn has_brief_heading(content: &str) -> bool {
+    headings(content).iter().any(|heading| MANAGER_STATUS_SECTIONS.contains(heading))
+}
+
+/// The layout of a status document, from its level-two headings alone: a
+/// brief has exactly the brief's headings in order.
+pub fn status_layout(content: &str) -> StatusLayout {
+    if headings(content) == MANAGER_STATUS_SECTIONS { StatusLayout::Brief } else { StatusLayout::Legacy }
+}
+
+/// Size and the `Updated:` first line, shared by both layouts.
+fn validate_frame(content: &str) -> Result<(), String> {
     if content.trim().is_empty() {
         return Err("the status document is empty".into());
     }
@@ -63,36 +97,265 @@ pub fn validate_manager_status(content: &str) -> Result<(), String> {
             "replace the example's `Updated:` placeholder with the current date and time".into(),
         );
     }
-    let headings: Vec<&str> = content
-        .lines()
-        .filter_map(|line| line.strip_prefix("## "))
-        .map(str::trim)
-        .collect();
-    let expected = MANAGER_STATUS_SECTIONS;
-    if headings != expected {
-        let sections =
-            expected.map(|heading| format!("## {heading}\n{STATUS_SECTION_PLACEHOLDER}"));
-        let example = format!(
-            "Updated: {STATUS_DATE_PLACEHOLDER}\n\n{}",
-            sections.join("\n\n")
-        );
+    Ok(())
+}
+
+fn validate_sections(content: &str, expected: &[&str]) -> Result<(), String> {
+    let found = headings(content);
+    if found != expected {
+        let sections: Vec<String> =
+            expected.iter().map(|heading| format!("## {heading}\n{STATUS_SECTION_PLACEHOLDER}")).collect();
+        let example = format!("Updated: {STATUS_DATE_PLACEHOLDER}\n\n{}", sections.join("\n\n"));
         return Err(format!(
             "the status document needs exactly these level-two headings, in order: {}. Found: {}. Fill each section from the current record and update what changed. Write `None` only where a section is genuinely empty. Replace all placeholders before publishing.\nExample status document:\n{example}",
             expected.join(" | "),
-            if headings.is_empty() {
-                "none".to_owned()
-            } else {
-                headings.join(" | ")
-            }
+            if found.is_empty() { "none".to_owned() } else { found.join(" | ") }
         ));
     }
-    if content
-        .lines()
-        .any(|line| line.trim() == STATUS_SECTION_PLACEHOLDER)
-    {
+    if content.lines().any(|line| line.trim() == STATUS_SECTION_PLACEHOLDER) {
         return Err("replace the example's section placeholders with the current record. Write `None` only for a genuinely empty section".into());
     }
     Ok(())
+}
+
+/// The body of each level-two section, in order, as `(heading, body)`. Text
+/// before the first heading is not a section.
+pub fn status_sections(content: &str) -> Vec<(&str, String)> {
+    let mut out: Vec<(&str, String)> = Vec::new();
+    for line in content.lines() {
+        if let Some(heading) = line.strip_prefix("## ") {
+            out.push((heading.trim(), String::new()));
+        } else if let Some((_, body)) = out.last_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    for (_, body) in &mut out {
+        *body = body.trim().to_owned();
+    }
+    out
+}
+
+/// Check a brief (D-94): size, the `Updated:` line, and exactly the three
+/// brief sections in order, each at most [`STATUS_BRIEF_SECTION_MAX_CHARS`].
+/// A goals, decisions or preferences section is refused with a pointer to the
+/// directive ledger. An empty section says "None".
+pub fn validate_manager_status(content: &str) -> Result<(), String> {
+    validate_frame(content)?;
+    let found = headings(content);
+    if let Some(heading) =
+        found.iter().find(|heading| LEDGER_HEADINGS.iter().any(|ledger| ledger.eq_ignore_ascii_case(heading)))
+    {
+        return Err(format!(
+            "the brief has no `## {heading}` section: record each goal with `directive_propose` `kind: focus` and each decision with `kind: decision`, and never put rules in the brief. The brief has exactly these level-two headings, in order: {}",
+            MANAGER_STATUS_SECTIONS.join(" | ")
+        ));
+    }
+    validate_sections(content, &MANAGER_STATUS_SECTIONS)?;
+    for (heading, body) in status_sections(content) {
+        let chars = body.chars().count();
+        if chars > STATUS_BRIEF_SECTION_MAX_CHARS {
+            return Err(format!(
+                "`## {heading}` has {chars} characters; keep each section of the brief to at most {STATUS_BRIEF_SECTION_MAX_CHARS}. Mast renders the items, workers, Required Actions, queue, reports and David's recent messages for the successor, so leave them out"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check a status in the six-section layout used before the brief.
+pub fn validate_legacy_manager_status(content: &str) -> Result<(), String> {
+    validate_frame(content)?;
+    validate_sections(content, &LEGACY_MANAGER_STATUS_SECTIONS)
+}
+
+/// The publish check for the Manager status. The old six-section layout is
+/// accepted while `legacy_allowed` (the role has not yet published a brief);
+/// a brief is always accepted, and a mix of the two never is.
+pub fn validate_manager_status_publish(content: &str, legacy_allowed: bool) -> Result<StatusLayout, String> {
+    match validate_manager_status(content) {
+        Ok(()) => Ok(StatusLayout::Brief),
+        Err(_) if legacy_allowed && !has_brief_heading(content) && validate_legacy_manager_status(content).is_ok() => {
+            Ok(StatusLayout::Legacy)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The publish check for the Coordinator status. Before the brief it was free
+/// text, so while `legacy_allowed` any document without a brief heading is
+/// accepted as written; one with a brief heading must be a whole brief.
+pub fn validate_coordinator_status_publish(content: &str, legacy_allowed: bool) -> Result<StatusLayout, String> {
+    if legacy_allowed && !has_brief_heading(content) {
+        if content.trim().is_empty() || content.len() > MANAGER_STATUS_MAX_BYTES {
+            return Err("the Coordinator status must be a non-empty document of at most 64 KB".into());
+        }
+        return Ok(StatusLayout::Legacy);
+    }
+    validate_manager_status(content).map(|()| StatusLayout::Brief)
+}
+
+/// What a hand-off keeps of a status written before the brief (D-94
+/// migration): the goals, the text for the brief's waiting-on and next
+/// fields, and what was written outside the known sections.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LegacyStatus {
+    /// The `Updated:` value, when there is one.
+    pub updated: Option<String>,
+    /// Each Goals bullet (or line, for a section without bullets).
+    pub goals: Vec<String>,
+    /// Open questions, for the waiting-on field.
+    pub waiting_on: String,
+    /// Next steps (the old Coordinator status), for the what-is-next field.
+    pub next: String,
+    /// Text outside the known sections, for the what-I-was-doing field.
+    pub other: String,
+}
+
+/// Where an old section goes at its first hand-off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacySection {
+    Goals,
+    /// Decisions and Standing preferences: imported as proposals, never text.
+    Ledger,
+    WaitingOn,
+    Next,
+    /// Rendered by the hand-off packet from records.
+    Dropped,
+    Other,
+}
+
+fn legacy_section(heading: &str) -> LegacySection {
+    match heading.trim().to_ascii_lowercase().as_str() {
+        "goals and priorities" | "goals" | "goal" => LegacySection::Goals,
+        "decisions" | "standing preferences" => LegacySection::Ledger,
+        "open questions" => LegacySection::WaitingOn,
+        "next steps" => LegacySection::Next,
+        "active work items and workers"
+        | "recent user requests"
+        | "workers and what each is doing"
+        | "pending wakes and reports" => LegacySection::Dropped,
+        _ => LegacySection::Other,
+    }
+}
+
+/// Whether a section body is only a "None" placeholder.
+fn is_none(body: &str) -> bool {
+    let body = body.trim().trim_end_matches('.');
+    body.is_empty() || body.eq_ignore_ascii_case("none")
+}
+
+/// The items of a section: its bullets (`- `, `* ` or `1. `), or each
+/// non-empty line when it has none. "None" is no item.
+pub fn status_section_items(body: &str) -> Vec<String> {
+    let bullet = |line: &str| -> Option<String> {
+        let line = line.trim_start();
+        if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            return Some(rest.trim().to_owned());
+        }
+        let digits = line.chars().take_while(char::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        line[digits..].strip_prefix(". ").map(|rest| rest.trim().to_owned())
+    };
+    let bullets: Vec<String> = body.lines().filter_map(bullet).filter(|item| !is_none(item)).collect();
+    if !bullets.is_empty() {
+        return bullets;
+    }
+    body.lines().map(str::trim).filter(|line| !is_none(line)).map(str::to_owned).collect()
+}
+
+/// Read a status written before the brief. Decisions and Standing preferences
+/// are left out on purpose: the hand-off imports them as directive proposals.
+pub fn parse_legacy_status(content: &str) -> LegacyStatus {
+    let mut status = LegacyStatus {
+        updated: content
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .and_then(|line| line.strip_prefix("Updated:"))
+            .map(|rest| rest.trim().to_owned())
+            .filter(|rest| !rest.is_empty()),
+        ..LegacyStatus::default()
+    };
+    // Text before the first heading, without the Updated line and a title.
+    let preamble: Vec<&str> = content
+        .lines()
+        .take_while(|line| !line.starts_with("## "))
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("Updated:") && !line.starts_with("# "))
+        .collect();
+    let mut other = vec![preamble.join("\n")];
+    let mut waiting = Vec::new();
+    let mut next = Vec::new();
+    for (heading, body) in status_sections(content) {
+        match legacy_section(heading) {
+            LegacySection::Goals => status.goals.extend(status_section_items(&body)),
+            LegacySection::WaitingOn if !is_none(&body) => waiting.push(body),
+            LegacySection::Next if !is_none(&body) => next.push(body),
+            LegacySection::Other if !is_none(&body) => other.push(format!("{heading}: {body}")),
+            _ => {}
+        }
+    }
+    status.waiting_on = waiting.join("\n");
+    status.next = next.join("\n");
+    status.other = other.into_iter().filter(|text| !text.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
+    status
+}
+
+/// `text` within the brief's per-section limit.
+fn clip_section(text: &str) -> String {
+    let text = text.trim();
+    if is_none(text) {
+        return "None".to_owned();
+    }
+    if text.chars().count() <= STATUS_BRIEF_SECTION_MAX_CHARS {
+        return text.to_owned();
+    }
+    let mut clipped: String = text.chars().take(STATUS_BRIEF_SECTION_MAX_CHARS - 1).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// What a migrated brief says it was doing, ahead of any text the old status
+/// held outside its known sections.
+pub const MIGRATED_BRIEF_DOING: &str = "Mast moved this status to the brief at hand-off. Its goals are now focus directives and its decisions and preferences are directive proposals; see the directive list. The packet above lists the work.";
+
+/// A brief rendered from its three fields, each clipped to the section limit.
+/// It passes [`validate_manager_status`] for any input.
+pub fn render_status_brief(updated: &str, doing: &str, next: &str, waiting_on: &str) -> String {
+    let updated = updated.lines().next().unwrap_or_default().trim();
+    let updated = if updated.is_empty() { "unknown" } else { updated };
+    // A heading line inside a field would add a section.
+    let flat = |text: &str| {
+        let text: Vec<String> = text
+            .lines()
+            .map(|line| line.trim_start_matches('#').trim_start().to_owned())
+            .collect();
+        clip_section(&text.join("\n"))
+    };
+    let fields = [flat(doing), flat(next), flat(waiting_on)];
+    let body: Vec<String> = MANAGER_STATUS_SECTIONS
+        .iter()
+        .zip(fields)
+        .map(|(heading, text)| format!("## {heading}\n{text}"))
+        .collect();
+    format!("Updated: {updated}\n\n{}\n", body.join("\n\n"))
+}
+
+/// The brief a status written before the brief becomes at its first hand-off:
+/// Open questions go to waiting-on, Next steps to what-is-next, text outside
+/// the known sections to what-I-was-doing. Goals, Decisions and Standing
+/// preferences are left for the ledger; Active work items, Workers, Pending
+/// wakes and Recent user requests are dropped (the packet renders them).
+pub fn legacy_status_brief(legacy: &LegacyStatus) -> String {
+    let doing = if legacy.other.trim().is_empty() {
+        MIGRATED_BRIEF_DOING.to_owned()
+    } else {
+        format!("{MIGRATED_BRIEF_DOING}\n{}", legacy.other)
+    };
+    render_status_brief(legacy.updated.as_deref().unwrap_or_default(), &doing, &legacy.next, &legacy.waiting_on)
 }
 
 /// Recorded on a revision when the inline publish writes it: which role
@@ -107,22 +370,36 @@ pub struct ManagerStatusStamp {
     pub chat_id: String,
 }
 
+/// How to write the brief, shared by the rule and both nudges: the three
+/// sections, their limit, and what the hand-off packet already carries.
+pub const STATUS_BRIEF_SHAPE: &str = "Start with a line `Updated: <current date and time>`, then exactly these \
+level-two sections in order: What I was doing; What is next; What I am waiting on. Keep each to at most 1,500 \
+characters and write \"None\" under an empty one. Mast renders the work items, workers, Required Actions, queue, \
+worker reports and David's recent messages for your successor from its records, so leave them out.";
+
+/// Where goals and decisions go instead of the brief (D-94, D-98).
+pub const STATUS_BRIEF_LEDGER: &str = "Record each goal David sets with `directive_propose` `kind: focus` and each \
+decision with `kind: decision`; never put goals, decisions or rules in the brief.";
+
 /// The manager's standing rule for keeping the record current. One bullet:
 /// the built-in instructions prefix it with "- ".
-pub const MANAGER_STATUS_RULE: &str = "Keep the Manager status current. At the end of every turn that changed \
+pub const MANAGER_STATUS_RULE: &str = concat!(
+    "Keep the Manager status current: a short brief a successor starts from. At the end of every turn that changed \
 state (you created or dispatched a worker or item, changed a status, answered or raised a Required Action, or \
-the user stated a goal, decision or preference), call `artifact_publish` once with `role: \"manager-status\"`, \
-`title: \"Manager status\"` and the whole document as inline `content` (no `path`; you cannot write files). \
-Start with a line `Updated: <current date and time>`, then use exactly these level-two sections in order: Goals and priorities; Active work items and workers; Decisions; \
-Open questions; Standing preferences; Recent user requests (the last 5, quoted verbatim). Write \"None\" for an \
-empty section. End every Decisions and Standing preferences bullet with \"(user, <date>)\". Delete a bullet \
-the user reversed; do not keep it or append a correction. Mark a request under Recent user requests that is done \
-or superseded with \"(done <date>)\" or \"(superseded <date>)\". Rewrite the whole document each time so it \
-stands alone for a successor.";
+the user stated a goal or decision), call `artifact_publish` once with `role: \"manager-status\"`, \
+`title: \"Manager status\"` and the whole brief as inline `content` (no `path`; you cannot write files). ",
+    "Start with a line `Updated: <current date and time>`, then exactly these \
+level-two sections in order: What I was doing; What is next; What I am waiting on. Keep each to at most 1,500 \
+characters and write \"None\" under an empty one. Mast renders the work items, workers, Required Actions, queue, \
+worker reports and David's recent messages for your successor from its records, so leave them out. ",
+    "Record each goal David sets with `directive_propose` `kind: focus` and each \
+decision with `kind: decision`; never put goals, decisions or rules in the brief. ",
+    "Rewrite the whole brief each time so it stands alone."
+);
 
-/// What Mast sends when a state-changing turn ended without a new revision.
-/// It stands alone: a manager whose instructions predate the status rule can
-/// still do exactly what it asks.
+/// What Mast sends when a Manager should publish its status now. It stands
+/// alone: a manager whose instructions predate the brief can still do exactly
+/// what it asks.
 pub fn manager_status_nudge_text(baseline_revision: u32) -> String {
     let basis = if baseline_revision == 0 {
         "no revision exists yet".to_owned()
@@ -131,14 +408,10 @@ pub fn manager_status_nudge_text(baseline_revision: u32) -> String {
     };
     format!(
         "{} for the Manager status record]\nYour last turn changed state but did not publish a new Manager status ({basis}). \
-Publish it now with `artifact_publish`: `role: \"manager-status\"`, `title: \"Manager status\"`, the whole document as inline `content` (no `path`), a one-line `note` and an `idempotencyKey`. \
-Start the document with a line `Updated: <current date and time>`, then exactly these level-two sections in order: {sections}. \
-Put the last {recent} user requests word for word under the last one, and write \"None\" under an empty section. \
-End every Decisions and Standing preferences bullet with \"(user, <date>)\", delete a bullet the user reversed, and mark a done or superseded request \"(done <date>)\" or \"(superseded <date>)\". {checkpoint} Then stop; do not do other work in this turn.",
+Publish the brief now with `artifact_publish`: `role: \"manager-status\"`, `title: \"Manager status\"`, the whole brief as inline `content` (no `path`), a one-line `note` and an `idempotencyKey`. \
+{STATUS_BRIEF_SHAPE} {STATUS_BRIEF_LEDGER} {checkpoint} Then stop; do not do other work in this turn.",
         crate::SYSTEM_MESSAGE_PREFIX,
         checkpoint = DIRECTIVE_CHECKPOINT_SENTENCE,
-        sections = MANAGER_STATUS_SECTIONS.join("; "),
-        recent = MANAGER_STATUS_RECENT_REQUESTS,
     )
 }
 
@@ -155,14 +428,25 @@ mod tests {
         format!("Updated: 2026-11-18 09:00\n\n{sections}")
     }
 
-    #[test]
-    fn a_complete_document_validates() {
-        assert_eq!(validate_manager_status(&document()), Ok(()));
+    fn legacy_document() -> String {
+        let sections = LEGACY_MANAGER_STATUS_SECTIONS
+            .iter()
+            .map(|s| format!("## {s}\nNone\n"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("Updated: 2026-11-18 09:00\n\n{sections}")
     }
 
     #[test]
-    fn missing_reordered_or_extra_sections_are_refused() {
-        let missing = document().replace("## Decisions\nNone\n", "");
+    fn manager_status_brief_validates() {
+        assert_eq!(validate_manager_status(&document()), Ok(()));
+        assert_eq!(status_layout(&document()), StatusLayout::Brief);
+        assert_eq!(validate_manager_status_publish(&document(), false), Ok(StatusLayout::Brief));
+    }
+
+    #[test]
+    fn manager_status_missing_reordered_or_extra_sections_are_refused() {
+        let missing = document().replace("## What is next\nNone\n", "");
         assert!(validate_manager_status(&missing).unwrap_err().contains("Found:"));
         let extra = format!("{}\n## Notes\nx\n", document());
         assert!(validate_manager_status(&extra).is_err());
@@ -176,7 +460,27 @@ mod tests {
     }
 
     #[test]
-    fn the_document_must_carry_an_updated_line_first() {
+    fn manager_status_brief_with_a_decisions_section_is_refused() {
+        for heading in ["Decisions", "Goals and priorities", "Standing preferences", "goal"] {
+            let mixed = format!("{}\n## {heading}\n- Use option A (user, 2026-11-29)\n", document());
+            let error = validate_manager_status(&mixed).unwrap_err();
+            assert!(error.contains("`kind: focus`") && error.contains("`kind: decision`"), "{error}");
+            // The legacy window never admits a brief with a ledger section.
+            assert!(validate_manager_status_publish(&mixed, true).is_err(), "{heading}");
+        }
+    }
+
+    #[test]
+    fn manager_status_sections_are_capped_at_1500_characters() {
+        let full = document().replacen("None", &"x".repeat(STATUS_BRIEF_SECTION_MAX_CHARS), 1);
+        assert_eq!(validate_manager_status(&full), Ok(()));
+        let over = document().replacen("None", &"é".repeat(STATUS_BRIEF_SECTION_MAX_CHARS + 1), 1);
+        let error = validate_manager_status(&over).unwrap_err();
+        assert!(error.contains("What I was doing") && error.contains("1500"), "{error}");
+    }
+
+    #[test]
+    fn manager_status_must_carry_an_updated_line_first() {
         let plain = document().replacen("Updated: 2026-11-18 09:00\n\n", "", 1);
         let error = validate_manager_status(&plain).unwrap_err();
         assert!(error.contains("for example `Updated: 2026-11-29 09:30 UTC`"));
@@ -185,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn literal_manager_status_example_placeholders_are_refused() {
+    fn manager_status_literal_example_placeholders_are_refused() {
         let good = document();
         let placeholder_date =
             good.replacen("Updated: 2026-11-18 09:00", "Updated: <date and time>", 1);
@@ -209,19 +513,88 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_document_is_refused() {
+    fn manager_status_oversized_document_is_refused() {
         let big = format!("{}{}", document(), "x".repeat(MANAGER_STATUS_MAX_BYTES));
         assert!(validate_manager_status(&big).unwrap_err().contains("KB"));
     }
 
     #[test]
-    fn the_role_matches_in_any_case_and_the_rule_names_every_section() {
+    fn manager_status_publish_accepts_the_old_layout_only_until_a_brief() {
+        let legacy = legacy_document();
+        assert_eq!(validate_legacy_manager_status(&legacy), Ok(()));
+        assert_eq!(status_layout(&legacy), StatusLayout::Legacy);
+        assert_eq!(validate_manager_status_publish(&legacy, true), Ok(StatusLayout::Legacy));
+        assert!(validate_manager_status_publish(&legacy, false).unwrap_err().contains("`kind: focus`"));
+        // A broken old layout is refused even inside the window.
+        let broken = legacy.replace("## Open questions\nNone\n", "");
+        assert!(validate_manager_status_publish(&broken, true).is_err());
+    }
+
+    #[test]
+    fn coordinator_status_publish_accepts_free_text_only_until_a_brief() {
+        let free = "## Goal\nShip it\n\n## Decisions\n- cap 3 (user, 11-20)\n";
+        assert_eq!(validate_coordinator_status_publish(free, true), Ok(StatusLayout::Legacy));
+        assert!(validate_coordinator_status_publish(free, false).is_err());
+        assert!(validate_coordinator_status_publish(" ", true).is_err());
+        assert_eq!(validate_coordinator_status_publish(&document(), false), Ok(StatusLayout::Brief));
+        assert_eq!(validate_coordinator_status_publish(&document(), true), Ok(StatusLayout::Brief));
+        // Once it uses a brief heading, it must be a whole brief.
+        let half = "Updated: now\n\n## What I was doing\nx\n\n## Decisions\n- y\n";
+        assert!(validate_coordinator_status_publish(half, true).is_err());
+    }
+
+    #[test]
+    fn manager_status_role_matches_in_any_case_and_the_rule_names_every_section() {
         assert!(is_manager_status_role(" Manager-Status "));
         assert!(!is_manager_status_role("plan"));
         for section in MANAGER_STATUS_SECTIONS {
             assert!(MANAGER_STATUS_RULE.contains(section), "{section}");
         }
         assert!(!MANAGER_STATUS_RULE.starts_with('-'));
+    }
+
+    #[test]
+    fn manager_status_rule_sends_goals_and_decisions_to_the_ledger() {
+        assert!(MANAGER_STATUS_RULE.contains(STATUS_BRIEF_SHAPE));
+        assert!(MANAGER_STATUS_RULE.contains(STATUS_BRIEF_LEDGER));
+        assert!(MANAGER_STATUS_RULE.contains("1,500"));
+        for text in [MANAGER_STATUS_RULE, DIRECTIVE_CHECKPOINT_SENTENCE] {
+            assert!(text.contains("`kind: focus`") && text.contains("`kind: decision`"), "{text}");
+            assert!(text.contains("never put goals, decisions or rules in the brief")
+                || text.contains("Never put goals, decisions or rules in the brief"));
+            assert!(!text.contains("(user, <date>)") && !text.contains("Recent user requests"));
+        }
+    }
+
+    #[test]
+    fn manager_status_parses_an_old_layout_for_migration() {
+        let old = "Updated: 2026-11-29 10:00\n\n\
+## Goals and priorities\n- Ship v0.3.0\n- Keep the laptop cool\n\n\
+## Active work items and workers\n- W5-T11 with worker abc\n\n\
+## Decisions\n- Use option A (user, 11-20)\n\n\
+## Open questions\n- Which slot for the soak?\n\n\
+## Standing preferences\n- Haiku 5.5 for small tasks\n\n\
+## Recent user requests\n1. \"24 follow up\"\n";
+        let legacy = parse_legacy_status(old);
+        assert_eq!(legacy.updated.as_deref(), Some("2026-11-29 10:00"));
+        assert_eq!(legacy.goals, vec!["Ship v0.3.0", "Keep the laptop cool"]);
+        assert_eq!(legacy.waiting_on, "- Which slot for the soak?");
+        assert!(legacy.other.is_empty() && legacy.next.is_empty());
+        let brief = legacy_status_brief(&legacy);
+        assert_eq!(validate_manager_status(&brief), Ok(()), "{brief}");
+        for absent in ["option A", "Haiku", "W5-T11", "24 follow up", "Ship v0.3.0"] {
+            assert!(!brief.contains(absent), "{absent} in {brief}");
+        }
+        let waiting = status_sections(&brief).into_iter().find(|(h, _)| *h == "What I am waiting on").unwrap();
+        assert_eq!(waiting.1, "- Which slot for the soak?");
+    }
+
+    #[test]
+    fn manager_status_render_keeps_any_input_valid() {
+        let long = "## Decisions\n".to_owned() + &"y".repeat(5_000);
+        let brief = render_status_brief("", &long, "", "None");
+        assert_eq!(validate_manager_status(&brief), Ok(()), "{brief}");
+        assert!(brief.starts_with("Updated: unknown"));
     }
 
     #[test]
@@ -241,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn the_nudge_is_a_system_message_naming_the_revision() {
+    fn manager_status_nudge_is_a_system_message_asking_for_the_brief() {
         assert!(manager_status_nudge_text(3).starts_with(crate::SYSTEM_MESSAGE_PREFIX));
         assert!(manager_status_nudge_text(3).contains("revision is 3"));
         assert!(manager_status_nudge_text(3).contains(DIRECTIVE_CHECKPOINT_SENTENCE));
@@ -252,29 +625,7 @@ mod tests {
             assert!(text.contains(section), "{section}");
         }
         assert!(text.contains("Updated:") && text.contains("inline `content`"));
-        assert!(text.contains("(user, <date>)") && text.contains("(superseded <date>)"));
-    }
-
-    #[test]
-    fn the_rule_dates_decisions_deletes_reversals_and_marks_requests() {
-        assert!(MANAGER_STATUS_RULE.contains("\"(user, <date>)\""));
-        assert!(MANAGER_STATUS_RULE.contains("Delete a bullet the user reversed"));
-        assert!(MANAGER_STATUS_RULE.contains("\"(done <date>)\""));
-        assert!(MANAGER_STATUS_RULE.contains("\"(superseded <date>)\""));
-    }
-
-    #[test]
-    fn markers_and_dates_do_not_change_what_the_validator_accepts() {
-        let marked = document()
-            .replace(
-                "## Decisions\nNone\n",
-                "## Decisions\n- Use option A (user, 2026-11-29)\n",
-            )
-            .replace(
-                "## Recent user requests\nNone\n",
-                "## Recent user requests\n- \"start a worker\" (done 2026-11-29)\n",
-            );
-        assert_ne!(marked, document());
-        assert_eq!(validate_manager_status(&marked), Ok(()));
+        assert!(text.contains(STATUS_BRIEF_LEDGER) && text.contains("1,500"));
+        assert!(!text.contains("(user, <date>)") && !text.contains("Decisions"));
     }
 }
