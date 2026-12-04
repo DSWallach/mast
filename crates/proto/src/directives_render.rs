@@ -88,7 +88,8 @@ pub fn is_retired_in_force(view: &DirectiveView) -> bool {
 /// The keys of one project's directive set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectiveKeys {
-    /// Hash over the active entries and `retired_set_hash`.
+    /// Hash over the active entries (with the lapse time of an override) and
+    /// `retired_set_hash`.
     pub delivery_key: String,
     /// Hash over the sorted ids of the retired set, uncapped.
     pub retired_set_hash: String,
@@ -106,7 +107,14 @@ fn project_views<'a>(
 pub fn directive_keys(views: &[DirectiveView], project_item_id: Option<&str>) -> DirectiveKeys {
     let mut active: Vec<String> = project_views(views, project_item_id)
         .filter(|v| takes_full_effect(v))
-        .map(|v| format!("{}:{}\n", v.id, text_hash(&v.text)))
+        .map(|v| match (&v.weight, &v.expires_when) {
+            // An override's line shows its lapse, so a Renew must change the
+            // key and refresh running chats.
+            (DirectiveWeight::Override, Some(DirectiveExpiry::At { at })) => {
+                format!("{}:{}:{at}\n", v.id, text_hash(&v.text))
+            }
+            _ => format!("{}:{}\n", v.id, text_hash(&v.text)),
+        })
         .collect();
     active.sort();
     let retired: BTreeSet<&str> = project_views(views, project_item_id)
@@ -311,9 +319,9 @@ fn lapse_phrase(view: &DirectiveView) -> String {
 
 /// An override's line: the entry, the instruction it overrides and when it
 /// lapses. Only an override at [`DirectiveWeight::Override`] outranks the
-/// instruction; when two name the same instruction, the newest does
-/// ([`override_for_instruction`]).
-fn override_line(view: &DirectiveView, views: &[DirectiveView], options: &BlockOptions<'_>) -> String {
+/// instruction; when two of this project's set name the same instruction,
+/// the newest does ([`override_for_instruction`]).
+fn override_line(view: &DirectiveView, project_overrides: &[DirectiveView], options: &BlockOptions<'_>) -> String {
     let entry = entry_line(view);
     let target = match &view.overrides {
         Some(DirectiveOverrides::Instruction { instruction_id }) => {
@@ -332,7 +340,7 @@ fn override_line(view: &DirectiveView, views: &[DirectiveView], options: &BlockO
     }
     let mut note = String::new();
     if let Some(DirectiveOverrides::Instruction { instruction_id }) = &view.overrides
-        && let Some(winner) = override_for_instruction(views, instruction_id)
+        && let Some(winner) = override_for_instruction(project_overrides, instruction_id)
         && winner.id != view.id
     {
         note = format!("; {} is newer and takes precedence for it", winner.label);
@@ -379,9 +387,16 @@ pub fn render_directive_block(
         return None;
     }
 
+    // Only this project's overrides compete for an instruction: an override
+    // from another project naming the same instruction is not in this block.
+    let project_overrides: Vec<DirectiveView> = in_set
+        .iter()
+        .filter(|v| v.weight == DirectiveWeight::Override)
+        .map(|v| (*v).clone())
+        .collect();
     let line_of = |view: &DirectiveView| {
         if view.kind == DirectiveKind::Override {
-            override_line(view, views, options)
+            override_line(view, &project_overrides, options)
         } else {
             entry_line(view)
         }

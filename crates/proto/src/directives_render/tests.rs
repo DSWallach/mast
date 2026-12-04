@@ -496,3 +496,38 @@ fn the_oldest_decisions_collapse_and_overrides_and_focus_are_never_cut() {
         assert!(block.text.contains(&format!("focus {n:02}\n")), "focus {n} missing");
     }
 }
+
+#[test]
+fn an_override_from_another_project_on_the_same_instruction_is_not_noted() {
+    let mut records = every_kind_records();
+    let mut other = v2("o-b", 9, DirectiveKind::Override, "Run builds on slot e today.");
+    other.scope = DirectiveScope::work_item("w-b");
+    other.project_item_id = Some("proj-b".into());
+    records.push(approve_v2(other, T0 + 2 * HOUR));
+    let views = resolve(&records, T0 + 3 * HOUR);
+
+    let text = render_directive_block(&views, Some("proj-a"), &options()).unwrap().text;
+    assert!(!text.contains("D-9"), "{text}");
+    assert!(!text.contains("is newer and takes precedence"), "{text}");
+    assert!(text.contains("today. (overrides instruction ins-1 until 2023-11-15 23:13 UTC)"), "{text}");
+
+    // In proj-b's own block the newer override does win.
+    let text = render_directive_block(&views, Some("proj-b"), &options()).unwrap().text;
+    assert!(text.contains("; D-9 is newer and takes precedence for it)"), "{text}");
+}
+
+#[test]
+fn renewing_an_approved_override_changes_the_delivery_key() {
+    let records = every_kind_records();
+    let before = directive_keys(&resolve(&records, T0 + 2 * HOUR), None);
+    let mut renewed = records.clone();
+    let lapse = T0 + 48 * HOUR;
+    renewed[2].expires_when = Some(DirectiveExpiry::At { at: lapse });
+    let after = directive_keys(&resolve(&renewed, T0 + 2 * HOUR), None);
+    assert_ne!(before.delivery_key, after.delivery_key, "a Renew must refresh running chats");
+
+    // A decision's lapse is not shown, so moving it leaves the key alone.
+    let mut moved = records;
+    moved[3].expires_when = Some(DirectiveExpiry::At { at: lapse });
+    assert_eq!(before.delivery_key, directive_keys(&resolve(&moved, T0 + 2 * HOUR), None).delivery_key);
+}

@@ -795,6 +795,32 @@ mod enforcement {
     }
 
     #[test]
+    fn renewing_an_approved_override_refreshes_running_chats() {
+        let mut doc = doc_with_spaces("dev-a");
+        let work = started(&mut doc);
+        let target = DirectiveOverrides::Text { scope: DirectiveScope::space_root(), quote: "No builds on the laptop".into() };
+        let id = directive_id(apply(
+            &mut doc,
+            propose_kind("o1", DirectiveKind::Override, DirectiveScope::space_root(), Some(target)),
+        ));
+        let before = view(&doc, &id);
+        assert_eq!(before.weight, DirectiveWeight::Override);
+        assert!(matches!(before.expires_when, Some(DirectiveExpiry::At { .. })));
+        let rev = revision(&mut doc, "r1", &work, None, true);
+        select(&mut doc, "s1", "c1", &rev);
+        assert_eq!(doc.directive_refresh("c1", NOW, false), DirectiveRefresh::NotNeeded);
+
+        user_at(&mut doc, review("renew", vec![decide(&id, DirectiveDecisionAction::Renew)], None), NOW + HOUR).unwrap();
+        assert_ne!(view_at(&doc, &id, NOW + HOUR).expires_when, before.expires_when);
+        let DirectiveRefresh::Needed { from_delivery_key, to_delivery_key, .. } =
+            doc.directive_refresh("c1", NOW + HOUR, false)
+        else {
+            panic!("the override's new lapse must reach running chats");
+        };
+        assert_ne!(from_delivery_key, to_delivery_key);
+    }
+
+    #[test]
     fn a_chat_on_a_version_1_revision_is_refreshed_once_the_project_has_directives() {
         let mut doc = doc_with_spaces("dev-a");
         let work = started(&mut doc);
@@ -1273,7 +1299,7 @@ fn directive_cache_resolves_once_per_change() {
     // Repeated reads resolve once.
     let first = doc.directive_views(SPACE, NOW);
     let base = doc.directive_resolve_count();
-    for at in [NOW, NOW + 1, NOW + HOUR_MS] {
+    for at in [NOW, NOW + 1, NOW + HOUR] {
         assert_eq!(doc.directive_views(SPACE, at), fresh_views(&doc, at));
     }
     assert_eq!(doc.directive_views(SPACE, NOW), first);
@@ -1308,7 +1334,7 @@ fn directive_cache_resolves_once_per_change() {
 
     // Crossing a lapse instant resolves again, and the result is current.
     let base = doc.directive_resolve_count();
-    let later = NOW + 8 * 24 * HOUR_MS;
+    let later = NOW + 8 * 24 * HOUR;
     assert_eq!(doc.directive_views(SPACE, later), fresh_views(&doc, later));
     assert_eq!(doc.directive_resolve_count(), base + 1);
     assert_eq!(doc.directive_views(SPACE, later + 1), fresh_views(&doc, later + 1));
@@ -1348,4 +1374,3 @@ fn directive_cache_drops_a_resolve_that_raced_a_write() {
     assert_eq!(doc.directive_views(SPACE, NOW).len(), 2);
 }
 
-const HOUR_MS: i64 = 60 * 60 * 1000;
