@@ -1213,7 +1213,9 @@ impl ScheduledTasksPage {
                     })),
             );
             if open {
-                body = body.child(self.render_editor(theme, cx));
+                body = body
+                    .child(self.render_editor(theme, cx))
+                    .children(crate::components::explainer(&crate::guided_help::SCHEDULED_EACH_RUN, theme, cx));
             }
             if let Some(result) = self.render_last_result(&task_id, theme, cx) {
                 body = body.child(result);

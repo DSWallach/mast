@@ -1744,11 +1744,11 @@ impl Render for ScheduledTasksPage {
                     )),
             );
         }
-        // Guided only (mockup slot); T13 may revise the wording.
+        // Guided only (mockup slot).
         content = content.children(crate::components::help_card(
             "scheduled",
             "Scheduled tasks",
-            "A task starts an agent chat on its schedule, on the device above, while Mast's engine runs there. A background task publishes its results to its work item; an interactive one opens a chat that waits for you. Pause keeps the definition and its history without running it.",
+            crate::guided_help::SCHEDULED_CARD,
             &theme,
             cx,
         ));
@@ -1908,11 +1908,21 @@ impl Render for ScheduledTasksPage {
                     ),
             );
         }
+        // The Guided What / How / Use strip stays under the scrolling list.
         let list = div()
-            .id("scheduled-tasks-page")
             .size_full()
-            .overflow_y_scroll()
-            .child(content)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("scheduled-tasks-page")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(content),
+            )
+            .children(crate::components::learn_strip(&crate::guided_help::SCHEDULED, &theme, cx))
             .into_any_element();
         self.layout(list, &theme, cx)
     }

@@ -1199,7 +1199,7 @@ impl Render for Walkthrough {
                 Some(theme.warning),
             ));
         let pane_header = self.pane_header(&theme, cx);
-        let sections = self.review_sections(&drafts, &theme);
+        let sections = self.review_sections(&drafts, &theme, cx);
         let pane_body = div()
             .id("review-pane-body")
             .flex_1()
@@ -1212,7 +1212,7 @@ impl Render for Walkthrough {
             .children(crate::components::help_card(
                 "review-walkthrough",
                 "Walkthrough",
-                "Follow each step to understand the change, then mark it reviewed.",
+                crate::guided_help::WALKTHROUGH_CARD,
                 &theme,
                 cx,
             ))
@@ -1274,7 +1274,11 @@ impl Render for Walkthrough {
             .text_color(theme.text)
             // No fill: the host paints the page background; the pane paints
             // its own fill (D-70).
-            .child(layout)
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().w_full().child(layout))
+            // The Guided What / How / Use strip runs under the diff and pane.
+            .children(crate::components::learn_strip(&crate::guided_help::REVIEW, &theme, cx))
     }
 }
 

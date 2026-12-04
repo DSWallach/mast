@@ -291,7 +291,8 @@ learn_strip!(
     "The device at the top must be awake and running Mast's engine when a task is due. A run is an ordinary chat \
      under the task's work item; failures (provider cap, exit code) show in the row and in Runs, and a failed run can \
      be replied to like any chat.",
-    "**New task** opens the definition on the right. **Archive runs** clears old background runs."
+    "**New task** opens the definition on the right. **Archive runs** clears old background runs; **Import from \
+     Claude** brings in schedules Claude Code already has."
 );
 
 // ---- 08 Review ----

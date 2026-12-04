@@ -173,7 +173,7 @@ impl Walkthrough {
     }
 
     /// Agent review, Checks and Your review, under the walkthrough.
-    pub(super) fn review_sections(&self, drafts: &[ReviewDraft], theme: &Theme) -> Vec<AnyElement> {
+    pub(super) fn review_sections(&self, drafts: &[ReviewDraft], theme: &Theme, cx: &gpui::App) -> Vec<AnyElement> {
         let words = theme.ui_style.behavior.detail_columns;
         let empty = |selector: &'static str, text: &'static str| {
             div()
@@ -197,6 +197,9 @@ impl Walkthrough {
             // Data gap: the engine doesn't send the cross-family reviewer's
             // verdict or findings to this page.
             header("Agent review", None),
+        ];
+        sections.extend(crate::components::explainer(&crate::guided_help::REVIEW_AGENT, theme, cx));
+        sections.extend([
             empty("review-agent-empty", "No agent review is shown here yet."),
             // Data gap: no CI or build check results reach the review page.
             header("Checks", None),
@@ -205,7 +208,7 @@ impl Walkthrough {
                 "Your review",
                 Some(count_label(drafts.len(), "draft", "drafts", words)),
             ),
-        ];
+        ]);
         if drafts.is_empty() {
             sections.push(empty(
                 "review-drafts-empty",
