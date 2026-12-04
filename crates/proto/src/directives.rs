@@ -3,21 +3,29 @@
 //! their `WorkOutlineMutate` operations, and the pure resolver every reader
 //! shares.
 //!
-//! A directive is one rule, decision or preference the user stated, stored once
-//! with an identity, a source and a status. Rows hold facts only; the status
-//! is derived at read time by [`resolve_directives`] so devices converge
-//! without a background writer:
+//! A directive is one focus, task, override or decision, stored once with an
+//! identity, a source and a status (legacy rows also hold `rule` and
+//! `preference`). Rows hold facts only; the status is derived at read time by
+//! [`resolve_directives`] so devices converge without a background writer.
+//!
+//! Rows written with [`LEDGER_VERSION_2`] (D-87 to D-99, D-106):
 //!
 //! - an approval (user only) wins over any rejection, so a concurrent approve
 //!   and reject reads as approved on every device;
-//! - a verified `userMessage` source is in force at once (provisional) and
-//!   reads as confirmed [`limits::AUTO_CONFIRM_MS`] after creation;
-//! - any other unreviewed proposal is never in force and reads as rejected
-//!   (unreviewed) [`limits::UNREVIEWED_EXPIRY_MS`] after creation;
-//! - `supersedes` links of an in-force directive retire their targets, and
-//!   only the source's rejection withdraws them;
-//! - `expiresWhen` (`itemCompleted`, `at`) and an explicit expiry retire the
-//!   directive itself.
+//! - a verified `userMessage` source is approved at creation (no provisional
+//!   window) and stays undoable until the user looks at it (`seen`);
+//! - any other row (agent, import, failed citation) is in force unapproved,
+//!   at the lowest [`DirectiveWeight`]; an unapproved override has no effect;
+//! - `supersedes` links act only once their source is approved, and only the
+//!   source's rejection withdraws them;
+//! - the lapse is stored as data in `expiresWhen` (see [`default_lapse`]):
+//!   `itemCompleted` for an item-scoped row, else `at`.
+//!
+//! Older rows ([`DirectiveRecord::ledger_version`] below 2) keep the first
+//! model: a verified user source is provisional for
+//! [`limits::AUTO_CONFIRM_MS`], and any other unreviewed proposal is never in
+//! force and reads as rejected (unreviewed) after
+//! [`limits::UNREVIEWED_EXPIRY_MS`]. The ledger migration rewrites them.
 //!
 //! Model and rules: `docs/internal/directives.md`. All enums are lenient.
 
@@ -54,7 +62,19 @@ pub mod limits {
     pub const AUTO_CONFIRM_MS: i64 = 24 * 60 * 60 * 1000;
     /// An unreviewed agent proposal reads as rejected after 7 days.
     pub const UNREVIEWED_EXPIRY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+    /// Ledger v2: a directive not tied to a work item lapses this long after
+    /// approval (or creation); Renew extends it by the same (D-99).
+    pub const LAPSE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+    /// Ledger v2: an approved override lapses this long after approval unless
+    /// the user sets another time; Renew extends it by the same (D-106).
+    pub const OVERRIDE_LAPSE_MS: i64 = 24 * 60 * 60 * 1000;
+    /// Quoted instruction text an override names.
+    pub const MAX_OVERRIDE_QUOTE_CHARS: usize = 400;
 }
+
+/// The `ledgerVersion` of rows written under the focus/task/override/decision
+/// model. Older rows carry none (read as 1).
+pub const LEDGER_VERSION_2: u32 = 2;
 
 /// Registry id roles for [`crate::work_outline::derive_id`].
 pub mod roles {
@@ -84,15 +104,23 @@ pub const CARD_FACT_CHANGED: &str = "Changed";
 pub const CARD_FACT_AGENT_PROPOSALS: &str = "Agent proposals";
 
 /// Lenient: an unknown kind reads as `unknown` (mutators reject it).
+/// `rule` and `preference` are legacy: readable, no longer proposable (D-98).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DirectiveKind {
-    /// How to work.
-    #[default]
-    Rule,
+    /// The immediate focus for work.
+    Focus,
+    /// An ongoing task.
+    Task,
+    /// A temporary override of one instruction (names it in `overrides` and
+    /// lapses; S-4).
+    Override,
     /// What was chosen.
+    #[default]
     Decision,
-    /// Taste or default.
+    /// Legacy: how to work.
+    Rule,
+    /// Legacy: taste or default.
     Preference,
     #[doc(hidden)]
     #[serde(other)]
@@ -102,12 +130,117 @@ pub enum DirectiveKind {
 impl DirectiveKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Rule => "rule",
+            Self::Focus => "focus",
+            Self::Task => "task",
+            Self::Override => "override",
             Self::Decision => "decision",
+            Self::Rule => "rule",
             Self::Preference => "preference",
             Self::Unknown => "unknown",
         }
     }
+
+    /// The kinds a new directive may have.
+    pub const PROPOSABLE: [DirectiveKind; 4] = [Self::Focus, Self::Task, Self::Override, Self::Decision];
+
+    /// Parse a proposable kind's wire name.
+    pub fn parse_proposable(value: &str) -> Option<Self> {
+        Self::PROPOSABLE.into_iter().find(|kind| kind.as_str() == value)
+    }
+
+    pub fn is_proposable(self) -> bool {
+        Self::PROPOSABLE.contains(&self)
+    }
+
+    /// `rule` and `preference`: stored by the first ledger model only.
+    pub fn is_legacy(self) -> bool {
+        matches!(self, Self::Rule | Self::Preference)
+    }
+}
+
+/// What an `override` directive overrides: one instruction by id, or a scope
+/// plus the quoted instruction text. Lenient: unknown reads as `unknown`
+/// (mutators reject it; the resolver gives such an override no effect).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum DirectiveOverrides {
+    Instruction {
+        instruction_id: String,
+    },
+    Text {
+        #[serde(default)]
+        scope: DirectiveScope,
+        #[serde(default)]
+        quote: String,
+    },
+    #[doc(hidden)]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Where an in-force directive sits on the precedence ladder (D-88, D-96,
+/// S-4), lowest first: approved override > instructions > approved
+/// focus/task/decision > unapproved. `Instruction` is the rung instructions
+/// sit on; a directive never has it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectiveWeight {
+    /// Out of force (rejected, superseded, lapsed, or a legacy proposal).
+    #[default]
+    None,
+    /// An unapproved override: shown, no effect until approved.
+    Inert,
+    /// In force unapproved: never displaces an instruction.
+    Unapproved,
+    /// Approved focus, task or decision (and legacy in-force rows).
+    Approved,
+    /// The instruction rung.
+    Instruction,
+    /// An approved override that names its target and carries an `at`
+    /// lapse: outranks the instruction it names.
+    Override,
+}
+
+impl DirectiveWeight {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Inert => "inert",
+            Self::Unapproved => "unapproved",
+            Self::Approved => "approved",
+            Self::Instruction => "instruction",
+            Self::Override => "override",
+        }
+    }
+
+    /// Whether it outranks instructions.
+    pub fn outranks_instructions(self) -> bool {
+        self > Self::Instruction
+    }
+}
+
+/// The lapse a ledger-v2 directive gets when it is created (`approved` false)
+/// or approved at `at` (D-99, D-106): an item-scoped row lapses when the item
+/// completes; an approved override `OVERRIDE_LAPSE_MS` after approval; any
+/// other `LAPSE_MS` after approval or creation.
+pub fn default_lapse(kind: DirectiveKind, scope: &DirectiveScope, approved: bool, at: i64) -> DirectiveExpiry {
+    if kind == DirectiveKind::Override {
+        let window = if approved { limits::OVERRIDE_LAPSE_MS } else { limits::LAPSE_MS };
+        return DirectiveExpiry::At { at: at.saturating_add(window) };
+    }
+    match (&scope.scope, &scope.work_item_id) {
+        (DirectiveScopeKind::WorkItem, Some(item)) => {
+            DirectiveExpiry::ItemCompleted { work_item_id: item.clone() }
+        }
+        _ => DirectiveExpiry::At { at: at.saturating_add(limits::LAPSE_MS) },
+    }
+}
+
+/// Renew: the `at` lapse moved one window later (D-99; an override by
+/// `OVERRIDE_LAPSE_MS`).
+pub fn renewed_lapse(kind: DirectiveKind, current_at: i64) -> i64 {
+    let window = if kind == DirectiveKind::Override { limits::OVERRIDE_LAPSE_MS } else { limits::LAPSE_MS };
+    current_at.saturating_add(window)
 }
 
 /// Lenient: unknown (or missing) reads as `unknown`, which applies nowhere;
@@ -473,9 +606,29 @@ pub struct DirectiveRecord {
     pub rejection: Option<DirectiveMark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expiry: Option<DirectiveMark>,
+    /// [`LEDGER_VERSION_2`] for rows written under the current model; 0 or
+    /// 1 for the first model.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ledger_version: u32,
+    /// What an `override` overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overrides: Option<DirectiveOverrides>,
+    /// The user looked at the row (ledger v2): a user-cited directive is no
+    /// longer undoable. ONE last-writer-wins field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<DirectiveMark>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl DirectiveRecord {
+    /// Written under the focus/task/override/decision model.
+    pub fn is_v2(&self) -> bool {
+        self.ledger_version >= LEDGER_VERSION_2
+    }
+
     /// The links in effect: the approval's when it set them, else the
     /// proposed ones.
     pub fn effective_supersedes(&self) -> &[String] {
@@ -522,9 +675,30 @@ pub struct DirectiveView {
     pub source: DirectiveSource,
     #[serde(default)]
     pub status: DirectiveStatus,
-    /// In force pending the user's confirmation (verified user source only).
+    /// Legacy rows only: in force pending the user's confirmation (verified
+    /// user source).
     #[serde(default)]
     pub provisional: bool,
+    /// Approved: by the approval register, or (ledger v2) by a verified
+    /// `userMessage` source at creation.
+    #[serde(default)]
+    pub approved: bool,
+    /// Where the row sits on the precedence ladder now.
+    #[serde(default)]
+    pub weight: DirectiveWeight,
+    /// Ledger v2: a user-cited row the user has not looked at; Undo
+    /// (`reject`) still takes it back and restores what it replaced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undoable: bool,
+    /// What an `override` overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overrides: Option<DirectiveOverrides>,
+    /// Older in-force directives with the same topic and scope that this
+    /// approved one may replace: offered on the card, never applied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offered_supersedes: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ledger_version: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supersedes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -550,8 +724,32 @@ pub struct DirectiveView {
 }
 
 impl DirectiveView {
+    /// In force at any weight (an unapproved override is shown, but see
+    /// [`Self::has_effect`]).
     pub fn in_force(&self) -> bool {
         self.status == DirectiveStatus::Active
+    }
+
+    /// In force and able to steer work: everything in force except an
+    /// unapproved override.
+    pub fn has_effect(&self) -> bool {
+        self.weight > DirectiveWeight::Inert
+    }
+
+    /// Waiting for the user's review: a legacy proposal or provisional row,
+    /// or a ledger-v2 row in force unapproved.
+    pub fn awaits_review(&self) -> bool {
+        match self.status {
+            DirectiveStatus::Proposed => true,
+            DirectiveStatus::Active => self.provisional || self.unapproved(),
+            _ => false,
+        }
+    }
+
+    /// Ledger v2: in force without the user's approval (low weight). Legacy
+    /// rows are never "unapproved": they are proposed or provisional.
+    pub fn unapproved(&self) -> bool {
+        self.ledger_version >= LEDGER_VERSION_2 && self.status == DirectiveStatus::Active && !self.approved
     }
 
     /// The `(state, text hash)` this directive contributes to a set
@@ -559,6 +757,7 @@ impl DirectiveView {
     pub fn entry_state(&self) -> Option<DirectiveEntryState> {
         match self.status {
             DirectiveStatus::Active if self.provisional => Some(DirectiveEntryState::Provisional),
+            DirectiveStatus::Active if self.unapproved() => Some(DirectiveEntryState::Unapproved),
             DirectiveStatus::Active => Some(DirectiveEntryState::InForce),
             DirectiveStatus::Proposed => Some(DirectiveEntryState::Proposed),
             _ => None,
@@ -716,6 +915,8 @@ pub fn contains_excerpt(text: &str, excerpt: &str) -> bool {
 enum Base {
     Approved,
     Provisional,
+    /// Ledger v2: in force at the lowest weight.
+    Unapproved,
     Proposed,
     Rejected,
 }
@@ -726,6 +927,13 @@ fn base_of(record: &DirectiveRecord, now_ms: i64) -> (Base, Option<i64>) {
     }
     if record.rejection.is_some() {
         return (Base::Rejected, None);
+    }
+    if record.is_v2() {
+        return if record.source.is_user_message() {
+            (Base::Approved, None)
+        } else {
+            (Base::Unapproved, None)
+        };
     }
     if record.source.is_user_message() {
         let due = record.created_at.saturating_add(limits::AUTO_CONFIRM_MS);
@@ -900,11 +1108,38 @@ pub fn resolve_directives(
                 },
             };
             let text = record.effective_text().to_owned();
+            let in_force = status == DirectiveStatus::Active;
+            let approved = base == Base::Approved;
+            let weight = if !in_force {
+                DirectiveWeight::None
+            } else if record.kind == DirectiveKind::Override {
+                // S-4: only an approved override that names its target and
+                // lapses at a set time outranks instructions.
+                let checkable = matches!(
+                    record.overrides,
+                    Some(DirectiveOverrides::Instruction { .. } | DirectiveOverrides::Text { .. })
+                ) && matches!(record.expires_when, Some(DirectiveExpiry::At { .. }));
+                match base {
+                    Base::Unapproved => DirectiveWeight::Inert,
+                    _ if checkable => DirectiveWeight::Override,
+                    _ => DirectiveWeight::Approved,
+                }
+            } else if base == Base::Unapproved {
+                DirectiveWeight::Unapproved
+            } else {
+                DirectiveWeight::Approved
+            };
+            let undoable = record.is_v2()
+                && in_force
+                && record.source.is_user_message()
+                && record.approval.is_none()
+                && record.seen.is_none();
             let updated_at = [
                 Some(record.created_at),
                 record.approval.as_ref().map(|a| a.at),
                 record.rejection.as_ref().map(|m| m.at),
                 record.expiry.as_ref().map(|m| m.at),
+                record.seen.as_ref().map(|m| m.at),
                 auto_confirmed_at,
             ]
             .into_iter()
@@ -928,7 +1163,13 @@ pub fn resolve_directives(
                 proposed_text: (text != record.text).then(|| record.text.clone()),
                 text,
                 source: record.source.clone(),
-                provisional: base == Base::Provisional && status == DirectiveStatus::Active,
+                provisional: base == Base::Provisional && in_force,
+                approved,
+                weight,
+                undoable,
+                overrides: record.overrides.clone(),
+                offered_supersedes: Vec::new(),
+                ledger_version: record.ledger_version,
                 status,
                 supersedes: record.effective_supersedes().to_vec(),
                 expires_when: record.expires_when.clone(),
@@ -947,6 +1188,31 @@ pub fn resolve_directives(
         let seq = |v: &DirectiveView| by_id.get(v.id.as_str()).map_or(0, |r| r.seq);
         (seq(a), &a.id).cmp(&(seq(b), &b.id))
     });
+    // D-87: an approved directive whose topic and scope match an older
+    // in-force one's is offered as its replacement, never applied.
+    let offers: Vec<Vec<String>> = views
+        .iter()
+        .map(|newer| {
+            if !newer.approved || !newer.in_force() || newer.topic.is_empty() {
+                return Vec::new();
+            }
+            views
+                .iter()
+                .filter(|older| {
+                    older.id != newer.id
+                        && older.in_force()
+                        && older.topic == newer.topic
+                        && older.scope == newer.scope
+                        && (older.created_at, &older.id) < (newer.created_at, &newer.id)
+                        && !newer.supersedes.contains(&older.id)
+                })
+                .map(|older| older.id.clone())
+                .collect()
+        })
+        .collect();
+    for (view, offer) in views.iter_mut().zip(offers) {
+        view.offered_supersedes = offer;
+    }
     // Copy states need every directive's status (a copy follows its
     // directive's terminal replacement).
     let snapshot = views.clone();
@@ -961,6 +1227,24 @@ pub fn resolve_directives(
         }
     }
     views
+}
+
+/// The in-force overrides that outrank the instructions they name (approved,
+/// with a target and an `at` lapse that has not passed).
+pub fn effective_overrides(views: &[DirectiveView]) -> Vec<&DirectiveView> {
+    views.iter().filter(|v| v.weight == DirectiveWeight::Override).collect()
+}
+
+/// The override in effect for instruction `instruction_id`, the newest when
+/// several name it. Overrides that quote text instead of naming an id are
+/// matched by the renderer.
+pub fn override_for_instruction<'a>(views: &'a [DirectiveView], instruction_id: &str) -> Option<&'a DirectiveView> {
+    effective_overrides(views)
+        .into_iter()
+        .filter(|v| {
+            matches!(&v.overrides, Some(DirectiveOverrides::Instruction { instruction_id: id }) if id == instruction_id)
+        })
+        .max_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)))
 }
 
 /// Find a directive by id or label (case-insensitive). A label two peers
@@ -1008,6 +1292,8 @@ pub enum DirectiveEntryState {
     InForce,
     Provisional,
     Proposed,
+    /// Ledger v2: in force unapproved, at the lowest weight.
+    Unapproved,
     #[doc(hidden)]
     #[serde(other)]
     Unknown,
@@ -1206,10 +1492,12 @@ pub fn diff_sets(
 // ── mutations (ops of `WorkOutlineMutate`) ─────────────────────────────────
 
 /// `proposeDirective`. Reply: `directiveId` = `derive_id(operationId,
-/// "directive")`. A user actor's directive is approved at creation; an
-/// agent's is in force at once only with a verified `userMessage` source.
-/// `supersedes` names directives of the same Space (ids or labels resolved
-/// by the caller to ids); a cycle is refused.
+/// "directive")`. Writes a ledger-v2 row: a user actor's directive, or one
+/// with a verified `userMessage` source, is approved at creation; any other
+/// is in force unapproved. `kind` must be proposable (not `rule` or
+/// `preference`); an `override` needs `overrides`. `supersedes` names
+/// directives of the same Space (ids or labels resolved by the caller to
+/// ids); a cycle is refused. Absent `expiresWhen` gets [`default_lapse`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProposeDirectiveParams {
@@ -1233,6 +1521,9 @@ pub struct ProposeDirectiveParams {
     pub expires_when: Option<DirectiveExpiry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
+    /// Required for (and only for) an `override`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overrides: Option<DirectiveOverrides>,
     pub operation_id: String,
 }
 
@@ -1247,6 +1538,11 @@ pub enum DirectiveDecisionAction {
     Reject,
     /// Retire an active directive (an explicit expiry).
     Retire,
+    /// Ledger v2: move an `at` lapse one window later (D-99).
+    Renew,
+    /// Ledger v2: the user looked at a user-cited row; it is no longer
+    /// undoable.
+    Seen,
     #[doc(hidden)]
     #[serde(other)]
     Unknown,
@@ -1265,6 +1561,10 @@ pub struct DirectiveDecision {
     pub supersedes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// `approve` / `edit` of a ledger-v2 row: the lapse time the user sets
+    /// (epoch ms) instead of the default (D-106).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 /// Lenient: unknown reads as `unknown` (rejected).

@@ -48,13 +48,14 @@ fn propose(op: &str, text: &str, supersedes: &[&str], source: Option<DirectiveSo
     WorkOutlineMutation::ProposeDirective(Box::new(ProposeDirectiveParams {
         space_id: Some(SPACE.into()),
         scope: mast_proto::directives::DirectiveScope::space_root(),
-        kind: DirectiveKind::Rule,
+        kind: DirectiveKind::Decision,
         topic: String::new(),
         text: text.into(),
         source,
         supersedes: supersedes.iter().map(|s| (*s).to_owned()).collect(),
         expires_when: expires,
         rationale: None,
+        overrides: None,
         operation_id: op.into(),
     }))
 }
@@ -127,6 +128,7 @@ fn reject_new(f: &mut Fixture) {
             text: None,
             supersedes: None,
             reason: Some("wrong".into()),
+            expires_at: None,
         }],
         accept_all: None,
         operation_id: "reject-new".into(),

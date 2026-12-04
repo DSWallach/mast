@@ -443,6 +443,7 @@ impl DirectiveSeed<'_> {
                 supersedes: row.supersedes,
                 expires_when: None,
                 rationale: None,
+                overrides: None,
                 operation_id: Self::operation_id(row.name),
             })),
         )?;
@@ -600,6 +601,7 @@ async fn seed_directives(
         text: Some("Use the desktop slots a to f for builds, and slots g and h as overflow.".into()),
         supersedes: None,
         reason: None,
+        expires_at: None,
     };
     seed.write(
         &user,

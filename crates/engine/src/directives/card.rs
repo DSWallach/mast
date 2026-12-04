@@ -185,13 +185,15 @@ fn fact(label: &str, value: impl ToString) -> RequestFact {
     }
 }
 
-/// A row waits for review when it is provisional or proposed. With the
-/// project's skip-review rule on, a row citing the user (provisional) does
-/// not: it stays in force and confirms by the clock.
+/// A row waits for review when it is provisional or proposed, or (ledger v2)
+/// in force unapproved, or approved from the user's own words but not yet
+/// seen (still undoable). With the project's skip-review rule on, a row
+/// citing the user does not wait: it stays in force.
 fn is_pending(view: &DirectiveView, auto_accept: bool) -> bool {
     match &view.status {
         DirectiveStatus::Proposed => true,
-        DirectiveStatus::Active => view.provisional && !auto_accept,
+        DirectiveStatus::Active if view.provisional || view.undoable => !auto_accept,
+        DirectiveStatus::Active => view.unapproved(),
         _ => false,
     }
 }
@@ -223,7 +225,10 @@ fn card_content(project: &ProjectInfo, pending: &[&DirectiveView]) -> (String, V
         pending.iter().copied().flat_map(|view| view.supersedes.iter().map(String::as_str)).collect();
     let agent = pending
         .iter()
-        .filter(|view| view.status == DirectiveStatus::Proposed && !matches!(view.source, DirectiveSource::Import { .. }))
+        .filter(|view| {
+            (view.status == DirectiveStatus::Proposed || view.unapproved())
+                && !matches!(view.source, DirectiveSource::Import { .. })
+        })
         .count();
     let earliest = pending
         .iter()

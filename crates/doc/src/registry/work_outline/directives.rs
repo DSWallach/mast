@@ -16,20 +16,27 @@
 //! - copies and set revisions are immutable rows (`derive_id(operationId,
 //!   "directiveCopy" / "directiveSetRevision")`).
 //!
-//! Only a user actor writes `approval` or `rejection`; the system writes
-//! only `expiry` and set revisions; agents propose and record copies. The
-//! engine verifies a `userMessage` source before an agent's proposal gets
+//! Only a user actor writes `approval`, `rejection` or `seen`; the system
+//! writes only `expiry` and set revisions; agents propose and record copies.
+//! The engine verifies a `userMessage` source before an agent's proposal gets
 //! here; this layer only checks that the cited Chat is the agent's own.
+//!
+//! New rows are ledger v2 (`ledgerVersion: 2`): kinds focus, task, override
+//! and decision; the lapse is stored in `expiresWhen` (written at creation,
+//! rewritten by an approval, Renew or a user-set time) so older peers agree
+//! on the date. `expiresWhen` is otherwise written once.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use mast_proto::directives::{
     CopyRetirement, DirectiveAcceptScope, DirectiveCopy, DirectiveCopyKind,
-    DirectiveDecisionAction, DirectiveExpiry, DirectiveKind, DirectiveRecord, DirectiveScopeKind,
-    DirectiveSetRevision, DirectiveSource, DirectiveStatus, DirectiveView,
+    DirectiveDecisionAction, DirectiveExpiry, DirectiveKind, DirectiveOverrides, DirectiveRecord,
+    DirectiveScope, DirectiveScopeKind,
+    DirectiveSetRevision, DirectiveSource, DirectiveView,
     DismissDirectiveCopyParams, ExpireDirectiveParams, ProposeDirectiveParams,
     RecordDirectiveCopyParams, RecordDirectiveSetRevisionParams, RetireDirectiveCopyParams,
-    RetirementOutcome, ReviewDirectivesParams, current_entries, in_project_set, label_for,
+    LEDGER_VERSION_2, RetirementOutcome, ReviewDirectivesParams, current_entries, default_lapse,
+    in_project_set, label_for, renewed_lapse,
     limits as dlimits, resolve_directives, retire_target, roles as droles, set_hash,
     supersedes_cycle,
 };
@@ -80,7 +87,43 @@ fn decode_directive(row: &RegistryRow) -> Option<DirectiveRecord> {
         approval: field(row, "approval"),
         rejection: field(row, "rejection"),
         expiry: field(row, "expiry"),
+        ledger_version: field(row, "ledgerVersion").unwrap_or(0),
+        overrides: field(row, "overrides"),
+        seen: field(row, "seen"),
     })
+}
+
+/// The `expiresWhen` an approval at `now_ms` writes on a ledger-v2 row, or
+/// `None` to leave it: the user's time when given, else the default lapse
+/// from approval when the row was not approved before (an item-scoped row
+/// keeps `itemCompleted`, a `commitLanded` row its commit).
+fn approval_lapse(
+    record: &DirectiveRecord,
+    was_approved: bool,
+    user_at: Option<i64>,
+    now_ms: i64,
+) -> Outcome<Option<DirectiveExpiry>> {
+    if !record.is_v2() {
+        if user_at.is_some() {
+            return Err(invalid("Only a current-model directive takes a lapse time"));
+        }
+        return Ok(None);
+    }
+    if let Some(at) = user_at {
+        if at <= now_ms {
+            return Err(invalid("A lapse time must be in the future"));
+        }
+        return Ok(Some(DirectiveExpiry::At { at }));
+    }
+    if was_approved
+        || matches!(
+            record.expires_when,
+            Some(DirectiveExpiry::ItemCompleted { .. } | DirectiveExpiry::CommitLanded { .. })
+        )
+    {
+        return Ok(None);
+    }
+    Ok(Some(default_lapse(record.kind, &record.scope, true, now_ms)))
 }
 
 fn decode_copy(row: &RegistryRow) -> Option<DirectiveCopy> {
@@ -277,6 +320,21 @@ impl RegistryDoc {
         if p.kind == DirectiveKind::Unknown {
             return Err(invalid("Unknown directive kind"));
         }
+        if !p.kind.is_proposable() {
+            return Err(invalid(format!(
+                "A {} directive can no longer be proposed; use focus, task, override or decision",
+                p.kind.as_str()
+            )));
+        }
+        match (p.kind, &p.overrides) {
+            (DirectiveKind::Override, None) => {
+                return Err(invalid(
+                    "An override names what it overrides: one instruction id, or a scope plus the quoted instruction text",
+                ));
+            }
+            (DirectiveKind::Override, Some(_)) | (_, None) => {}
+            (_, Some(_)) => return Err(invalid("Only an override directive names what it overrides")),
+        }
         if let Some(rationale) = &p.rationale {
             check_text("The rationale", rationale, dlimits::MAX_REASON_CHARS, false)?;
         }
@@ -342,6 +400,25 @@ impl RegistryDoc {
         }
 
         let source = self.checked_directive_source(p.source.as_ref(), actor, &space_id)?;
+        if let Some(overrides) = &p.overrides {
+            self.check_overrides(overrides, &space_id)?;
+        }
+        let approved_now = actor.kind == WorkOutlineActorKind::User || source.is_user_message();
+        let default_expiry = default_lapse(p.kind, &p.scope, approved_now, now_ms);
+        if let Some(expiry) = &p.expires_when
+            && actor.kind != WorkOutlineActorKind::User
+        {
+            // D-99 / D-106: only the user sets a lapse beyond the default.
+            match expiry {
+                _ if p.kind == DirectiveKind::Override => {
+                    return Err(unauthorized("The user sets an override's lapse when approving it"));
+                }
+                DirectiveExpiry::At { at } if *at > now_ms.saturating_add(dlimits::LAPSE_MS) => {
+                    return Err(invalid("An agent's directive lapses within 7 days; the user can Renew it"));
+                }
+                _ => {}
+            }
+        }
         if let Some(expiry) = &p.expires_when {
             match expiry {
                 DirectiveExpiry::ItemCompleted { work_item_id } => {
@@ -400,6 +477,7 @@ impl RegistryDoc {
             ("createdAt".to_owned(), json!(now_ms)),
             ("inputsHash".to_owned(), json!(hash)),
             ("v".to_owned(), json!(WORK_OUTLINE_ROW_VERSION)),
+            ("ledgerVersion".to_owned(), json!(LEDGER_VERSION_2)),
         ]);
         if let Some(project) = &project_item_id {
             set.insert("projectItemId".to_owned(), json!(project));
@@ -407,8 +485,10 @@ impl RegistryDoc {
         if !supersedes.is_empty() {
             set.insert("supersedes".to_owned(), json!(supersedes));
         }
-        if let Some(expiry) = &p.expires_when {
-            set.insert("expiresWhen".to_owned(), serde_json::to_value(expiry).unwrap_or(Value::Null));
+        let expiry = p.expires_when.clone().unwrap_or(default_expiry);
+        set.insert("expiresWhen".to_owned(), serde_json::to_value(&expiry).unwrap_or(Value::Null));
+        if let Some(overrides) = &p.overrides {
+            set.insert("overrides".to_owned(), serde_json::to_value(overrides).unwrap_or(Value::Null));
         }
         if let Some(rationale) = p.rationale.as_ref().filter(|r| !r.trim().is_empty()) {
             set.insert("rationale".to_owned(), json!(rationale));
@@ -489,6 +569,41 @@ impl RegistryDoc {
         Ok(source.clone())
     }
 
+    /// An override's target: a live instruction of this Space, or a valid
+    /// scope plus non-empty quoted text.
+    fn check_overrides(&self, overrides: &DirectiveOverrides, space_id: &str) -> Outcome<()> {
+        match overrides {
+            DirectiveOverrides::Instruction { instruction_id } => {
+                let instruction = self.live_instruction(instruction_id)?;
+                if instruction.space_id != space_id {
+                    return Err(err(
+                        WorkOutlineErrorCode::CrossSpace,
+                        "The overridden instruction belongs to another Space",
+                    ));
+                }
+                Ok(())
+            }
+            DirectiveOverrides::Text { scope, quote } => {
+                check_text("The overridden text", quote, dlimits::MAX_OVERRIDE_QUOTE_CHARS, true)?;
+                self.check_scope_in_space(scope, space_id)
+            }
+            DirectiveOverrides::Unknown => Err(invalid("Unknown override target")),
+        }
+    }
+
+    fn check_scope_in_space(&self, scope: &DirectiveScope, space_id: &str) -> Outcome<()> {
+        match (&scope.scope, &scope.work_item_id) {
+            (DirectiveScopeKind::SpaceRoot, None) => Ok(()),
+            (DirectiveScopeKind::WorkItem, Some(item)) => {
+                if self.live_item(item)?.space_id != space_id {
+                    return Err(err(WorkOutlineErrorCode::CrossSpace, "The work item belongs to another Space"));
+                }
+                Ok(())
+            }
+            _ => Err(invalid("A scope is the Space root, or a work item with its id")),
+        }
+    }
+
     /// `reviewDirectives` (user only; checked by the dispatcher). Decisions
     /// first, then `acceptAll` for the pending directives no decision names.
     /// One batch.
@@ -550,7 +665,9 @@ impl RegistryDoc {
                         )));
                     }
                     let previous = record.approval.as_ref();
-                    if text.is_none() && decision.supersedes.is_none() && previous.is_some() {
+                    // A v2 user-cited row is approved at creation.
+                    let lapse = approval_lapse(record, view.approved, decision.expires_at, now_ms)?;
+                    if text.is_none() && decision.supersedes.is_none() && previous.is_some() && lapse.is_none() {
                         continue;
                     }
                     let supersedes = match &decision.supersedes {
@@ -583,16 +700,24 @@ impl RegistryDoc {
                     if let Some(supersedes) = supersedes {
                         approval["supersedes"] = json!(supersedes);
                     }
-                    plan.push(Planned::update(
-                        KIND_DIRECTIVES,
-                        &record.id,
-                        BTreeMap::from([("approval".to_owned(), approval)]),
-                    ));
+                    let mut fields = BTreeMap::from([("approval".to_owned(), approval)]);
+                    if let Some(lapse) = lapse {
+                        fields.insert("expiresWhen".to_owned(), serde_json::to_value(&lapse).unwrap_or(Value::Null));
+                    }
+                    plan.push(Planned::update(KIND_DIRECTIVES, &record.id, fields));
                 }
                 DirectiveDecisionAction::Reject => {
                     if record.approval.is_some() {
                         return Err(invalid(format!(
                             "{} was already approved; retire it instead",
+                            view.label
+                        )));
+                    }
+                    // A v2 user-cited row is undoable only until the user
+                    // has looked at it.
+                    if record.is_v2() && record.seen.is_some() && record.rejection.is_none() {
+                        return Err(invalid(format!(
+                            "{} was already reviewed; retire it instead",
                             view.label
                         )));
                     }
@@ -628,6 +753,36 @@ impl RegistryDoc {
                         BTreeMap::from([("expiry".to_owned(), json!({ "by": by, "at": now_ms, "reason": reason }))]),
                     ));
                 }
+                DirectiveDecisionAction::Renew => {
+                    if !record.is_v2() || !view.in_force() {
+                        return Err(invalid(format!("{} cannot be renewed: it is not in force", view.label)));
+                    }
+                    let Some(DirectiveExpiry::At { at }) = &record.expires_when else {
+                        return Err(invalid(format!(
+                            "{} lapses when its work item completes; there is no date to renew",
+                            view.label
+                        )));
+                    };
+                    let renewed = DirectiveExpiry::At { at: renewed_lapse(record.kind, *at) };
+                    plan.push(Planned::update(
+                        KIND_DIRECTIVES,
+                        &record.id,
+                        BTreeMap::from([(
+                            "expiresWhen".to_owned(),
+                            serde_json::to_value(&renewed).unwrap_or(Value::Null),
+                        )]),
+                    ));
+                }
+                DirectiveDecisionAction::Seen => {
+                    if record.seen.is_some() || !record.is_v2() {
+                        continue;
+                    }
+                    plan.push(Planned::update(
+                        KIND_DIRECTIVES,
+                        &record.id,
+                        BTreeMap::from([("seen".to_owned(), json!({ "by": by, "at": now_ms }))]),
+                    ));
+                }
                 DirectiveDecisionAction::Unknown => {
                     return Err(invalid("Unknown review action"));
                 }
@@ -650,19 +805,20 @@ impl RegistryDoc {
                         None => true,
                     };
                     let pending = match scope {
-                        DirectiveAcceptScope::All => {
-                            view.status == DirectiveStatus::Proposed || view.provisional
-                        }
+                        DirectiveAcceptScope::All => view.awaits_review(),
                         _ => view.provisional,
                     };
                     if !in_set || !pending || named.contains(&view.id) {
                         continue;
                     }
-                    plan.push(Planned::update(
-                        KIND_DIRECTIVES,
-                        &view.id,
-                        BTreeMap::from([("approval".to_owned(), json!({ "by": by, "at": now_ms }))]),
-                    ));
+                    let mut fields =
+                        BTreeMap::from([("approval".to_owned(), json!({ "by": by, "at": now_ms }))]);
+                    if let Some(record) = record_of(&view.id)
+                        && let Some(lapse) = approval_lapse(record, view.approved, None, now_ms)?
+                    {
+                        fields.insert("expiresWhen".to_owned(), serde_json::to_value(&lapse).unwrap_or(Value::Null));
+                    }
+                    plan.push(Planned::update(KIND_DIRECTIVES, &view.id, fields));
                 }
             }
         }

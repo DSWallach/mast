@@ -52,6 +52,12 @@ fn row(
         source,
         status,
         provisional,
+        approved: status == DirectiveStatus::Active && !provisional,
+        weight: Default::default(),
+        undoable: false,
+        overrides: None,
+        offered_supersedes: Vec::new(),
+        ledger_version: 0,
         supersedes: Vec::new(),
         expires_when: None,
         copies: Vec::new(),
@@ -775,13 +781,14 @@ impl Rig {
             WorkOutlineMutation::ProposeDirective(Box::new(ProposeDirectiveParams {
                 space_id: Some(SPACE.into()),
                 scope: DirectiveScope::space_root(),
-                kind: DirectiveKind::Rule,
+                kind: DirectiveKind::Decision,
                 topic: String::new(),
                 text: text.into(),
                 source,
                 supersedes: Vec::new(),
                 expires_when: None,
                 rationale: None,
+                overrides: None,
                 operation_id: op.into(),
             })),
         );
@@ -797,6 +804,7 @@ impl Rig {
                 text: None,
                 supersedes: None,
                 reason: None,
+                expires_at: None,
             })
             .collect();
         self.mutate(

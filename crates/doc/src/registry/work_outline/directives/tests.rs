@@ -105,13 +105,14 @@ fn propose(op: &str, text: &str, supersedes: &[&str], source: Option<DirectiveSo
     WorkOutlineMutation::ProposeDirective(Box::new(ProposeDirectiveParams {
         space_id: Some(SPACE.into()),
         scope: DirectiveScope::space_root(),
-        kind: DirectiveKind::Rule,
+        kind: DirectiveKind::Decision,
         topic: "cargo.slots".into(),
         text: text.into(),
         source,
         supersedes: supersedes.iter().map(|s| (*s).to_owned()).collect(),
         expires_when: None,
         rationale: None,
+        overrides: None,
         operation_id: op.into(),
     }))
 }
@@ -141,7 +142,7 @@ fn review(op: &str, decisions: Vec<DirectiveDecision>, accept_all: Option<Direct
 }
 
 fn decide(id: &str, action: DirectiveDecisionAction) -> DirectiveDecision {
-    DirectiveDecision { directive_id: id.into(), action, text: None, supersedes: None, reason: None }
+    DirectiveDecision { directive_id: id.into(), action, text: None, supersedes: None, reason: None, expires_at: None }
 }
 
 fn status(doc: &RegistryDoc, id: &str) -> DirectiveStatus {

@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 use mast_proto::directives::{
     ConflictPair, ConflictSide, DirectiveCopyKind, DirectiveKind, DirectiveScope, DirectiveSource,
     DirectiveStatus, DirectiveView, ImportDirectivesReply, ProposeDirectiveParams,
-    RecordDirectiveCopyParams, UNREVIEWED_REASON, limits, roles, text_hash,
+    LEDGER_VERSION_2, RecordDirectiveCopyParams, UNREVIEWED_REASON, limits, roles, text_hash,
 };
 use mast_proto::{WorkItemInstructionView, WorkOutlineMutation, derive_id};
 
@@ -70,7 +70,7 @@ pub fn parse_status(project_id: &str, status: &str) -> Vec<Source> {
         if let Some(heading) = line.strip_prefix("## ") {
             section = match heading.trim().to_ascii_lowercase().as_str() {
                 "decisions" => Some(("decisions", DirectiveKind::Decision)),
-                "standing preferences" => Some(("standingPreferences", DirectiveKind::Preference)),
+                "standing preferences" => Some(("standingPreferences", DirectiveKind::Decision)),
                 _ => None,
             };
             continue;
@@ -103,7 +103,7 @@ pub fn instruction_sources(instructions: &[WorkItemInstructionView]) -> Vec<Sour
             let text = clip(&i.text);
             (!text.is_empty()).then(|| Source {
                 locator: format!("instruction:{}", i.id),
-                kind: DirectiveKind::Rule,
+                kind: DirectiveKind::Decision,
                 text,
                 source: DirectiveSource::Instruction { instruction_id: i.id.clone() },
                 scope: match &i.work_item_id {
@@ -154,7 +154,7 @@ fn note_statement(text: &str) -> Option<(DirectiveKind, String)> {
     let rest = text.strip_prefix("---\n")?;
     let (front, body) = rest.split_once("\n---")?;
     let kind = front.lines().find_map(|line| match line.trim() {
-        "type: feedback" => Some(DirectiveKind::Rule),
+        "type: feedback" => Some(DirectiveKind::Decision),
         "type: project" => Some(DirectiveKind::Decision),
         _ => None,
     })?;
@@ -206,8 +206,15 @@ pub fn plan(sources: &[Source], views: &[DirectiveView]) -> (Vec<(usize, u32)>, 
 }
 
 fn reads_unreviewed(view: &DirectiveView) -> bool {
-    view.rejection.is_none()
-        && matches!(&view.status, DirectiveStatus::Rejected { reason } if reason.as_deref() == Some(UNREVIEWED_REASON))
+    if view.rejection.is_some() {
+        return false;
+    }
+    if view.ledger_version >= LEDGER_VERSION_2 {
+        // A v2 import is in force unapproved; when it lapses by time without
+        // the user approving it, the next scan proposes it again.
+        return !view.approved && matches!(&view.status, DirectiveStatus::Expired { .. });
+    }
+    matches!(&view.status, DirectiveStatus::Rejected { reason } if reason.as_deref() == Some(UNREVIEWED_REASON))
 }
 
 /// Import `sources` into `space_id` as the system actor of this device.
@@ -235,6 +242,7 @@ pub fn run(
             supersedes: Vec::new(),
             expires_when: None,
             rationale: Some(format!("Imported from {}", source.locator)),
+            overrides: None,
             operation_id: operation_id.clone(),
         }));
         let directive_id = match service.mutate_as(&mutation, &actor) {

@@ -133,6 +133,7 @@ pub(crate) fn decision(id: &str, action: DirectiveDecisionAction) -> DirectiveDe
         text: None,
         supersedes: None,
         reason: None,
+        expires_at: None,
     }
 }
 

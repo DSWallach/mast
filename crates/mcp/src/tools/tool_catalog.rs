@@ -945,12 +945,17 @@ pub(super) fn directive_catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: agent_tool_names::DIRECTIVE_PROPOSE,
-            description: "Record a rule, decision or preference the user stated. Cite their message (sourceMessageId); list what it replaces (supersedes).",
+            description: "Record a focus, task, override or decision the user stated. Cite their message (sourceMessageId); list what it replaces (supersedes). An override names the instruction it overrides (overrides) and has no effect until approved.",
             input_schema: json!({"type":"object","properties":{
                 "text":{"type":"string"},
-                "kind":{"type":"string","enum":["rule","decision","preference"]},
+                "kind":{"type":"string","enum":["focus","task","override","decision"]},
                 "topic":{"type":"string"},
                 "scope":{"type":"string","enum":["project","item","spaceRoot"]},
+                "overrides":{"type":"object","properties":{
+                    "instructionId":{"type":"string"},
+                    "quote":{"type":"string"},
+                    "scope":{"type":"string","enum":["project","item","spaceRoot"]}
+                }},
                 "sourceMessageId":{"type":"string"},
                 "sourceExcerpt":{"type":"string"},
                 "supersedes":{"type":"array","items":{"type":"string"}},
