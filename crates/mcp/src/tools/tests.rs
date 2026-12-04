@@ -3694,3 +3694,20 @@ fn context_window_shorthand_means_the_same_on_every_harness() {
         }
     }
 }
+
+#[tokio::test]
+async fn whoami_names_the_callers_own_chat() {
+    let worker = tools(sibling_world(Some("worker")), Some(BETA_TOKEN));
+    for key in ["whoami", " WhoAmI "] {
+        let own = worker.call("read_chat", json!({ "chat": key })).await.unwrap();
+        assert_eq!(own["chatId"], "chat-beta-2", "{key}");
+        let chat = worker.call("get_chat", json!({ "chat": key })).await.unwrap();
+        assert_eq!(chat["id"], "chat-beta-2", "{key}: {chat}");
+    }
+    // A tool that never targets the caller says so instead of "no chat matches".
+    let error = worker
+        .call("send_message", json!({ "chat": "whoami", "text": "hi" }))
+        .await
+        .unwrap_err();
+    assert!(error.contains("your own chat (chat-beta-2)"), "{error}");
+}

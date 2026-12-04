@@ -2455,6 +2455,15 @@ impl Tools {
             reach,
             Reach::Child | Reach::ArchiveScope | Reach::CommunicationScope
         );
+        // `whoami` names the caller's own chat, as the server instructions say.
+        let key = if is_whoami(key) {
+            if !allow_self || reach == Reach::MessageScope {
+                anyhow::bail!("\"whoami\" is your own chat ({}); this tool cannot target it", origin.chat_id);
+            }
+            origin.chat_id.as_str()
+        } else {
+            key
+        };
         // Admin chats reach their whole Space for everything but interrupt/respond.
         let admin_ok = reach != Reach::Child;
         let all = self.mast.chats().await?;
@@ -2893,6 +2902,11 @@ enum Reach {
 
 /// Whether the token's Chat may reach `chat`: one it created (Mast-created
 /// children carry the creating Chat as `parentChatId`), or itself.
+/// Whether a chat key is the `whoami` alias for the caller's own chat.
+fn is_whoami(key: &str) -> bool {
+    key.trim().eq_ignore_ascii_case("whoami")
+}
+
 fn reachable(origin: &AgentOrigin, chat: &Chat, allow_self: bool, admin_ok: bool) -> bool {
     chat.parent_chat_id.as_deref() == Some(origin.chat_id.as_str())
         || (allow_self && chat.id == origin.chat_id)
