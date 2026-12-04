@@ -85,7 +85,7 @@ impl Shell {
         let current = (self.route == Route::Briefing)
             .then(|| self.briefing_page.as_ref().map(|p| p.read(cx).target().clone()))
             .flatten();
-        let row = |key: String, title: String, summary: String, indent: usize, target: BriefingTarget, cx: &mut Context<Self>| {
+        let row = |key: String, title: String, summary: String, indent: u16, target: BriefingTarget, cx: &mut Context<Self>| {
             let selected = current.as_ref() == Some(&target);
             let row_theme = crate::components::outline_row_theme(theme, selected);
             crate::components::outline_row(

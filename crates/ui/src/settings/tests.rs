@@ -1022,6 +1022,7 @@ fn round_trip() {
         profile_at_migration: None,
         window_geometry: None,
         changes_file_list_width: 240.0,
+        briefing_trusted_hosts: vec!["ci.internal.example".into()],
         changes_scope_map: true,
         sidebar_width: 300.0,
         sidebar_collapsed: true,

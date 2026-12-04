@@ -101,7 +101,7 @@ fn hatching(colour: Hsla) -> impl IntoElement {
 }
 
 impl BriefingPage {
-    fn view_model(&self, cx: &App) -> Option<EditionView> {
+    pub(super) fn view_model(&self, cx: &App) -> Option<EditionView> {
         let reply = self.reply.as_ref()?;
         let state = self.state.read(cx);
         let user = state.auth_user().and_then(|u| u.name.clone());
