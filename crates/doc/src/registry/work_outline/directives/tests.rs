@@ -8,7 +8,8 @@ use std::collections::HashMap;
 
 use mast_proto::directives::{
     DirectiveAcceptScope, DirectiveDecision, DirectiveDecisionAction, DirectiveScope,
-    DirectiveStatus, DirectiveWeight, effective_overrides, text_hash,
+    DirectiveStatus, DirectiveWeight, KEPT_AS_OVERRIDE_REASON, MADE_INSTRUCTION_REASON, MIGRATION_REVISION_REASON,
+    effective_overrides, text_hash,
 };
 use mast_proto::work_outline::{
     AssignChatToWorkItemParams, CreateWorkItemParams, SetDirectiveAutoAcceptParams, UpdateWorkItemParams,

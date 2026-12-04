@@ -1011,3 +1011,56 @@ async fn a_skipped_create_does_not_mark_the_space_clean() {
     assert_eq!(reconcile_with(&rig.host, SPACE, now(), &mut seen).created, 1);
     assert_eq!(rig.open_cards().len(), 1);
 }
+
+// ── D-118 F6: a user review updates the card in the same call ───────────────
+
+#[tokio::test(start_paused = true)]
+async fn a_review_closes_the_card_in_the_same_call_with_one_commit_and_one_resolve() {
+    let rig = Rig::new();
+    for i in 0..240 {
+        rig.propose(&format!("op-{i}"), &format!("Proposal number {i}"), None);
+    }
+    assert_eq!(rig.pass().created, 1);
+    assert_eq!(rig.open_cards().len(), 1);
+    let service = crate::work_outline::WorkOutlineService::new(rig.host.clone());
+    let params = ReviewDirectivesParams {
+        space_id: SPACE.into(),
+        project_item_id: Some(rig.project.clone()),
+        review_id: None,
+        decisions: Vec::new(),
+        accept_all: Some(mast_proto::directives::DirectiveAcceptScope::All),
+        operation_id: "rv-all".into(),
+    };
+    let generation = rig.host.registry_generation();
+    let resolves = rig.host.directive_resolve_count();
+    let clock = tokio::time::Instant::now();
+
+    let (_, report) = review_and_reconcile(&service, &rig.host, &params, now()).unwrap();
+
+    // The card is closed by the same call: no debounce, no sleep.
+    assert_eq!(report.resolved, 1);
+    assert!(rig.open_cards().is_empty());
+    assert_eq!(tokio::time::Instant::now(), clock, "the paused clock never advanced");
+    // One commit for the review, one for the card's resolve.
+    let commits = rig.host.registry_generation() - generation;
+    assert_eq!(commits, 2);
+    let resolved = rig.host.directive_resolve_count() - resolves;
+    assert!(resolved <= commits, "{resolved} resolves for {commits} commits");
+    let views = rig.host.directive_views(SPACE, now());
+    assert!(views.iter().all(|view| view.approved), "every pending row was accepted");
+}
+
+#[test]
+fn a_legacy_rule_waiting_for_its_choice_counts_on_the_card() {
+    let mut legacy = row("d1", "D-1", cited(), DirectiveStatus::Active, false, T0);
+    legacy.migration_choice = true;
+    legacy.ledger_version = mast_proto::directives::LEDGER_VERSION_2;
+    let fresh = row("d2", "D-2", DirectiveSource::Agent { chat_id: "c1".into() }, DirectiveStatus::Proposed, false, T0);
+    assert!(is_pending(&legacy, true), "a waiting legacy rule is pending even with skip review on");
+    let project = ProjectInfo { id: PROJECT.into(), title: "Alpha".into(), auto_accept: false };
+    let (_, facts) = card_content(&project, &[&legacy, &fresh]);
+    let value = |label: &str| facts.iter().find(|f| f.label == label).map(|f| f.value.clone());
+    assert_eq!(value(CARD_FACT_LEGACY_RULES).as_deref(), Some("1"));
+    assert_eq!(value(CARD_FACT_NEW).as_deref(), Some("1"), "the legacy rule is not New");
+    assert_eq!(value(CARD_FACT_CHANGED), None);
+}

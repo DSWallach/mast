@@ -125,6 +125,8 @@ Two capability strings gate the feature on a peer:
 
 A device advertises these in `capabilities::CURRENT`, which the engine stamps at boot. The UI reads them to choose "Update Mast on that device" and "peer cannot retire"; `list_devices` does not show them (it prints only `id, name, platform, local, lastSeenAt, version`); use `version` as a proxy, or read the device row or `EngineInfo`. A peer that never advertised them runs an older build. Update it. There is no setting that turns a capability off.
 
+The ledger-v2 migration (T5) waits on the same kind of gate: the hosting device moves a Space's legacy rows to v2 only when no paired device seen in the last 30 days lacks `directive-ledger-v2`. Until then nothing is rewritten and every row keeps its legacy reading; the card loop retries on each pass, so updating the peer (or unpairing it) is the fix. After the migration, a legacy `rule` or `preference` stays in force with `migrationChoice: true` until the user picks Make instruction, Keep as override or Retire; it never lapses on its own. A second run writes nothing: its set revisions (`reason: migration`) already exist.
+
 Things that stay local by design: `SetDirectiveAutoAccept` is local-only and has no peer path, and copies are only ever written by the device named on them. Peers converge on the same status by running the same resolver on the same synced rows, so a skew of clocks can briefly make one device read provisional and another confirmed. It settles when each device's clock passes the instant.
 
 ## 7. Replay and restart reference

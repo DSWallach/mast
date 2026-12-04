@@ -29,7 +29,7 @@
 //! decisions: [`RegistryDoc::plan_migration_choice`].
 
 use mast_proto::directives::{
-    DirectiveDecision, DirectiveMark, DirectiveRecord, KEPT_AS_OVERRIDE_REASON, LEDGER_MIGRATION_SEED, MADE_INSTRUCTION_REASON,
+    DirectiveDecision, DirectiveMark, DirectiveRecord, DirectiveStatus, KEPT_AS_OVERRIDE_REASON, LEDGER_MIGRATION_SEED, MADE_INSTRUCTION_REASON,
     MIGRATION_REVISION_REASON,
 };
 use mast_proto::work_outline_instructions::{InstructionScope, InstructionSource};
