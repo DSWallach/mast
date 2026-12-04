@@ -27,7 +27,7 @@ Directives recorded before this change may read `rule` or `preference`. They sti
 
 When a directive and an instruction disagree, Mast ranks them, highest first:
 
-1. An approved `override`. It beats the instruction it names until it lapses.
+1. An approved `override`. It beats the instruction it names until it lapses. Agents are told this in their directives list; the card does not show the instruction an override beats yet (pending).
 2. Instructions.
 3. Approved `focus`, `task` and `decision` directives.
 4. Unapproved directives. They never displace an instruction or an approved directive.
@@ -40,7 +40,7 @@ Every directive carries the date it lapses, so every device agrees on it:
 
 - A directive scoped to one item lapses when that item completes.
 - Any other directive lapses 7 days after you approve it (or, while unapproved, 7 days after it was recorded). **Renew** adds 7 days (pending: no button sends Renew yet).
-- An `override` lapses 24 hours after you approve it, unless you set another time when approving. **Renew** adds 24 hours (pending). An override scoped to one item also lapses when that item completes.
+- An `override` lapses 24 hours after you approve it, unless you set another time when approving (pending: the card has no lapse field yet, so it is always 24 hours). **Renew** adds 24 hours (pending). An override scoped to one item also lapses when that item completes.
 - An agent can only pick its own item's completion, or a time within 7 days.
 
 While a paired device seen in the last 30 days runs an older Mast, new directives are recorded the older way (decisions only); the message names that device. Focus, task and override become available once it is updated. A device not seen for 30 days does not hold this back.
