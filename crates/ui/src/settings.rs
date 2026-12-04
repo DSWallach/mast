@@ -892,7 +892,6 @@ pub struct UiSettings {
     pub ui_font_family: crate::typography::UiFontFamily,
     /// Base size for interface and conversational prose.
     pub ui_font_size: crate::typography::UiFontSize,
-    pub ui_style: crate::ui_style::UiStyleId,
     pub ui_layout: crate::ui_style::UiLayout,
     pub developer_design_enabled: bool,
     /// Help cards dismissed on this device.
@@ -1109,7 +1108,6 @@ impl Default for UiSettings {
             git_history_author_display: GitHistoryAuthorDisplay::default(),
             ui_font_family: crate::typography::UiFontFamily::default(),
             ui_font_size: crate::typography::UiFontSize::default(),
-            ui_style: crate::ui_style::UiStyleId::default(),
             ui_layout: crate::ui_style::UiLayout::default(),
             developer_design_enabled: false,
             dismissed_help_cards: Vec::new(),
@@ -1191,7 +1189,7 @@ impl UiSettings {
 
     /// The Overview rail's default width in the chosen layout.
     fn layout_rail_default(&self) -> Option<f32> {
-        crate::ui_style::UiStyle::resolve(crate::ui_style::UiStyleId::Default, self.ui_layout)
+        crate::ui_style::UiStyle::resolve(self.ui_layout)
             .tokens
             .rail_width
     }
@@ -1366,20 +1364,16 @@ impl UiSettings {
             Ok(text) => {
                 match serde_json::from_str::<serde_json::Value>(&text).and_then(|mut value| {
                     if let Some(settings) = value.as_object_mut() {
-                        // Legacy uiStyle selected density and look in one field.
-                        let legacy = settings
-                            .get("uiStyle")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned);
-                        let (style, layout) = match legacy.as_deref() {
-                            Some("dense") => ("default", "compact"),
-                            Some("guided") => ("default", "guided"),
-                            Some("minimal") => ("default", "minimal"),
-                            _ => ("default", "minimal"),
+                        // Older files carry a uiStyle field. Before uiLayout
+                        // existed it chose the density too; the visual styles
+                        // it later named (default, industrial, horizon, area)
+                        // are gone, so the field is read here and dropped.
+                        let legacy = settings.remove("uiStyle");
+                        let layout = match legacy.as_ref().and_then(serde_json::Value::as_str) {
+                            Some("dense") => "compact",
+                            Some("guided") => "guided",
+                            _ => "minimal",
                         };
-                        if matches!(legacy.as_deref(), Some("dense" | "guided" | "minimal")) {
-                            settings.insert("uiStyle".into(), serde_json::json!(style));
-                        }
                         settings
                             .entry("uiLayout")
                             .or_insert(serde_json::json!(layout));

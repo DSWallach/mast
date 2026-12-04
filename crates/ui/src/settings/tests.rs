@@ -1117,7 +1117,6 @@ fn round_trip() {
         git_history_author_display: GitHistoryAuthorDisplay::Name,
         ui_font_family: crate::typography::UiFontFamily::Installed("Arial".into()),
         ui_font_size: crate::typography::UiFontSize::ALL[5],
-        ui_style: crate::ui_style::UiStyleId::Default,
         ui_layout: crate::ui_style::UiLayout::Compact,
         role_colors: std::collections::BTreeMap::new(),
         developer_design_enabled: false,

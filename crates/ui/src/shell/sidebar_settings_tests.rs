@@ -175,7 +175,7 @@ fn layouts_with_status_bar(on: bool) -> Vec<crate::ui_style::UiLayout> {
         .iter()
         .copied()
         .filter(|layout| {
-            crate::ui_style::UiStyle::resolve(crate::ui_style::UiStyleId::Default, *layout)
+            crate::ui_style::UiStyle::resolve(*layout)
                 .behavior
                 .status_bar
                 == on

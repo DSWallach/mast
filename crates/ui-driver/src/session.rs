@@ -17,7 +17,7 @@ use gpui::{
 use mast_ui::{
     shell::Shell,
     appearance::AppearanceMode,
-    ui_style::{UiLayout, UiStyleId},
+    ui_style::UiLayout,
 };
 
 use crate::tree::{Frame, Rect};
@@ -98,7 +98,6 @@ fn init_app(
     if flow {
         s.appearance = AppearanceMode::Light;
     } else {
-        s.ui_style = UiStyleId::Default;
         s.ui_layout = UiLayout::Minimal;
         s.appearance = AppearanceMode::Dark;
         s.sidebar_collapsed = false;
@@ -106,7 +105,7 @@ fn init_app(
     s.live_app_icon = false;
     s.show_menu_bar_item = false;
     mast_ui::settings::init(s.clone(), data, cx);
-    mast_ui::ui_style::init_with_layout(s.ui_style, s.ui_layout, cx);
+    mast_ui::ui_style::init_with_layout(s.ui_layout, cx);
     let fonts = mast_ui::typography::register_fonts(cx);
     mast_ui::typography::init(
         s.ui_font_family.clone(),

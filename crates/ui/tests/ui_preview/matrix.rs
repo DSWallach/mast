@@ -3,7 +3,6 @@
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cell<'a> {
     pub screen: &'a str,
-    pub style: &'a str,
     pub layout: &'a str,
     pub theme: &'a str,
     pub label: String,
@@ -11,23 +10,19 @@ pub struct Cell<'a> {
 
 pub fn matrix<'a>(
     screens: &[&'a str],
-    styles: &[&'a str],
     layouts: &[&'a str],
     themes: &[&'a str],
 ) -> Vec<Cell<'a>> {
     let mut cells = Vec::new();
     for &screen in screens {
-        for &style in styles {
-            for &layout in layouts {
-                for &theme in themes {
-                    cells.push(Cell {
-                        screen,
-                        style,
-                        layout,
-                        theme,
-                        label: format!("{style} · {layout} · {theme}"),
-                    });
-                }
+        for &layout in layouts {
+            for &theme in themes {
+                cells.push(Cell {
+                    screen,
+                    layout,
+                    theme,
+                    label: format!("{layout} · {theme}"),
+                });
             }
         }
     }
@@ -71,26 +66,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matrix_orders_screens_then_style_rows_then_theme_columns() {
+    fn matrix_orders_screens_then_layout_rows_then_theme_columns() {
         let cells = matrix(
             &["chat", "details"],
-            &["default"],
             &["minimal", "compact"],
             &["light", "dark"],
         );
         assert_eq!(cells.len(), 8);
-        assert_eq!(cells[0].label, "default · minimal · light");
+        assert_eq!(cells[0].label, "minimal · light");
         assert_eq!(
-            (
-                cells[3].screen,
-                cells[3].style,
-                cells[3].layout,
-                cells[3].theme
-            ),
-            ("chat", "default", "compact", "dark")
+            (cells[3].screen, cells[3].layout, cells[3].theme),
+            ("chat", "compact", "dark")
         );
         assert_eq!(cells[4].screen, "details");
-        assert!(matrix(&["chat"], &[], &["minimal"], &["dark"]).is_empty());
+        assert!(matrix(&["chat"], &[], &["dark"]).is_empty());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use gpui::{
 };
 use mast_ui::{
     theme::{Appearance, Theme},
-    ui_style::{self, UiLayout, UiStyleId},
+    ui_style::{self, UiLayout},
 };
 use std::{cell::RefCell, collections::HashMap, path::PathBuf, sync::Arc};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -46,7 +46,6 @@ thread_local! { static RENDERER: RefCell<Option<Held>> = const { RefCell::new(No
 pub fn render<V: Render + 'static>(
     name: &str,
     size: Size<Pixels>,
-    style: UiStyleId,
     layout: UiLayout,
     appearance: Appearance,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
@@ -67,7 +66,7 @@ pub fn render<V: Render + 'static>(
             })
         });
         renderer.cx.update(|cx| {
-            ui_style::init_with_layout(style, layout, cx);
+            ui_style::init_with_layout(layout, cx);
             Theme::install(appearance, cx);
         });
         let key = (f32::from(size.width) as u32, f32::from(size.height) as u32);

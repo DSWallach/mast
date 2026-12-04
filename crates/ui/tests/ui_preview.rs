@@ -18,15 +18,14 @@ mod warm_renderer;
 fn snapshot<V: gpui::Render + 'static>(
     name: &str,
     size: gpui::Size<gpui::Pixels>,
-    style: mast_ui::ui_style::UiStyleId,
     layout: mast_ui::ui_style::UiLayout,
     appearance: mast_ui::theme::Appearance,
     build: impl FnOnce(&mut gpui::Window, &mut gpui::App) -> gpui::Entity<V>,
 ) -> anyhow::Result<std::path::PathBuf> {
     if std::env::var_os("MAST_PREVIEW_WARM").is_some() {
-        warm_renderer::render(name, size, style, layout, appearance, build)
+        warm_renderer::render(name, size, layout, appearance, build)
     } else {
-        mast_ui::snapshot::render_to_png_with_layout(name, size, style, layout, appearance, build)
+        mast_ui::snapshot::render_to_png_with_layout(name, size, layout, appearance, build)
     }
 }
 
@@ -68,7 +67,7 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
     use image::{RgbaImage, imageops};
     use mast_ui::{
         theme::Appearance,
-        ui_style::{UiLayout, UiStyleId},
+        ui_style::UiLayout,
     };
     use std::path::PathBuf;
 
@@ -181,11 +180,6 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         !screens.is_empty() && screens.iter().all(|s| all_screens.contains(&s.as_str())),
         "invalid or empty screen selection"
     );
-    let style_names: Vec<String> = UiStyleId::ALL
-        .iter()
-        .map(|s| s.label().to_ascii_lowercase())
-        .collect();
-    let styles = style_names.clone();
     let layout_names: Vec<String> = UiLayout::ALL
         .iter()
         .map(|layout| layout.label().to_ascii_lowercase())
@@ -229,18 +223,17 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
     let runtime = tokio::runtime::Runtime::new()?;
     let _guard = runtime.enter();
     let screen_refs: Vec<&str> = screens.iter().map(String::as_str).collect();
-    let style_refs: Vec<&str> = styles.iter().map(String::as_str).collect();
     let layout_refs: Vec<&str> = layouts.iter().map(String::as_str).collect();
     let theme_refs: Vec<&str> = themes.iter().map(String::as_str).collect();
-    let cells = matrix::matrix(&screen_refs, &style_refs, &layout_refs, &theme_refs);
+    let cells = matrix::matrix(&screen_refs, &layout_refs, &theme_refs);
     let (cell_width, cell_height) = matrix::cell_size(
         preview_width(),
         900,
         themes.len() as u32,
-        (styles.len() * layouts.len()) as u32,
+        layouts.len() as u32,
         4096 - provenance::FOOTER_HEIGHT,
     )
-    .ok_or_else(|| anyhow::anyhow!("too many styles or themes for a contact sheet"))?;
+    .ok_or_else(|| anyhow::anyhow!("too many layouts or themes for a contact sheet"))?;
     let mut sheets = Vec::new();
     let mut sheet_paths = Vec::new();
     for (screen_index, screen) in screens.iter().enumerate() {
@@ -272,14 +265,13 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         }
         let mut sheet = RgbaImage::new(
             cell_width * themes.len() as u32,
-            cell_height * (styles.len() * layouts.len()) as u32,
+            cell_height * layouts.len() as u32,
         );
         for (index, cell) in cells
             .iter()
             .filter(|cell| cell.screen == screen.as_str())
             .enumerate()
         {
-            let style = UiStyleId::ALL[style_names.iter().position(|s| s == cell.style).unwrap()];
             let layout = UiLayout::ALL[layout_names.iter().position(|s| s == cell.layout).unwrap()];
             let variant = registry.variant(cell.theme).unwrap();
             let appearance = match variant.appearance {
@@ -288,7 +280,6 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
             };
             let path = if cell.screen == "browser" {
                 render_browser(
-                    style,
                     layout,
                     cell.theme,
                     appearance,
@@ -299,7 +290,6 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
             } else {
                 render::render(
                     cell.screen,
-                    style,
                     layout,
                     cell.theme,
                     appearance,
@@ -377,7 +367,6 @@ fn render_preview(request: Option<&serde_json::Value>) -> anyhow::Result<std::pa
         "env": provenance.env,
         "footerHeight": provenance::FOOTER_HEIGHT,
         "screens": screens,
-        "styles": styles,
         "layouts": layouts,
         "themes": themes,
         "cellWidth": cell_width,
@@ -459,7 +448,6 @@ fn compare_minimal_preview() -> anyhow::Result<()> {
 
 #[cfg(feature = "snapshot")]
 fn render_browser(
-    style: mast_ui::ui_style::UiStyleId,
     layout: mast_ui::ui_style::UiLayout,
     theme_id: &str,
     appearance: mast_ui::theme::Appearance,
@@ -501,12 +489,10 @@ fn render_browser(
     snapshot(
         name,
         size(px(1440.), px(900.)),
-        style,
         layout,
         appearance,
         move |window, cx| {
             let mut settings = mast_ui::settings::UiSettings::default();
-            settings.ui_style = style;
             settings.ui_layout = layout;
             mast_ui::settings::init(settings.clone(), &data_dir, cx);
             let fonts = mast_ui::typography::register_fonts(cx);

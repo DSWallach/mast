@@ -5,7 +5,7 @@ use crate::{
         self, ColourRole, DesignSurface, HeadingFamily, HeadingWeight, TokenOverrides,
     },
     theme::Theme,
-    ui_style::{UiLayout, UiStyle, UiStyleId},
+    ui_style::{UiLayout, UiStyle},
 };
 use gpui::{Bounds, Context, Pixels, Render, SharedString, Window, div, prelude::*, px};
 use std::{cell::Cell, rc::Rc};
@@ -112,11 +112,6 @@ impl Token {
         }
     }
 }
-fn style_name(id: UiStyleId) -> &'static str {
-    match id {
-        UiStyleId::Default => "default",
-    }
-}
 fn layout_name(layout: UiLayout) -> &'static str {
     match layout {
         UiLayout::Minimal => "minimal",
@@ -152,7 +147,7 @@ impl DesignPanel {
         let style = crate::ui_style::current(cx);
         let entry = overrides
             .styles
-            .entry(style_name(style.id).into())
+            .entry(style_overrides::STYLE_KEY.into())
             .or_default();
         token.set(&mut entry.tokens, value);
         // A layout-specific value would otherwise mask the change in this view.
@@ -167,7 +162,7 @@ impl DesignPanel {
         let mut overrides = style_overrides::current(cx);
         let entry = overrides
             .styles
-            .entry(style_name(style.id).into())
+            .entry(style_overrides::STYLE_KEY.into())
             .or_default();
         if index == 0 {
             entry.tokens.details_border = value;
@@ -193,7 +188,7 @@ impl DesignPanel {
         let mut overrides = style_overrides::current(cx);
         let entry = overrides
             .styles
-            .entry(style_name(style.id).into())
+            .entry(style_overrides::STYLE_KEY.into())
             .or_default();
         if primary {
             entry.tokens.primary_colour = value;
@@ -215,7 +210,7 @@ impl DesignPanel {
         let mut overrides = style_overrides::current(cx);
         let entry = overrides
             .styles
-            .entry(style_name(style.id).into())
+            .entry(style_overrides::STYLE_KEY.into())
             .or_default();
         let apply = |tokens: &mut TokenOverrides, option| match kind {
             0 => {
@@ -259,7 +254,7 @@ impl DesignPanel {
         let mut overrides = style_overrides::current(cx);
         let entry = overrides
             .styles
-            .entry(style_name(style.id).into())
+            .entry(style_overrides::STYLE_KEY.into())
             .or_default();
         let target = entry
             .tokens
@@ -541,7 +536,7 @@ impl Render for DesignPanel {
                         let mut overrides = style_overrides::current(cx);
                         overrides
                             .styles
-                            .remove(style_name(crate::ui_style::current(cx).id));
+                            .remove(style_overrides::STYLE_KEY);
                         style_overrides::preview(overrides, cx);
                         cx.notify();
                     })),
@@ -560,14 +555,14 @@ impl Render for DesignPanel {
                 .child(
                     Self::button("Copy patch", &theme).on_click(cx.listener(|_, _, _, cx| {
                         let style = crate::ui_style::current(cx);
-                        let defaults = UiStyle::resolve(style.id, style.layout);
+                        let defaults = UiStyle::resolve(style.layout);
                         let overrides = style_overrides::current(cx);
                         let tokens = overrides
                             .styles
-                            .get(style_name(style.id))
+                            .get(style_overrides::STYLE_KEY)
                             .map(|s| s.tokens.clone())
                             .unwrap_or_default();
-                        let mut patch = format!("Style: {}\n", style.id.label());
+                        let mut patch = String::from("Style: Default\n");
                         for token in Token::ALL {
                             if let Some(value) = token.get(&tokens) {
                                 patch.push_str(&format!(
@@ -625,7 +620,7 @@ impl Render for DesignPanel {
                                 false
                             ));
                         }
-                        if let Some(style_overrides) = overrides.styles.get(style_name(style.id)) {
+                        if let Some(style_overrides) = overrides.styles.get(style_overrides::STYLE_KEY) {
                             for (surface, values) in &style_overrides.tokens.surfaces {
                                 if let Some(value) = values.border { patch.push_str(&format!("{surface} border: component default → {value}\n")); }
                                 if let Some(value) = values.page_colour { patch.push_str(&format!("{surface} page colour: component default → {value}\n")); }
@@ -638,12 +633,12 @@ impl Render for DesignPanel {
                                 };
                                 let mut base_overrides = overrides.clone();
                                 if let Some(entry) =
-                                    base_overrides.styles.get_mut(style_name(style.id))
+                                    base_overrides.styles.get_mut(style_overrides::STYLE_KEY)
                                 {
                                     entry.layouts.clear();
                                 }
                                 let base =
-                                    base_overrides.apply(UiStyle::resolve(style.id, layout_id));
+                                    base_overrides.apply(UiStyle::resolve(layout_id));
                                 for token in Token::ALL {
                                     if let Some(value) = token.get(values) {
                                         patch.push_str(&format!(

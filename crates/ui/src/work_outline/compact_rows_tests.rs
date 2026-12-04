@@ -152,42 +152,39 @@ fn sidebar_quiet_tree_fits_narrow_columns_and_large_fonts_in_each_style(
     }));
     outline.update(vcx, |outline, cx| outline.set_sidebar(true, cx));
     vcx.simulate_resize(gpui::size(gpui::px(320.0), gpui::px(1200.0)));
-    for style in crate::ui_style::UiStyleId::ALL {
-        vcx.update(|window, cx| {
-            crate::ui_style::set_style(*style, window, cx);
-            crate::typography::set_font_size(
-                *crate::typography::UiFontSize::ALL.last().unwrap(),
-                window,
-                cx,
-            );
-        });
-        outline.update(vcx, |outline, cx| outline.set_sidebar(false, cx));
-        draw(vcx);
-        let base_height = row_bounds(vcx, format!("outline-row-{}", item_key(API_AUTH)))
-            .unwrap()
-            .size
-            .height;
-        let scale = vcx.update(|_, cx| crate::typography::effective_rem_px(cx) / 16.0);
-        outline.update(vcx, |outline, cx| outline.set_sidebar(true, cx));
-        draw(vcx);
-        assert!(row_bounds(vcx, format!("outline-drift-{}", row_key::chat(CHAT_API))).is_some());
-        for key in [
-            item_key(API_AUTH),
-            row_key::chat(CHAT_AUTH),
-            row_key::chat(CHAT_GHOST),
-        ] {
-            let row = row_bounds(vcx, format!("outline-row-{key}")).unwrap();
-            let title = row_bounds(vcx, format!("outline-title-{key}")).unwrap();
-            let meta = row_bounds(vcx, format!("outline-metadata-{key}")).unwrap();
-            assert_eq!(
-                row.size.height,
-                base_height * 2.0 * scale.max(1.0),
-                "{style:?}: {key}"
-            );
-            assert!(title.bottom() <= meta.top(), "{style:?}: {key}");
-            assert!(meta.bottom() <= row.bottom(), "{style:?}: {key}");
-            assert!(meta.right() <= row.right(), "{style:?}: {key}");
-        }
+    vcx.update(|window, cx| {
+        crate::typography::set_font_size(
+            *crate::typography::UiFontSize::ALL.last().unwrap(),
+            window,
+            cx,
+        );
+    });
+    outline.update(vcx, |outline, cx| outline.set_sidebar(false, cx));
+    draw(vcx);
+    let base_height = row_bounds(vcx, format!("outline-row-{}", item_key(API_AUTH)))
+        .unwrap()
+        .size
+        .height;
+    let scale = vcx.update(|_, cx| crate::typography::effective_rem_px(cx) / 16.0);
+    outline.update(vcx, |outline, cx| outline.set_sidebar(true, cx));
+    draw(vcx);
+    assert!(row_bounds(vcx, format!("outline-drift-{}", row_key::chat(CHAT_API))).is_some());
+    for key in [
+        item_key(API_AUTH),
+        row_key::chat(CHAT_AUTH),
+        row_key::chat(CHAT_GHOST),
+    ] {
+        let row = row_bounds(vcx, format!("outline-row-{key}")).unwrap();
+        let title = row_bounds(vcx, format!("outline-title-{key}")).unwrap();
+        let meta = row_bounds(vcx, format!("outline-metadata-{key}")).unwrap();
+        assert_eq!(
+            row.size.height,
+            base_height * 2.0 * scale.max(1.0),
+            "{key}"
+        );
+        assert!(title.bottom() <= meta.top(), "{key}");
+        assert!(meta.bottom() <= row.bottom(), "{key}");
+        assert!(meta.right() <= row.right(), "{key}");
     }
 }
 

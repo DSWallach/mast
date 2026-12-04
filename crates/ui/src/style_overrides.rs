@@ -7,10 +7,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ui_style::{UiLayout, UiStyle, UiStyleId};
+use crate::ui_style::{UiLayout, UiStyle};
 
 pub const FILE_NAME: &str = "style-overrides.json";
 const VERSION: &str = "mast.style-overrides/v1";
+/// The one key under `styles`: the file keeps the v1 shape from when Mast had
+/// several visual styles.
+pub const STYLE_KEY: &str = "default";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -373,7 +376,7 @@ impl Overrides {
                 if ["industrial", "horizon", "area"].contains(&name) {
                     continue;
                 }
-                if name != "default" {
+                if name != STYLE_KEY {
                     tracing::warn!(style = %name, "unknown style");
                     continue;
                 }
@@ -422,15 +425,12 @@ impl Overrides {
     }
 
     pub fn apply(&self, mut style: UiStyle) -> UiStyle {
-        let name = match style.id {
-            UiStyleId::Default => "default",
-        };
         let layout = match style.layout {
             UiLayout::Minimal => "minimal",
             UiLayout::Compact => "compact",
             UiLayout::Guided => "guided",
         };
-        if let Some(overrides) = self.styles.get(name) {
+        if let Some(overrides) = self.styles.get(STYLE_KEY) {
             overrides.tokens.apply(&mut style);
             if let Some(tokens) = overrides.layouts.get(layout) {
                 tokens.apply(&mut style);
@@ -575,7 +575,7 @@ mod tests {
 
     #[test]
     fn removed_style_overrides_are_ignored_without_error() {
-        let original = UiStyle::resolve(UiStyleId::Default, UiLayout::Minimal);
+        let original = UiStyle::resolve(UiLayout::Minimal);
         for name in ["industrial", "horizon", "area"] {
             let overrides = Overrides::parse(&format!(
                 r#"{{"version":"mast.style-overrides/v1","styles":{{"{name}":{{"controlRadius":9,"primaryColour":"success"}}}}}}"#
@@ -592,7 +592,7 @@ mod tests {
     #[test]
     fn empty_overrides_preserve_default_minimal() {
         let directory = tempfile::tempdir().unwrap();
-        let original = UiStyle::resolve(UiStyleId::Default, UiLayout::Minimal);
+        let original = UiStyle::resolve(UiLayout::Minimal);
         assert_eq!(Overrides::load(directory.path()).apply(original), original);
         assert_eq!(Overrides::parse("").apply(original), original);
     }
@@ -602,10 +602,10 @@ mod tests {
         let overrides = Overrides::parse(
             r#"{"version":"mast.style-overrides/v1","styles":{"default":{"controlRadius":8,"panelRadius":"bad","unknown":5,"layouts":{"compact":{"controlRadius":12,"rowHeight":40}}}}}"#,
         );
-        let compact = overrides.apply(UiStyle::resolve(UiStyleId::Default, UiLayout::Compact));
+        let compact = overrides.apply(UiStyle::resolve(UiLayout::Compact));
         assert_eq!(compact.tokens.control_radius, Some(12.0));
         assert_eq!(compact.tokens.sidebar_row_compact_h, 40.0);
-        let minimal = overrides.apply(UiStyle::resolve(UiStyleId::Default, UiLayout::Minimal));
+        let minimal = overrides.apply(UiStyle::resolve(UiLayout::Minimal));
         assert_eq!(minimal.tokens.control_radius, Some(8.0));
         assert_eq!(minimal.tokens.panel_radius, None);
     }
@@ -614,7 +614,7 @@ mod tests {
     fn component_roles_round_trip_and_invalid_values_do_not_hide_neighbours() {
         let input = r#"{"version":"mast.style-overrides/v1","styles":{"default":{"primaryColour":"success","secondaryColour":"invalid","headingFamily":"mono","headingWeight":"bold","trackedCaps":true}}}"#;
         let overrides = Overrides::parse(input);
-        let result = overrides.apply(UiStyle::resolve(UiStyleId::Default, UiLayout::Minimal));
+        let result = overrides.apply(UiStyle::resolve(UiLayout::Minimal));
         assert_eq!(
             result.design_roles.primary_colour,
             Some(ColourRole::Success)
@@ -639,7 +639,7 @@ mod tests {
     fn surface_overrides_merge_independently_and_ignore_invalid_fields() {
         let input = r#"{"version":"mast.style-overrides/v1","styles":{"default":{"surfaces":{"composer":{"border":true,"pageColour":false,"unknown":1},"code":{"border":"bad","pageColour":true},"missing":{"border":true}},"layouts":{"compact":{"surfaces":{"composer":{"border":false}}}}}}}"#;
         let overrides = Overrides::parse(input);
-        let style = overrides.apply(UiStyle::resolve(UiStyleId::Default, UiLayout::Compact));
+        let style = overrides.apply(UiStyle::resolve(UiLayout::Compact));
         let composer = style.design_roles.surface(DesignSurface::Composer);
         assert_eq!(composer.border, Some(false));
         assert_eq!(composer.page_colour, Some(false));
@@ -659,7 +659,7 @@ mod tests {
         let overrides = Overrides::parse(
             r#"{"version":"mast.style-overrides/v1","styles":{"default":{"spacingSmall":7}}}"#,
         );
-        let style = overrides.apply(UiStyle::resolve(UiStyleId::Default, UiLayout::Minimal));
+        let style = overrides.apply(UiStyle::resolve(UiLayout::Minimal));
         assert_eq!(style.spacing_scale().small, 7.0);
     }
 
@@ -668,10 +668,10 @@ mod tests {
         let overrides = Overrides::parse(
             r#"{"version":"mast.style-overrides/v1","styles":{"default":{"detailsBorder":true,"detailsPageSurface":false,"layouts":{"compact":{"detailsBorder":false}}}}}"#,
         );
-        let minimal = overrides.apply(UiStyle::resolve(UiStyleId::Default, UiLayout::Minimal));
+        let minimal = overrides.apply(UiStyle::resolve(UiLayout::Minimal));
         assert_eq!(minimal.design_roles.details_border, Some(true));
         assert_eq!(minimal.design_roles.details_page_surface, Some(false));
-        let compact = overrides.apply(UiStyle::resolve(UiStyleId::Default, UiLayout::Compact));
+        let compact = overrides.apply(UiStyle::resolve(UiLayout::Compact));
         assert_eq!(compact.design_roles.details_border, Some(false));
         assert_eq!(compact.design_roles.details_page_surface, Some(false));
     }
@@ -803,7 +803,7 @@ mod watch_tests {
         let result = watch
             .poll()
             .unwrap()
-            .apply(UiStyle::resolve(UiStyleId::Default, UiLayout::Minimal));
+            .apply(UiStyle::resolve(UiLayout::Minimal));
         assert_eq!(result.tokens.control_radius, Some(9.0));
         assert!(watch.poll().is_none());
         std::fs::remove_file(path).unwrap();

@@ -47,8 +47,7 @@ fn visit(path: &Path, counts: &mut [usize; 4]) {
             counts[0] += count_numeric_call(&source, ".text_size(", "ui_rems(");
             counts[1] += count_numeric_call(&source, ".rounded(", "px(");
             for pattern in [
-                "UiStyleId::Industrial",
-                "UiStyleId::Horizon",
+                "UiStyleId",
                 "ConversationVariant::",
             ] {
                 counts[2] += source.matches(pattern).count();

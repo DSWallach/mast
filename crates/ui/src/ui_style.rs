@@ -1,38 +1,8 @@
 //! Device-local presentation style and its structural metrics.
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
-/// The single remaining visual style. Saved values from removed styles
-/// (`industrial`, `horizon`, `area`) and unknown strings load as `Default`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum UiStyleId {
-    #[default]
-    Default,
-}
-
-impl UiStyleId {
-    pub const ALL: &'static [Self] = &[Self::Default];
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Default => "Default",
-        }
-    }
-    pub const fn recommended_themes(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Default => ("mast-light", "mast-dark"),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for UiStyleId {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer)?;
-        Ok(Self::Default)
-    }
-}
-
-/// Density and guidance are independent of the visual style.
+/// Density and guidance: the three layouts (D-62, D-63).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UiLayout {
@@ -179,7 +149,6 @@ pub struct StyleBehavior {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UiStyle {
-    pub id: UiStyleId,
     pub layout: UiLayout,
     pub tokens: StyleTokens,
     pub behavior: StyleBehavior,
@@ -188,7 +157,6 @@ pub struct UiStyle {
 
 impl UiStyle {
     pub const MINIMAL: Self = Self {
-        id: UiStyleId::Default,
         layout: UiLayout::Minimal,
         tokens: StyleTokens {
             type_scale: 1.0,
@@ -235,7 +203,6 @@ impl UiStyle {
         },
     };
     pub const COMPACT: Self = Self {
-        id: UiStyleId::Default,
         layout: UiLayout::Compact,
         tokens: StyleTokens {
             // 13 px list text renders at 12 px.
@@ -283,7 +250,6 @@ impl UiStyle {
         },
     };
     pub const GUIDED: Self = Self {
-        id: UiStyleId::Default,
         layout: UiLayout::Guided,
         tokens: StyleTokens {
             type_scale: 1.0,
@@ -329,12 +295,6 @@ impl UiStyle {
             detail_columns: true,
         },
     };
-    pub const fn of(id: UiStyleId) -> Self {
-        match id {
-            UiStyleId::Default => Self::MINIMAL,
-        }
-    }
-
     pub const fn type_roles(self) -> TypeRoles {
         TypeRoles {
             label: self.tokens.label_size,
@@ -369,26 +329,13 @@ impl UiStyle {
         }
     }
 
-    /// Combine the look with independently selected density and guidance.
-    pub const fn resolve(id: UiStyleId, layout: UiLayout) -> Self {
-        let mut style = Self::of(id);
-        let layout_style = match layout {
+    /// The preset for `layout`.
+    pub const fn resolve(layout: UiLayout) -> Self {
+        match layout {
             UiLayout::Minimal => Self::MINIMAL,
             UiLayout::Compact => Self::COMPACT,
             UiLayout::Guided => Self::GUIDED,
-        };
-        style.layout = layout;
-        style.tokens.type_scale = layout_style.tokens.type_scale;
-        style.tokens.sidebar_row_compact_h = layout_style.tokens.sidebar_row_compact_h;
-        style.tokens.sidebar_row_extra_h = layout_style.tokens.sidebar_row_extra_h;
-        style.tokens.outline_row_delta = layout_style.tokens.outline_row_delta;
-        style.tokens.rail_width = layout_style.tokens.rail_width;
-        style.tokens.control_size = layout_style.tokens.control_size;
-        style.tokens.control_icon_size = layout_style.tokens.control_icon_size;
-        style.tokens.needs_card_max_h = layout_style.tokens.needs_card_max_h;
-        style.tokens.needs_card_mono_lines = layout_style.tokens.needs_card_mono_lines;
-        style.behavior = layout_style.behavior;
-        style
+        }
     }
 }
 
@@ -409,42 +356,26 @@ pub fn reveal_on_hover<T: gpui::Styled + gpui::InteractiveElement>(
     }
 }
 
-struct UiStyleState(UiStyleId, UiLayout);
+struct UiStyleState(UiLayout);
 impl gpui::Global for UiStyleState {}
-
-pub fn init(id: UiStyleId, cx: &mut gpui::App) {
-    cx.set_global(UiStyleState(id, UiLayout::Minimal));
-}
-
-/// Change the presentation style without saving device settings.
-pub fn set_style_in_memory(id: UiStyleId, cx: &mut gpui::App) {
-    let layout = cx
-        .try_global::<UiStyleState>()
-        .map(|state| state.1)
-        .unwrap_or_default();
-    cx.set_global(UiStyleState(id, layout));
-    crate::typography::reinstall_theme(cx);
-    cx.refresh_windows();
-}
 
 /// Change layout without saving device settings (used by the gallery).
 pub fn set_layout_in_memory(layout: UiLayout, cx: &mut gpui::App) {
-    let id = current(cx).id;
-    cx.set_global(UiStyleState(id, layout));
+    cx.set_global(UiStyleState(layout));
     crate::typography::reinstall_theme(cx);
     cx.refresh_windows();
 }
 
-pub fn init_with_layout(id: UiStyleId, layout: UiLayout, cx: &mut gpui::App) {
-    cx.set_global(UiStyleState(id, layout));
+pub fn init_with_layout(layout: UiLayout, cx: &mut gpui::App) {
+    cx.set_global(UiStyleState(layout));
 }
 
 pub fn current(cx: &gpui::App) -> UiStyle {
-    let (id, layout) = cx
+    let layout = cx
         .try_global::<UiStyleState>()
-        .map(|state| (state.0, state.1))
+        .map(|state| state.0)
         .unwrap_or_default();
-    crate::style_overrides::current(cx).apply(UiStyle::resolve(id, layout))
+    crate::style_overrides::current(cx).apply(UiStyle::resolve(layout))
 }
 
 /// Resolve a style for a single view without changing the application's choice.
@@ -452,11 +383,10 @@ pub fn current(cx: &gpui::App) -> UiStyle {
 /// theme; the original theme and the application global remain unchanged.
 pub fn theme_for_view(
     theme: &crate::theme::Theme,
-    id: UiStyleId,
     layout: UiLayout,
     overrides: &crate::style_overrides::Overrides,
 ) -> crate::theme::Theme {
-    theme.clone().with_ui_style(overrides.apply(UiStyle::resolve(id, layout)))
+    theme.clone().with_ui_style(overrides.apply(UiStyle::resolve(layout)))
 }
 
 pub fn set_layout(layout: UiLayout, window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
@@ -464,28 +394,13 @@ pub fn set_layout(layout: UiLayout, window: &mut gpui::Window, cx: &mut gpui::Ap
     if style.layout == layout {
         return false;
     }
-    cx.set_global(UiStyleState(style.id, layout));
+    cx.set_global(UiStyleState(layout));
     window.set_rem_size(gpui::px(crate::typography::effective_rem_px(cx)));
     crate::typography::reinstall_theme(cx);
     crate::settings::update(crate::settings::SavePolicy::Immediate, cx, |settings| {
         settings.ui_layout = layout
     });
     cx.refresh_windows();
-    true
-}
-
-pub fn set_style(id: UiStyleId, window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
-    if current(cx).id == id {
-        return false;
-    }
-    cx.set_global(UiStyleState(id, current(cx).layout));
-    window.set_rem_size(gpui::px(crate::typography::effective_rem_px(cx)));
-    crate::typography::reinstall_theme(cx);
-    window.set_background_appearance(crate::theme::Theme::of(cx).window_background_appearance());
-    crate::appearance::reapply_window_background(cx);
-    crate::settings::update(crate::settings::SavePolicy::Immediate, cx, |settings| {
-        settings.ui_style = id
-    });
     true
 }
 
@@ -521,85 +436,70 @@ pub fn show_help_cards_again(cx: &mut gpui::App) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn overview_sidebar_behavior_follows_layout() {
-        use super::{UiLayout, UiStyle, UiStyleId};
-        for &id in UiStyleId::ALL {
-            for (layout, compact) in [(UiLayout::Minimal, false), (UiLayout::Compact, true), (UiLayout::Guided, false)] {
-                let behavior = UiStyle::resolve(id, layout).behavior;
-                assert_eq!(behavior.compact_overview_navigation, compact);
-            }
-        }
-    }
     use super::*;
     #[test]
-    fn spacing_and_radius_roles_follow_layout_and_style_independently() {
-        let base = UiStyle::resolve(UiStyleId::Default, UiLayout::Minimal).spacing_scale();
-        for &id in UiStyleId::ALL {
-            let compact = UiStyle::resolve(id, UiLayout::Compact);
-            let guided = UiStyle::resolve(id, UiLayout::Guided);
-            assert_eq!(compact.spacing_scale().small, base.small * 0.75);
-            assert_eq!(guided.spacing_scale().small, base.small * 1.25);
+    fn overview_sidebar_behavior_follows_layout() {
+        for (layout, compact) in [(UiLayout::Minimal, false), (UiLayout::Compact, true), (UiLayout::Guided, false)] {
+            let behavior = UiStyle::resolve(layout).behavior;
+            assert_eq!(behavior.compact_overview_navigation, compact);
+        }
+    }
+    #[test]
+    fn spacing_and_radius_roles_follow_layout() {
+        let base = UiStyle::resolve(UiLayout::Minimal);
+        let compact = UiStyle::resolve(UiLayout::Compact);
+        let guided = UiStyle::resolve(UiLayout::Guided);
+        assert_eq!(compact.spacing_scale().small, base.spacing_scale().small * 0.75);
+        assert_eq!(guided.spacing_scale().small, base.spacing_scale().small * 1.25);
+        assert_eq!(compact.radius_roles().bubble, base.radius_roles().bubble);
+        assert_eq!(guided.type_roles().display, base.type_roles().display);
+    }
+
+    #[test]
+    fn resolve_returns_each_layout_preset() {
+        for (layout, preset) in [
+            (UiLayout::Minimal, UiStyle::MINIMAL),
+            (UiLayout::Compact, UiStyle::COMPACT),
+            (UiLayout::Guided, UiStyle::GUIDED),
+        ] {
+            let resolved = UiStyle::resolve(layout);
+            assert_eq!(resolved, preset);
+            assert_eq!(resolved.layout, layout);
+            // The look (radii) is shared; only density and guidance differ.
+            assert_eq!(resolved.tokens.panel_radius, UiStyle::MINIMAL.tokens.panel_radius);
             assert_eq!(
-                compact.radius_roles().bubble,
-                UiStyle::of(id).radius_roles().bubble
-            );
-            assert_eq!(
-                guided.type_roles().display,
-                UiStyle::of(id).type_roles().display
+                resolved.behavior.labels,
+                match layout {
+                    UiLayout::Minimal | UiLayout::Compact => LabelMode::IconOnly,
+                    UiLayout::Guided => LabelMode::All,
+                }
             );
         }
     }
 
     #[test]
-    fn each_layout_preserves_each_style_look() {
-        for &id in UiStyleId::ALL {
-            let look = UiStyle::of(id);
-            for &layout in UiLayout::ALL {
-                let resolved = UiStyle::resolve(id, layout);
-                assert_eq!(resolved.id, id);
-                assert_eq!(resolved.layout, layout);
-                let layout_metrics = UiStyle::resolve(UiStyleId::Default, layout).tokens;
-                assert_eq!(resolved.tokens.control_size, layout_metrics.control_size);
-                assert_eq!(
-                    resolved.tokens.sidebar_row_compact_h,
-                    layout_metrics.sidebar_row_compact_h
-                );
-                assert_eq!(resolved.tokens.panel_radius, look.tokens.panel_radius);
-                assert_eq!(
-                    resolved.behavior.labels,
-                    match layout {
-                        UiLayout::Minimal => LabelMode::IconOnly,
-                        UiLayout::Compact => LabelMode::IconOnly,
-                        UiLayout::Guided => LabelMode::All,
-                    }
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn removed_styles_load_silently_as_default_and_keep_layout() {
-        for removed in ["industrial", "horizon", "area", "bogus"] {
-            assert_eq!(
-                serde_json::from_str::<UiStyleId>(&format!("\"{removed}\"")).unwrap(),
-                UiStyleId::Default
-            );
-        }
-        assert_eq!(serde_json::to_string(&UiStyleId::Default).unwrap(), "\"default\"");
+    fn old_settings_with_a_style_field_still_load() {
         let directory = tempfile::tempdir().unwrap();
         let path = crate::settings::UiSettings::path(directory.path());
         for (legacy, layout) in [
             ("minimal", UiLayout::Minimal),
             ("dense", UiLayout::Compact),
             ("guided", UiLayout::Guided),
+            ("default", UiLayout::Minimal),
             ("industrial", UiLayout::Minimal),
             ("horizon", UiLayout::Minimal),
             ("area", UiLayout::Minimal),
+            ("bogus", UiLayout::Minimal),
         ] {
-            std::fs::write(&path, format!(r#"{{"uiStyle":"{legacy}"}}"#)).unwrap();
+            std::fs::write(
+                &path,
+                format!(r#"{{"uiStyle":"{legacy}","dismissedHelpCards":["outline"]}}"#),
+            )
+            .unwrap();
             let settings = crate::settings::UiSettings::load(directory.path());
-            assert_eq!((settings.ui_style, settings.ui_layout), (UiStyleId::Default, layout));
+            assert_eq!(settings.ui_layout, layout, "{legacy}");
+            // The rest of the file still loads.
+            assert_eq!(settings.dismissed_help_cards, ["outline"], "{legacy}");
             std::fs::write(
                 &path,
                 format!(r#"{{"uiStyle":"{legacy}","uiLayout":"guided"}}"#),
@@ -610,6 +510,18 @@ mod tests {
                 UiLayout::Guided
             );
         }
+        // A non-string style is ignored too.
+        std::fs::write(&path, r#"{"uiStyle":7,"uiLayout":"compact"}"#).unwrap();
+        assert_eq!(
+            crate::settings::UiSettings::load(directory.path()).ui_layout,
+            UiLayout::Compact
+        );
+        // Saving drops the field.
+        let mut settings = crate::settings::UiSettings::load(directory.path());
+        settings.ui_layout = UiLayout::Guided;
+        let encoded = serde_json::to_string(&settings).unwrap();
+        assert!(!encoded.contains("uiStyle"), "{encoded}");
+        assert!(serde_json::from_str::<crate::settings::UiSettings>(r#"{"uiStyle":"default"}"#).is_ok());
     }
 
     #[test]
@@ -627,32 +539,14 @@ mod tests {
             )
             .unwrap();
             let saved = crate::settings::UiSettings::load(directory.path());
-            assert_eq!(saved.ui_style, UiStyleId::Default);
+            assert_eq!(saved.ui_layout, UiLayout::Minimal);
             assert_eq!(saved.theme_selection.variant_id(mast_theme::Appearance::Light), "mast-light");
             assert_eq!(saved.theme_selection.variant_id(mast_theme::Appearance::Dark), "mast-dark");
         }
     }
 
-    #[test]
-    fn styles_recommend_their_theme_pairs() {
-        assert_eq!(UiStyleId::Default.recommended_themes(), ("mast-light", "mast-dark"));
-    }
-
-    #[test]
-    fn registry_has_unique_labels_and_round_trips() {
-        let mut labels = std::collections::HashSet::new();
-        for &id in UiStyleId::ALL {
-            assert!(!id.label().is_empty());
-            assert!(labels.insert(id.label()));
-            assert_eq!(
-                serde_json::from_str::<UiStyleId>(&serde_json::to_string(&id).unwrap()).unwrap(),
-                id
-            );
-            assert_eq!(UiStyle::of(id).id, id);
-        }
-    }
     #[gpui::test]
-    fn style_switch_preserves_selected_themes(cx: &mut gpui::TestAppContext) {
+    fn layout_switch_preserves_selected_themes(cx: &mut gpui::TestAppContext) {
         use gpui::{Context, Render, Window, div};
         struct Host;
         impl Render for Host {
@@ -664,7 +558,7 @@ mod tests {
         let (_, vcx) = cx.add_window_view(|_, _| Host);
         vcx.update(|_, cx| {
             crate::settings::init(Default::default(), directory.path(), cx);
-            init(UiStyleId::Default, cx);
+            init_with_layout(UiLayout::Minimal, cx);
             crate::appearance::init(
                 crate::appearance::AppearanceMode::Light,
                 mast_theme::ThemeSelection {
@@ -686,7 +580,7 @@ mod tests {
                 crate::theme::Theme::of(cx).variant_id.as_ref(),
                 "github-dark"
             );
-            set_style(UiStyleId::Default, window, cx);
+            assert!(set_layout(UiLayout::Guided, window, cx));
             assert_eq!(
                 crate::theme::Theme::of(cx).variant_id.as_ref(),
                 "github-dark"
@@ -785,7 +679,7 @@ mod tests {
             (UiLayout::Guided, 32.0, 30.0, 1.0, None),
         ];
         for (layout, row, control, scale, rail) in expected {
-            let style = UiStyle::resolve(UiStyleId::Default, layout);
+            let style = UiStyle::resolve(layout);
             assert_eq!(style.tokens.sidebar_row_compact_h, row, "{layout:?} row");
             assert_eq!(style.tokens.control_size, control, "{layout:?} control");
             assert_eq!(style.tokens.type_scale, scale, "{layout:?} type");
@@ -799,7 +693,7 @@ mod tests {
             (UiLayout::Compact, 232.0, 3),
             (UiLayout::Guided, 340.0, 4),
         ] {
-            let style = UiStyle::resolve(UiStyleId::Default, layout);
+            let style = UiStyle::resolve(layout);
             assert_eq!(style.tokens.needs_card_max_h, max_h, "{layout:?} card cap");
             assert_eq!(style.tokens.needs_card_mono_lines, lines, "{layout:?} command lines");
         }
@@ -956,37 +850,5 @@ mod tests {
         assert!(encoded.contains("dismissedHelpCards"));
         let decoded: crate::settings::UiSettings = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.dismissed_help_cards, settings.dismissed_help_cards);
-    }
-    #[test]
-    fn settings_default_unknown_and_dense() {
-        use crate::settings::UiSettings;
-        assert_eq!(UiSettings::default().ui_style, UiStyleId::Default);
-        for json in ["{}", r#"{"uiStyle":"bogus"}"#] {
-            assert_eq!(
-                serde_json::from_str::<UiSettings>(json).unwrap().ui_style,
-                UiStyleId::Default
-            );
-        }
-        let mut settings = UiSettings::default();
-        settings.ui_style = UiStyleId::Default;
-        assert_eq!(
-            serde_json::from_str::<UiSettings>(&serde_json::to_string(&settings).unwrap())
-                .unwrap()
-                .ui_style,
-            UiStyleId::Default
-        );
-    }
-    #[test]
-    fn style_id_defaults_and_round_trips() {
-        assert_eq!(UiStyleId::default(), UiStyleId::Default);
-        assert_eq!(
-            serde_json::from_str::<UiStyleId>("\"unknown\"").unwrap(),
-            UiStyleId::Default
-        );
-        assert_eq!(
-            serde_json::from_str::<UiStyleId>(&serde_json::to_string(&UiStyleId::Default).unwrap())
-                .unwrap(),
-            UiStyleId::Default
-        );
     }
 }

@@ -631,10 +631,10 @@ mod tests {
     #[test]
     fn page_colour_off_leaves_resting_sidebar_and_outline_rows_unpainted() {
         use crate::style_overrides::DesignSurface;
-        use crate::ui_style::{UiLayout, UiStyle, UiStyleId};
+        use crate::ui_style::{UiLayout, UiStyle};
         use gpui::Styled as _;
         let overrides = crate::style_overrides::Overrides::parse(r#"{"version":"mast.style-overrides/v1","styles":{"default":{"surfaces":{"sidebarRow":{"pageColour":false},"outlineRow":{"pageColour":false},"toolbar":{"pageColour":false}}}}}"#);
-        let theme = Theme::dark().with_ui_style(overrides.apply(UiStyle::resolve(UiStyleId::Default, UiLayout::Minimal)));
+        let theme = Theme::dark().with_ui_style(overrides.apply(UiStyle::resolve(UiLayout::Minimal)));
         for surface in [DesignSurface::SidebarRow, DesignSurface::OutlineRow] {
             assert_eq!(design_surface(div(), &theme, surface).style().background, None, "{surface:?}");
         }
@@ -643,18 +643,18 @@ mod tests {
 
     #[test]
     fn design_overrides_change_targeted_shared_surfaces_without_changing_empty_defaults() {
-        use crate::ui_style::{UiLayout, UiStyle, UiStyleId};
+        use crate::ui_style::{UiLayout, UiStyle};
         use gpui::Styled as _;
         let empty = crate::style_overrides::Overrides::default();
         let overrides = crate::style_overrides::Overrides::parse(r#"{"version":"mast.style-overrides/v1","styles":{"default":{"controlRadius":3,"primaryColour":"success","surfaces":{"toolbar":{"border":true,"pageColour":true},"composer":{"border":true},"code":{"pageColour":true},"tool":{"border":true,"pageColour":true}}}}}"#);
-        for id in UiStyleId::ALL {
-            let base_style = UiStyle::resolve(*id, UiLayout::Minimal);
+        for &layout in UiLayout::ALL {
+            let base_style = UiStyle::resolve(layout);
             let base = Theme::dark().with_ui_style(base_style);
             let no_override = Theme::dark().with_ui_style(empty.apply(base_style));
             assert_eq!(toolbar_control(div(), &base, true).style(), toolbar_control(div(), &no_override, true).style());
             assert_eq!(conversation_parts::conversation_input_surface(div(), &base, base.accent, 8.0, base.border).style(), conversation_parts::conversation_input_surface(div(), &no_override, base.accent, 8.0, base.border).style());
         }
-        let base = Theme::dark().with_ui_style(UiStyle::resolve(UiStyleId::Default, UiLayout::Minimal));
+        let base = Theme::dark().with_ui_style(UiStyle::resolve(UiLayout::Minimal));
         let changed = Theme::dark().with_ui_style(overrides.apply(base.ui_style));
         assert_ne!(toolbar_control(div(), &base, true).style(), toolbar_control(div(), &changed, true).style());
         // The default composer border already is `theme.border`, so start from another colour to see the override replace it.
@@ -665,11 +665,9 @@ mod tests {
 
     #[test]
     fn tab_inset_preserves_default_minimal_and_scales_all_other_combinations() {
-        use crate::ui_style::{UiLayout, UiStyle, UiStyleId};
-        for (style, expected) in [(UiStyleId::Default, [8.0, 9.0, 15.0])] {
-            for (&layout, inset) in UiLayout::ALL.iter().zip(expected) {
-                assert_eq!(tab_horizontal_inset(UiStyle::resolve(style, layout)), inset);
-            }
+        use crate::ui_style::{UiLayout, UiStyle};
+        for (&layout, inset) in UiLayout::ALL.iter().zip([8.0, 9.0, 15.0]) {
+            assert_eq!(tab_horizontal_inset(UiStyle::resolve(layout)), inset);
         }
     }
 

@@ -2,7 +2,7 @@ use gpui::{AppContext, Context, Render, Window, div, prelude::*, px, size};
 use image::{RgbaImage, imageops};
 use mast_ui::{
     theme::{Appearance, Theme},
-    ui_style::{UiLayout, UiStyleId},
+    ui_style::UiLayout,
 };
 use std::{
     collections::BTreeMap,
@@ -199,7 +199,6 @@ impl Provenance {
         let path = super::snapshot(
             &format!("preview-footer-{}", std::process::id()),
             size(px(width as f32), px(FOOTER_HEIGHT as f32)),
-            UiStyleId::Default,
             UiLayout::Minimal,
             Appearance::Light,
             |_, cx| cx.new(|_| Footer { branch, revision }),

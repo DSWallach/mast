@@ -1,7 +1,7 @@
 use gpui::{AnyView, App, Entity, Render, Window, div, prelude::*, px, size};
 use mast_ui::{
     theme::{Appearance, Theme},
-    ui_style::{UiLayout, UiStyleId},
+    ui_style::UiLayout,
 };
 use std::path::PathBuf;
 
@@ -113,14 +113,12 @@ impl Render for Controls {
 
 fn initialize(
     data_dir: &std::path::Path,
-    style: UiStyleId,
     layout: UiLayout,
     appearance: Appearance,
     theme_id: &str,
     cx: &mut App,
 ) {
     let mut settings = mast_ui::settings::UiSettings::default();
-    settings.ui_style = style;
     settings.ui_layout = layout;
     match appearance {
         Appearance::Light => {
@@ -162,10 +160,8 @@ fn initialize(
     );
 }
 
-#[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
 pub fn render(
     screen: &str,
-    style: UiStyleId,
     layout: UiLayout,
     theme_id: &str,
     appearance: Appearance,
@@ -182,11 +178,10 @@ pub fn render(
         // The narrow Tracker narrows the window: the docked pane is its settings width, capped by what
         // the sidebar and the chat column leave.
         size(px(if screen == "tracker-docked-narrow" { 1040. } else if screen == "scheduled-beside-sidebar" { 1000. } else if screen == "hand-off-directives-small" { 800. } else { super::preview_width() as f32 }), px(if screen == "space-settings" { 2400. } else if screen == "settings-accounts" { 1250. } else if screen == "scheduled-task-editor" { 1400. } else if screen == "hand-off-directives-small" { 400. } else { 900. })),
-        style,
         layout,
         appearance,
         move |window, cx| {
-            initialize(&data_dir, style, layout, appearance, &theme_id, cx);
+            initialize(&data_dir, layout, appearance, &theme_id, cx);
             let view: AnyView = match screen.as_str() {
                 "chat" => mast_ui::snapshot::chat_fixture(data_dir, cx).into(),
                 "chat-item" => mast_ui::snapshot::chat_item_fixture(data_dir, cx).into(),
@@ -297,7 +292,7 @@ pub fn render(
     Ok(path)
 }
 
-/// A row-per-component comparison of all independent style/layout pairs.
+/// A row-per-component comparison of the three layouts.
 struct ComponentMatrix {
     inputs: Vec<Entity<mast_ui::composer::ComposerInput>>,
 }
@@ -305,7 +300,7 @@ struct ComponentMatrix {
 impl Render for ComponentMatrix {
     fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         use mast_ui::components as c;
-        use mast_ui::ui_style::{UiLayout, UiStyle, UiStyleId};
+        use mast_ui::ui_style::{UiLayout, UiStyle};
         let base = Theme::of(cx).clone();
         let names = [
             "Primary",
@@ -338,14 +333,8 @@ impl Render for ComponentMatrix {
             .flex()
             .h(px(42.))
             .child(div().w(px(150.)).child("Component"));
-        for &style in UiStyleId::ALL {
-            for &layout in UiLayout::ALL {
-                header = header.child(div().w(px(170.)).child(format!(
-                    "{} / {}",
-                    style.label(),
-                    layout.label()
-                )));
-            }
+        for &layout in UiLayout::ALL {
+            header = header.child(div().w(px(170.)).child(layout.label()));
         }
         table = table.child(header);
         for (row, name) in names.into_iter().enumerate() {
@@ -354,12 +343,8 @@ impl Render for ComponentMatrix {
                 .min_h(px(55.))
                 .items_center()
                 .child(div().w(px(150.)).child(name));
-            for (column, (&style, &layout)) in UiStyleId::ALL
-                .iter()
-                .flat_map(|style| UiLayout::ALL.iter().map(move |layout| (style, layout)))
-                .enumerate()
-            {
-                let theme = base.clone().with_ui_style(UiStyle::resolve(style, layout));
+            for (column, &layout) in UiLayout::ALL.iter().enumerate() {
+                let theme = base.clone().with_ui_style(UiStyle::resolve(layout));
                 let id = gpui::SharedString::from(format!("matrix-{row}-{column}"));
                 let element = match row {
                     0..=3 => c::button(
@@ -442,13 +427,11 @@ pub fn render_component_matrix(
     super::snapshot(
         name,
         size(px(1680.), px(1200.)),
-        UiStyleId::Default,
         UiLayout::Minimal,
         appearance,
         move |_window, cx| {
             initialize(
                 &data_dir,
-                UiStyleId::Default,
                 UiLayout::Minimal,
                 appearance,
                 &theme_id,

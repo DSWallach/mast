@@ -755,7 +755,7 @@ fn bare_model(id: &str, label: &str) -> Model {
 
 #[gpui::test]
 fn composer_model_menu_opens_for_each_style(cx: &mut gpui::TestAppContext) {
-    use crate::ui_style::{UiStyle, UiStyleId};
+    use crate::ui_style::UiStyle;
     struct MenuFixture(Entity<Pickers>);
     impl Render for MenuFixture {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -765,11 +765,9 @@ fn composer_model_menu_opens_for_each_style(cx: &mut gpui::TestAppContext) {
             })
         }
     }
-    for style in UiStyleId::ALL.iter().copied() {
+    for style in [UiStyle::MINIMAL] {
         cx.update(|cx| {
-            cx.set_global(
-                Theme::dark().with_ui_style(UiStyle::resolve(style, UiStyle::MINIMAL.layout)),
-            );
+            cx.set_global(Theme::dark().with_ui_style(style));
             crate::composer::init(cx, Default::default());
         });
         let (fixture, window) = cx.add_window_view(|window, cx| {

@@ -2410,10 +2410,10 @@ mod tests {
 
     #[gpui::test]
     fn tracker_controls_render_and_accept_clicks_in_each_style(cx: &mut TestAppContext) {
-        for style in crate::ui_style::UiStyleId::ALL {
+        for layout in crate::ui_style::UiLayout::ALL {
             for dark in [false, true] {
                 let theme = if dark { Theme::dark() } else { Theme::light() }
-                    .with_ui_style(crate::ui_style::UiStyle::resolve(*style, crate::ui_style::UiLayout::Minimal));
+                    .with_ui_style(crate::ui_style::UiStyle::resolve(*layout));
                 let clicked = Arc::new(AtomicBool::new(false));
                 let recorded = clicked.clone();
                 let (_, cx) = cx.add_window_view(move |_, _| TrackerControls { theme, clicked: recorded });

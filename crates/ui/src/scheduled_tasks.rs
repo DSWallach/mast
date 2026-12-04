@@ -2800,7 +2800,6 @@ mod tests {
         let path = crate::snapshot::render_to_png(
             "scheduled-run-cleanup",
             gpui::size(px(850.0), px(700.0)),
-            crate::ui_style::UiStyleId::Default,
             crate::theme::Appearance::Light,
             |_, cx| {
                 let _ = crate::typography::register_fonts(cx);
@@ -2872,7 +2871,6 @@ mod tests {
                 crate::snapshot::render_to_png(
                     &format!("scheduled-task-retention-editor-{host}-{name}"),
                     gpui::size(px(850.0), px(1500.0)),
-                    crate::ui_style::UiStyleId::Default,
                     appearance,
                     |_, cx| {
                         let _ = crate::typography::register_fonts(cx);
@@ -2923,7 +2921,6 @@ mod tests {
             crate::snapshot::render_to_png(
                 &format!("scheduled-task-list-retired-{name}"),
                 gpui::size(px(850.0), px(700.0)),
-                crate::ui_style::UiStyleId::Default,
                 appearance,
                 |_, cx| {
                     let _ = crate::typography::register_fonts(cx);

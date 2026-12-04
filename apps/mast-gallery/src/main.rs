@@ -53,7 +53,6 @@ const STORIES: [(Story, &str); 6] = [
 
 struct GalleryState {
     story: Story,
-    style: ui_style::UiStyleId,
     layout: ui_style::UiLayout,
     dark: bool,
     themes: mast_theme::ThemeSelection,
@@ -72,7 +71,6 @@ impl GalleryState {
         let settings = settings::UiSettings::default();
         let mut result = Self {
             story: Story::Controls,
-            style: settings.ui_style,
             layout: settings.ui_layout,
             dark: false,
             themes: settings.theme_selection,
@@ -102,13 +100,6 @@ impl GalleryState {
                         stories::STORIES.iter().find(|(_, label)| *label == value)
                     {
                         result.story = Story::Component(story);
-                    }
-                }
-                "style" => {
-                    if let Some(&style) =
-                        ui_style::UiStyleId::ALL.iter().find(|s| s.label() == value)
-                    {
-                        result.style = style;
                     }
                 }
                 "layout" => {
@@ -154,8 +145,7 @@ impl GalleryState {
         }
         .unwrap_or("Controls");
         let contents = format!(
-            "story={label}\nstyle={}\nlayout={}\ndark={}\nlight_theme={}\ndark_theme={}\n",
-            self.style.label(),
+            "story={label}\nlayout={}\ndark={}\nlight_theme={}\ndark_theme={}\n",
             self.layout.label(),
             self.dark,
             self.themes.light,
@@ -163,15 +153,6 @@ impl GalleryState {
         );
         std::fs::write(path, contents)
     }
-}
-
-fn gallery_styles() -> &'static [ui_style::UiStyleId] {
-    ui_style::UiStyleId::ALL
-}
-
-fn switch_style(id: ui_style::UiStyleId, window: &mut Window, cx: &mut App) {
-    ui_style::set_style_in_memory(id, cx);
-    window.set_rem_size(px(typography::effective_rem_px(cx)));
 }
 
 #[cfg(test)]
@@ -192,11 +173,9 @@ fn apply_themes(
 
 impl Gallery {
     fn save_state(&self, cx: &App) {
-        let style = ui_style::current(cx);
         GalleryState {
             story: self.story,
-            style: style.id,
-            layout: style.layout,
+            layout: ui_style::current(cx).layout,
             dark: self.dark,
             themes: self.themes.clone(),
         }
@@ -308,11 +287,6 @@ impl Render for Gallery {
                             };
                             ui_style::set_layout_in_memory(layout, cx);
                             window.set_rem_size(px(typography::effective_rem_px(cx)));
-                        } else {
-                            let Some(&style) = gallery_styles().get(index - 1) else {
-                                return;
-                            };
-                            switch_style(style, window, cx);
                         }
                     }
                 }
@@ -416,23 +390,6 @@ impl Render for Gallery {
                         div()
                             .flex()
                             .gap(px(8.))
-                            .children(gallery_styles().iter().copied().enumerate().map(
-                                |(index, id)| {
-                                    div()
-                                        .id(("style", index))
-                                        .px(px(8.))
-                                        .py(px(4.))
-                                        .rounded(px(4.))
-                                        .bg(theme.surface_raised)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            switch_style(id, window, cx);
-                                            this.save_state(cx);
-                                            cx.notify();
-                                        }))
-                                        .child(format!("{} {:?}", index + 1, id))
-                                },
-                            ))
                             .children(ui_style::UiLayout::ALL.iter().copied().enumerate().map(
                                 |(index, layout)| {
                                     div()
@@ -708,7 +665,7 @@ fn init(cx: &mut App, data_dir: &std::path::Path, override_dir: &std::path::Path
     let saved = GalleryState::load();
     settings::init(settings.clone(), data_dir, cx);
     let fonts = typography::register_fonts(cx);
-    ui_style::init_with_layout(saved.style, saved.layout, cx);
+    ui_style::init_with_layout(saved.layout, cx);
     mast_ui::style_overrides::init_read_only(override_dir.to_path_buf(), cx);
     mast_ui::composer::init(cx, settings.composer_send_behavior);
     mast_ui::history::init(
@@ -809,7 +766,6 @@ mod tests {
             mast_ui::snapshot::render_to_png(
                 name,
                 gpui::size(px(2200.), px(800.)),
-                ui_style::UiStyleId::Default,
                 mast_ui::theme::Appearance::Light,
                 |_, cx| {
                     init(cx, dir.path(), dir.path());
@@ -829,7 +785,6 @@ mod tests {
             mast_ui::snapshot::render_to_png(
                 name,
                 gpui::size(px(1600.), px(1000.)),
-                ui_style::UiStyleId::Default,
                 mast_ui::theme::Appearance::Light,
                 |window, cx| {
                     init(cx, dir.path(), dir.path());
@@ -852,7 +807,6 @@ mod tests {
         let path = dir.path().join("state");
         let mut state = GalleryState::load_from(None);
         state.story = Story::Component(stories::Story::Code);
-        state.style = ui_style::UiStyleId::Default;
         state.layout = ui_style::UiLayout::Guided;
         state.dark = true;
         state.themes.light = "github-light".into();
@@ -860,27 +814,25 @@ mod tests {
         state.save_to(&path).unwrap();
         let restored = GalleryState::load_from(Some(&path));
         assert!(restored.story == state.story);
-        assert_eq!(restored.style, state.style);
         assert_eq!(restored.layout, state.layout);
         assert_eq!(restored.dark, state.dark);
         assert_eq!(restored.themes.light, state.themes.light);
         assert_eq!(restored.themes.dark, state.themes.dark);
+        // A state file from before styles went still loads.
+        std::fs::write(&path, "story=Code\nstyle=Default\nlayout=Compact\ndark=true\n").unwrap();
+        assert_eq!(GalleryState::load_from(Some(&path)).layout, ui_style::UiLayout::Compact);
         #[cfg(target_os = "macos")]
         for (screen, _) in screens::SCREENS {
-            for &style in ui_style::UiStyleId::ALL {
-                for &layout in ui_style::UiLayout::ALL {
-                    state.story = Story::Screen(screen);
-                    state.style = style;
-                    state.layout = layout;
-                    state.save_to(&path).unwrap();
-                    let restored = GalleryState::load_from(Some(&path));
-                    assert!(restored.story == state.story);
-                    assert_eq!(restored.style, style);
-                    assert_eq!(restored.layout, layout);
-                    assert!(restored.dark);
-                    assert_eq!(restored.themes.light, "github-light");
-                    assert_eq!(restored.themes.dark, "github-dark");
-                }
+            for &layout in ui_style::UiLayout::ALL {
+                state.story = Story::Screen(screen);
+                state.layout = layout;
+                state.save_to(&path).unwrap();
+                let restored = GalleryState::load_from(Some(&path));
+                assert!(restored.story == state.story);
+                assert_eq!(restored.layout, layout);
+                assert!(restored.dark);
+                assert_eq!(restored.themes.light, "github-light");
+                assert_eq!(restored.themes.dark, "github-dark");
             }
         }
     }
@@ -906,21 +858,14 @@ mod tests {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 use mast_ui::components::{ButtonSize, ButtonVariant, button};
                 let base = Theme::of(cx);
-                let default = ui_style::theme_for_view(
-                    base,
-                    ui_style::UiStyleId::Default,
-                    ui_style::UiLayout::Minimal,
+                let default = ui_style::theme_for_view(base, ui_style::UiLayout::Minimal,
                     &mast_ui::style_overrides::current(cx),
                 );
-                let plain = ui_style::theme_for_view(
-                    base,
-                    ui_style::UiStyleId::Default,
-                    ui_style::UiLayout::Minimal,
+                let plain = ui_style::theme_for_view(base, ui_style::UiLayout::Minimal,
                     &mast_ui::style_overrides::Overrides::default(),
                 );
                 assert_eq!(plain.ui_style.tokens.control_radius, None);
                 assert_eq!(default.ui_style.tokens.control_radius, Some(23.0));
-                assert_eq!(ui_style::current(cx).id, ui_style::UiStyleId::Default);
                 div()
                     .flex()
                     .child(button(
@@ -993,16 +938,10 @@ mod tests {
         cx.update(|cx| {
             let base = Theme::of(cx);
             let overrides = mast_ui::style_overrides::current(cx);
-            let compact = ui_style::theme_for_view(
-                base,
-                ui_style::UiStyleId::Default,
-                ui_style::UiLayout::Compact,
+            let compact = ui_style::theme_for_view(base, ui_style::UiLayout::Compact,
                 &overrides,
             );
-            let minimal = ui_style::theme_for_view(
-                base,
-                ui_style::UiStyleId::Default,
-                ui_style::UiLayout::Minimal,
+            let minimal = ui_style::theme_for_view(base, ui_style::UiLayout::Minimal,
                 &overrides,
             );
             assert_eq!(compact.ui_style.tokens.control_radius, Some(19.0));
@@ -1012,12 +951,11 @@ mod tests {
                 compact.ui_style.design_roles.surface(surface).border,
                 Some(true)
             );
-            assert_eq!(ui_style::current(cx).id, ui_style::UiStyleId::Default);
         });
     }
 
     #[gpui::test]
-    fn stories_render_in_each_style_and_appearance(cx: &mut gpui::TestAppContext) {
+    fn stories_render_in_each_appearance(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         cx.update(|cx| init(cx, dir.path(), dir.path()));
         let window = cx.add_window(|window, cx| {
@@ -1025,41 +963,38 @@ mod tests {
             window.focus(&focus, cx);
             gallery(focus, dir.path().to_owned(), cx)
         });
-        for &style in gallery_styles() {
-            for mode in [
-                appearance::AppearanceMode::Light,
-                appearance::AppearanceMode::Dark,
-            ] {
-                cx.update(|cx| switch_appearance(mode, cx));
-                for (story, _) in STORIES {
-                    window
-                        .update(cx, |gallery, _, cx| {
-                            gallery.story = story;
-                            gallery.menu_open = story == Story::Controls;
-                            gallery.toggled = true;
-                            cx.notify();
-                        })
-                        .unwrap();
-                    cx.update_window(window.into(), |_, window, cx| {
-                        switch_style(style, window, cx);
-                        window.refresh();
-                        window.draw(cx).clear();
+        for mode in [
+            appearance::AppearanceMode::Light,
+            appearance::AppearanceMode::Dark,
+        ] {
+            cx.update(|cx| switch_appearance(mode, cx));
+            for (story, _) in STORIES {
+                window
+                    .update(cx, |gallery, _, cx| {
+                        gallery.story = story;
+                        gallery.menu_open = story == Story::Controls;
+                        gallery.toggled = true;
+                        cx.notify();
                     })
                     .unwrap();
-                }
-                for &(story, _) in stories::STORIES {
-                    window
-                        .update(cx, |gallery, _, cx| {
-                            gallery.story = Story::Component(story);
-                            cx.notify();
-                        })
-                        .unwrap();
-                    cx.update_window(window.into(), |_, window, cx| {
-                        window.refresh();
-                        window.draw(cx).clear();
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+            }
+            for &(story, _) in stories::STORIES {
+                window
+                    .update(cx, |gallery, _, cx| {
+                        gallery.story = Story::Component(story);
+                        cx.notify();
                     })
                     .unwrap();
-                }
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear();
+                })
+                .unwrap();
             }
         }
     }

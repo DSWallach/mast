@@ -8,7 +8,7 @@ mod test_isolation;
 use gpui::{Hsla, Rgba, div, prelude::*, px, rgb, size};
 use mast_ui::{
     theme::{Appearance, Theme},
-    ui_style::{UiLayout, UiStyleId},
+    ui_style::UiLayout,
 };
 use std::{cell::Cell, rc::Rc};
 
@@ -39,7 +39,6 @@ fn render(name: &str, width: f32, height: f32) -> anyhow::Result<(image::RgbaIma
     let path = mast_ui::snapshot::render_to_png_with_layout(
         name,
         size(px(width), px(height)),
-        UiStyleId::Default,
         UiLayout::Minimal,
         Appearance::Light,
         move |_, cx| cx.new(|_| Swatches(painted)),

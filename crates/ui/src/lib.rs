@@ -279,7 +279,7 @@ pub fn run_app(config: UiConfig) {
             .in_scope(|| typography::register_fonts(cx));
         // Typography first: theme installation reads the effective family, so
         // the first frame has the final font and palette without a flash.
-        ui_style::init_with_layout(ui_settings.ui_style, ui_settings.ui_layout, cx);
+        ui_style::init_with_layout(ui_settings.ui_layout, cx);
         style_overrides::init(data_dir.clone(), cx);
         typography::init(
             ui_settings.ui_font_family.clone(),

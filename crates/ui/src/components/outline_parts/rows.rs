@@ -347,7 +347,6 @@ pub fn outline_waiting_section(theme: &Theme) -> Div {
 
 /// Preserve the original Default Minimal footer while sizing Archive in other appearances.
 pub fn outline_details_footer(archived: bool, theme: &Theme) -> Div {
-    let original = theme.ui_style.id == crate::ui_style::UiStyleId::Default
-        && theme.ui_style.layout == crate::ui_style::UiLayout::Minimal;
+    let original = theme.ui_style.layout == crate::ui_style::UiLayout::Minimal;
     div().when(!archived && !original, |el| el.flex().items_start())
 }

@@ -3,7 +3,7 @@ use gpui::{AnyElement, div, prelude::*, px};
 use mast_ui::{
     components as c,
     theme::Theme,
-    ui_style::{self, UiStyleId},
+    ui_style,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,9 +241,7 @@ pub fn grid(
         .gap(px(8.))
         .child(
             div().flex().child(div().w(px(100.))).children(
-                UiStyleId::ALL
-                    .iter()
-                    .map(|id| div().flex_1().child(id.label())),
+                [layout].map(|layout| div().flex_1().child(layout.label())),
             ),
         )
         .children(STATES.iter().enumerate().map(|(row, &(state, label))| {
@@ -252,8 +250,8 @@ pub fn grid(
                 .gap(px(8.))
                 .items_center()
                 .child(div().w(px(92.)).child(label))
-                .children(UiStyleId::ALL.iter().enumerate().map(|(column, &style)| {
-                    let view_theme = ui_style::theme_for_view(theme, style, layout, overrides);
+                .children([layout].into_iter().enumerate().map(|(column, layout)| {
+                    let view_theme = ui_style::theme_for_view(theme, layout, overrides);
                     div()
                         .flex_1()
                         .min_w_0()
@@ -281,11 +279,11 @@ pub fn board(theme: &Theme, overrides: &mast_ui::style_overrides::Overrides) -> 
         .flex()
         .gap(px(16.))
         .children(
-            UiStyleId::ALL
-                .iter()
+            [layout]
+                .into_iter()
                 .enumerate()
-                .map(|(style_index, &style)| {
-                    let view = ui_style::theme_for_view(theme, style, layout, overrides);
+                .map(|(style_index, layout)| {
+                    let view = ui_style::theme_for_view(theme, layout, overrides);
                     let lanes: [(&str, &[&str]); 4] = [
                         ("Needs you", &["Review the design", "Choose a theme"]),
                         ("Running", &["Build the gallery", "Check component states"]),
@@ -298,7 +296,7 @@ pub fn board(theme: &Theme, overrides: &mast_ui::style_overrides::Overrides) -> 
                         .flex()
                         .flex_col()
                         .gap(px(12.))
-                        .child(div().text_color(view.text).child(style.label()))
+                        .child(div().text_color(view.text).child(layout.label()))
                         .child(div().flex().gap(px(8.)).children(
                             lanes.into_iter().enumerate().map(|(lane, (name, items))| {
                                 let color = match lane {

@@ -18,7 +18,7 @@ use gpui::{
 };
 use mast_ui::{
     theme::{Appearance, Theme},
-    ui_style::{self, UiLayout, UiStyleId},
+    ui_style::UiLayout,
 };
 
 fn headless(data: &std::path::Path) -> (HeadlessAppContext, AnyWindowHandle) {
@@ -45,7 +45,6 @@ fn headless_with(
             // Settle: animations jump to their end state.
             cx.set_reduce_motion(true);
             let mut s = mast_ui::settings::UiSettings::default();
-            s.ui_style = UiStyleId::Default;
             s.ui_layout = UiLayout::Minimal;
             s.appearance = mast_ui::appearance::AppearanceMode::Dark;
             mast_ui::settings::init(s.clone(), &dd2, cx);
@@ -76,7 +75,6 @@ fn headless_with(
                 mast_theme::SurfacePreference::default(),
                 cx,
             );
-            let _ = ui_style::UiStyleId::Default;
         });
         cx.open_window(size(px(1200.), px(800.)), move |_, cx| open(dd, cx))
             .expect("open window")

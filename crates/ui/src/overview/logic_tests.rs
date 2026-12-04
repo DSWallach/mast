@@ -2008,7 +2008,6 @@ fn scheduled_task_rows_snapshot() -> anyhow::Result<()> {
             crate::snapshot::render_to_png(
                 &format!("scheduled-task-rows-{name}-{}", width as u32),
                 gpui::size(px(width), px(480.0)),
-                crate::ui_style::UiStyleId::Default,
                 appearance,
                 |_, cx| {
                     let _ = crate::typography::register_fonts(cx);
@@ -2058,7 +2057,6 @@ fn scheduled_task_outline_snapshot() -> anyhow::Result<()> {
         crate::snapshot::render_to_png(
             &format!("scheduled-task-outline-{name}"),
             gpui::size(px(1100.0), px(480.0)),
-            crate::ui_style::UiStyleId::Default,
             appearance,
             |_, cx| {
                 let _ = crate::typography::register_fonts(cx);
@@ -2805,7 +2803,7 @@ fn role_stripes_sit_at_the_row_indent_in_every_layout(cx: &mut gpui::TestAppCont
     };
     for layout in UiLayout::ALL.iter().copied() {
         vcx.update(|_, cx| {
-            let style = crate::ui_style::UiStyle::resolve(crate::ui_style::UiStyleId::Default, layout);
+            let style = crate::ui_style::UiStyle::resolve(layout);
             cx.set_global(Theme::default().with_ui_style(style));
         });
         draw(vcx);

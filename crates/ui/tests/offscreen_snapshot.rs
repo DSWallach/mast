@@ -6,7 +6,7 @@ mod test_isolation;
 use gpui::{div, prelude::*, px, size};
 use mast_ui::{
     theme::{Appearance, Theme},
-    ui_style::{self, UiLayout, UiStyleId},
+    ui_style::{self, UiLayout},
 };
 use std::path::Path;
 
@@ -44,7 +44,6 @@ fn render_style_rows_offscreen() -> anyhow::Result<()> {
             let path = mast_ui::snapshot::render_to_png_with_layout(
                 &name,
                 size(px(240.), px(60.)),
-                UiStyleId::Default,
                 layout,
                 appearance,
                 |_, cx| cx.new(|_| MenuRow),
@@ -85,7 +84,6 @@ fn render_chat_shell_offscreen() -> anyhow::Result<()> {
             let path = mast_ui::snapshot::render_to_png_with_layout(
                 &name,
                 size(px(1100.), px(800.)),
-                UiStyleId::Default,
                 layout,
                 appearance,
                 move |_, cx| {
@@ -182,7 +180,6 @@ fn render_walkthrough_offscreen() -> anyhow::Result<()> {
             let path = mast_ui::snapshot::render_to_png_with_layout(
                 &name,
                 size(px(640.), px(800.)),
-                UiStyleId::Default,
                 layout,
                 appearance,
                 |_, cx| mast_ui::snapshot::walkthrough_fixture(cx),
@@ -224,7 +221,6 @@ fn render_outline_offscreen() -> anyhow::Result<()> {
             let path = mast_ui::snapshot::render_to_png_with_layout(
                 &name,
                 size(px(1100.), px(800.)),
-                UiStyleId::Default,
                 layout,
                 appearance,
                 move |_, cx| {

@@ -24,7 +24,7 @@ fn resolve_data_dir(mut env: impl FnMut(&str) -> Option<OsString>) -> (PathBuf, 
 mod tests {
     use super::*;
     use mast_ui::settings::UiSettings;
-    use mast_ui::ui_style::{UiLayout, UiStyleId};
+    use mast_ui::ui_style::UiLayout;
 
     fn resolve(vars: &[(&str, &str)]) -> (PathBuf, &'static str) {
         resolve_data_dir(|name| {
@@ -99,7 +99,7 @@ mod tests {
         );
         assert!(!resolved.0.exists());
         let settings = UiSettings::load(&resolved.0);
-        assert_eq!(settings.ui_style, UiStyleId::Default);
+        assert_eq!(settings.ui_layout, UiLayout::Minimal);
         assert!(settings.open_web_links_in_mast);
         assert_eq!(
             std::fs::read_to_string(UiSettings::path(&legacy_zeron)).unwrap(),

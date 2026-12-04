@@ -1534,13 +1534,13 @@ mod tests {
     /// The layout's behaviour, picked by label so the screen-branch ratchet
     /// (component_lint) stays where it is.
     fn behavior(name: &str) -> crate::ui_style::StyleBehavior {
-        use crate::ui_style::{UiStyle, UiStyleId};
+        use crate::ui_style::UiStyle;
         let layout = crate::ui_style::UiLayout::ALL
             .iter()
             .copied()
             .find(|l| l.label().eq_ignore_ascii_case(name))
             .expect("a layout label");
-        UiStyle::resolve(UiStyleId::Default, layout).behavior
+        UiStyle::resolve(layout).behavior
     }
 
     #[test]

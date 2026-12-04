@@ -1791,12 +1791,11 @@ impl AppearancePage {
 
         if self.theme_menu(appearance_kind).get().is_some() {
             let closing = self.theme_menu(appearance_kind).closing_since();
-            let style = crate::settings::current(cx).ui_style;
-            let pair = style.recommended_themes();
+            // Mast's own pair leads each menu.
             let recommended = if appearance_kind.is_light() {
-                pair.0
+                "mast-light"
             } else {
-                pair.1
+                "mast-dark"
             };
             let mut variants = registry
                 .variants_for(model_appearance(appearance_kind))

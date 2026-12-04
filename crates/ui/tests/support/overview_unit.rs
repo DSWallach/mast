@@ -518,7 +518,7 @@
     fn compact_layout_shows_overview_and_survives_shell_saves(cx: &mut TestAppContext) {
         let (_dir, shell, vcx) = setup(cx);
         vcx.update(|window, cx| {
-            crate::ui_style::init_with_layout(crate::ui_style::UiStyleId::Default, crate::ui_style::UiLayout::default(), cx);
+            crate::ui_style::init_with_layout(crate::ui_style::UiLayout::default(), cx);
             assert!(crate::ui_style::set_layout(Compact, window, cx));
         });
         shell.update(vcx, |shell, cx| {

@@ -1751,11 +1751,7 @@ mod tests {
         cx.update(|cx| {
             gpui_base::init(cx);
             cx.set_global(Theme::dark());
-            crate::ui_style::init_with_layout(
-                crate::ui_style::UiStyleId::ALL[0],
-                layout("minimal"),
-                cx,
-            );
+            crate::ui_style::init_with_layout(layout("minimal"), cx);
         });
         let (review, files) = fixture();
         let (view, vcx) = cx.add_window_view(|_, cx| Walkthrough {
@@ -1791,11 +1787,7 @@ mod tests {
         assert_eq!(keys(vcx), (false, false), "a closed pane lets esc through");
         view.update(vcx, |view, cx| view.open_pane(cx));
         vcx.update(|_, cx| {
-            crate::ui_style::init_with_layout(
-                crate::ui_style::UiStyleId::ALL[0],
-                layout("compact"),
-                cx,
-            )
+            crate::ui_style::init_with_layout(layout("compact"), cx)
         });
         assert_eq!(keys(vcx), (true, true), "Compact: esc and ⌘J both belong to the pane");
     }
