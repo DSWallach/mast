@@ -908,9 +908,7 @@ async fn quota_status_reads_account_caches_and_only_the_authorized_chat() {
                 .unwrap();
         }
     }
-    core.workspace.create_chat_with_parent(
-        "successor", Some("space"), Some(&core.device_id), None, None, Some("manager".into()),
-    ).unwrap();
+    core.workspace.create_chat("successor", Some("space"), None, None, None).unwrap();
     core.workspace.set_chat_launch_role_if_absent("successor", mast_proto::LaunchRole::Coordinator).unwrap();
     rpc.work_outline().mutate(&WorkOutlineMutation::AssignChatToWorkItem(mast_proto::AssignChatToWorkItemParams {
         chat_id: "successor".into(), work_item_id: scope,

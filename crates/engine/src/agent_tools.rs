@@ -678,12 +678,12 @@ pub(crate) fn narrowed_catalog_role(
 
     if is_review_launch_role(stored) {
         Some(Verifier)
-    } else if stored == Some("coordinator") && assigned_catalog_role(spec) != Some(Verifier) {
-        Some(mast_proto::AgentRoleProfile::Coordinator)
-    } else if stored == Some("worker") && spec.is_none() {
-        Some(Worker)
     } else {
-        assigned_catalog_role(spec)
+        assigned_catalog_role(spec).or(match stored {
+            Some("coordinator") => Some(mast_proto::AgentRoleProfile::Coordinator),
+            Some("worker") if spec.is_none() => Some(Worker),
+            _ => None,
+        })
     }
 }
 
@@ -1883,12 +1883,15 @@ impl AgentToolsService {
             Some(StandingRoleKind::Coordinator) => Some(AgentRoleProfile::Coordinator),
             // A Lead a paired Manager started here holds no role row.
             _ if self.workspace.peer_lead_item(&context.grant.chat_id).is_some() => Some(AgentRoleProfile::Lead),
-            _ if context.chat_has_parent => {
-                let spec = self.workspace.chat_task_spec(&context.grant.chat_id, &context.grant.space_id);
+            _ => {
                 let stored = self.workspace.chat_launch_role(&context.grant.chat_id);
-                narrowed_catalog_role(stored.as_deref(), spec.as_ref())
+                if context.chat_has_parent || stored.as_deref() == Some("coordinator") {
+                    let spec = self.workspace.chat_task_spec(&context.grant.chat_id, &context.grant.space_id);
+                    narrowed_catalog_role(stored.as_deref(), spec.as_ref())
+                } else {
+                    None
+                }
             }
-            _ => None,
         }
     }
 
@@ -5674,8 +5677,9 @@ mod tests {
             (Some("worker"), Some(&coordinator), None),
             (Some("worker"), Some(&optional), None),
             (Some("unknown"), None, None),
-            (Some("coordinator"), None, None),
+            (Some("coordinator"), None, Some(mast_proto::AgentRoleProfile::Coordinator)),
             (Some("coordinator"), Some(&worker), Some(Worker)),
+            (Some("coordinator"), Some(&reviewer), Some(Verifier)),
         ] {
             assert_eq!(narrowed_catalog_role(stored, spec), expected, "stored {stored:?}, spec {spec:?}");
         }
