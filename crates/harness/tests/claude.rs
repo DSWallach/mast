@@ -167,6 +167,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok"}'
         claude_worker_setting_sources: None,
         tool_policy: None,
         autonomous_leaf: false,
+        keep_user_mast_servers: true,
         server_name: "mast-agent".into(),
         command: "/opt/mast/bin/mast".into(),
         args: vec!["mcp".into()],
@@ -1050,3 +1051,93 @@ async fn read_only_run_spawns_with_denied_tools_and_no_bypass() {
 
 #[path = "../../../test_support/isolation.rs"]
 mod test_isolation;
+
+/// A Mast-launched run leaves the user's own `mast mcp` servers out (any
+/// scope, matched by command), keeps every other server, and never writes the
+/// user's `.claude.json`; `keep_user_mast_servers` puts them back.
+#[tokio::test]
+async fn user_mast_mcp_servers_are_denied_for_mast_runs_unless_kept() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("claude");
+    std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\0' \"$@\" > argv\nIFS= read -r first || exit 1\n\
+printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}'\n").unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cwd = dir.path().join("project");
+    std::fs::create_dir(&cwd).unwrap();
+    let cwd_text = cwd.to_string_lossy().into_owned();
+    let user_config = serde_json::json!({
+        "mcpServers": {
+            "mast-local": {"type":"stdio","command":"/home/u/.local/bin/mast","args":["mcp"]},
+            "mast-desktop": {"type":"stdio","command":"/home/u/.local/bin/mast","args":["mcp","--peer","desktop"]},
+            "notes": {"type":"stdio","command":"notes"}
+        },
+        "projects": {cwd_text.clone(): {"mcpServers": {
+            "here": {"type":"stdio","command":"mast","args":["mcp"]}
+        }}}
+    });
+    let user_text = user_config.to_string();
+    std::fs::write(dir.path().join(".claude.json"), &user_text).unwrap();
+    std::fs::write(cwd.join(".mcp.json"), serde_json::json!({"mcpServers": {
+        "team": {"command":"./tools/mast","args":["mcp"]},
+        "db": {"command":"pg-mcp"}
+    }}).to_string()).unwrap();
+    let harness = ClaudeHarness::new()
+        .with_executable(exe)
+        .with_account_home(dir.path())
+        .with_agent_tools_dir(dir.path().join("agent-tools"));
+    let mut req = request("hello");
+    req.cwd = cwd_text;
+    let mut tools = mast_harness::AgentToolsInjection {
+        claude_worker_setting_sources: None,
+        tool_policy: None,
+        autonomous_leaf: false,
+        keep_user_mast_servers: false,
+        server_name: "mast-agent".into(),
+        command: "/home/u/.local/bin/mast".into(),
+        args: vec!["mcp".into()],
+        env: [("MAST_AGENT_TOKEN".into(), "private".into())].into(),
+    };
+    let argv = || {
+        let bytes = std::fs::read(cwd.join("argv")).unwrap();
+        String::from_utf8(bytes).unwrap().trim_end_matches('\0').split('\0').map(str::to_owned).collect::<Vec<_>>()
+    };
+    let settings = |args: &[String]| {
+        args.windows(2)
+            .find(|pair| pair[0] == "--settings")
+            .map(|pair| serde_json::from_str::<serde_json::Value>(&pair[1]).unwrap())
+    };
+
+    let (run, _steer, _token) = controls("A");
+    let events: Vec<_> = harness.run_with_agent_tools(req.clone(), run, tools.clone())
+        .await.unwrap().collect().await;
+    assert!(events.iter().any(|event| matches!(event, Ok(AgentEvent::Done {
+        status: DoneStatus::Completed, ..
+    }))), "{events:?}");
+    let args = argv();
+    assert!(args.iter().any(|arg| arg == "--mcp-config"), "{args:?}");
+    assert!(!args.iter().any(|arg| arg == "--strict-mcp-config"), "{args:?}");
+    assert_eq!(
+        settings(&args).expect("--settings")["deniedMcpServers"],
+        serde_json::json!([
+            {"serverName": "here"}, {"serverName": "mast-desktop"},
+            {"serverName": "mast-local"}, {"serverName": "team"},
+        ]),
+    );
+    assert_eq!(std::fs::read_to_string(dir.path().join(".claude.json")).unwrap(), user_text);
+
+    tools.keep_user_mast_servers = true;
+    let (run, _steer, _token) = controls("A");
+    let _ = harness.run_with_agent_tools(req.clone(), run, tools.clone())
+        .await.unwrap().collect::<Vec<_>>().await;
+    let args = argv();
+    assert!(args.iter().any(|arg| arg == "--mcp-config"), "{args:?}");
+    assert!(settings(&args).is_none_or(|s| s.get("deniedMcpServers").is_none()), "{args:?}");
+
+    // Without the injected server (a plain interactive run) nothing is denied.
+    let (run, _steer, _token) = controls("A");
+    run_to_end(&harness, req, run).await;
+    let args = argv();
+    assert!(settings(&args).is_none_or(|s| s.get("deniedMcpServers").is_none()), "{args:?}");
+}

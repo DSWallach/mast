@@ -589,6 +589,11 @@ pub struct WorkOutlineSpaceSettings {
     /// Start new workers on an isolated worktree (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worker_worktrees: bool,
+    /// Keep the user's own `mast mcp` MCP servers (registered in their CLI
+    /// config) in chats Mast starts (default off: the chat's own `mast-agent`
+    /// server covers them).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_mast_mcp_in_chats: bool,
     /// Action to take when a linked pull request merges (default off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_pr_completion: Option<MergedPrCompletion>,
@@ -992,6 +997,7 @@ impl Default for WorkOutlineSpaceSettings {
     fn default() -> Self {
         Self {
             worker_worktrees: false,
+            user_mast_mcp_in_chats: false,
             merged_pr_completion: None,
             merged_pr_completion_since: None,
             archive_workers_after_days: None,
@@ -2418,6 +2424,10 @@ pub struct SetWorkerAutomationParams {
     pub merged_pr_completion: Option<MergedPrCompletion>,
     #[serde(default)]
     pub archive_workers_after_days: Option<u32>,
+    /// Keep the user's own `mast mcp` servers in chats; written only when
+    /// present (or when `field` is `userMastMcp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_mast_mcp_in_chats: Option<bool>,
     pub operation_id: String,
 }
 
@@ -2427,6 +2437,7 @@ pub enum WorkerAutomationField {
     Worktrees,
     MergedPrCompletion,
     ArchiveWorkers,
+    UserMastMcp,
 }
 
 /// `createWorkItemFromLinear` (Linear integration): create a work item for a
