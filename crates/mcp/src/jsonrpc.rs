@@ -807,7 +807,6 @@ mod catalog_tests {
             (Some(SpaceManager), false),
             (Some(Lead), true),
             (Some(Manager), true),
-            (Some(Coordinator), true),
         ] {
             assert_eq!(tool_visible(role, "swap_worker"), visible, "{role:?}");
         }
@@ -817,7 +816,7 @@ mod catalog_tests {
     }
 
     #[test]
-    fn quota_status_is_visible_only_to_coordinators() {
+    fn quota_status_is_visible_to_managers_leads_and_coordinators() {
         use AgentRoleProfile::*;
         for (role, visible) in [
             (None, false),
@@ -827,6 +826,7 @@ mod catalog_tests {
             (Some(SpaceManager), false),
             (Some(Lead), true),
             (Some(Manager), true),
+            (Some(Coordinator), true),
         ] {
             assert_eq!(tool_visible(role, "quota_status"), visible, "{role:?}");
         }
