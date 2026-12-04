@@ -190,7 +190,7 @@ fn directive_override_for_instruction_picks_the_newest() {
 #[test]
 fn directive_default_lapse_by_kind_and_scope() {
     let root = DirectiveScope::space_root();
-    let item = DirectiveScope::work_item("item-1".into());
+    let item = DirectiveScope::work_item("item-1");
     assert_eq!(
         default_lapse(DirectiveKind::Decision, &item, true, T0),
         DirectiveExpiry::ItemCompleted { work_item_id: "item-1".into() }
@@ -207,7 +207,7 @@ fn directive_default_lapse_by_kind_and_scope() {
 #[test]
 fn directive_item_scoped_row_lapses_when_the_item_completes() {
     let mut record = v2("d", 1, DirectiveKind::Task, cited());
-    record.scope = DirectiveScope::work_item("item-1".into());
+    record.scope = DirectiveScope::work_item("item-1");
     record.expires_when = Some(default_lapse(record.kind, &record.scope, true, T0));
     let open = resolve_directives(std::slice::from_ref(&record), &[], &BTreeSet::new(), T0 + 30 * DAY);
     assert_eq!(open[0].status, DirectiveStatus::Active, "no time lapse for an item-scoped row");
