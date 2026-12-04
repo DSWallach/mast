@@ -818,8 +818,11 @@ async fn a_hand_off_whose_wake_save_fails_leaves_nothing_moved() {
     ] {
         rig.core.workspace.create_chat_with_parent(id, Some("unwind-space"), Some(&rig.core.device_id), None, None, parent.map(str::to_owned)).unwrap();
     }
-    let directory = rig.store.parent().unwrap().join("missing-unwind-directory");
+    // The store path is a non-empty directory, so the save's final rename
+    // over it fails.
+    let directory = rig.store.parent().unwrap().join("unwind-directory");
     let path = directory.join("wakes.json");
+    std::fs::create_dir_all(path.join("blocker")).unwrap();
     let tick = rig.clock.clone();
     let wakes = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(),
         rig.core.workspace.clone(), Some(path.clone()), Arc::new(move || tick.load(Ordering::SeqCst)));
@@ -832,6 +835,7 @@ async fn a_hand_off_whose_wake_save_fails_leaves_nothing_moved() {
     wakes.report_to_parent("unwind-worker", "the source's report").await.unwrap();
     wakes.report_to_parent("unwind-own", "the successor's own report").await.unwrap();
 
+    assert!(path.is_dir(), "the store path still blocks the save");
     assert!(wakes.hand_off_orchestrator("unwind-source", "unwind-successor", "unwind-source").await.is_err());
     let parent = |id: &str| rig.core.workspace.chat(id).unwrap().unwrap().parent_chat_id;
     assert_eq!(parent("unwind-worker").as_deref(), Some("unwind-source"), "the worker's row came back");
@@ -844,7 +848,7 @@ async fn a_hand_off_whose_wake_save_fails_leaves_nothing_moved() {
     assert_eq!(routed.parent_chat_id, "unwind-source", "no route to the successor stays");
 
     // Once saving works, the same hand-off goes through.
-    std::fs::create_dir(&directory).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
     assert_eq!(wakes.hand_off_orchestrator("unwind-source", "unwind-successor", "unwind-source").await.unwrap(), vec!["unwind-worker"]);
     assert!(wakes.status("unwind-source").held.is_empty());
     assert_eq!(wakes.status("unwind-successor").held.len(), 3);

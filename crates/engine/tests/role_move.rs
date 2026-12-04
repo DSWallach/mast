@@ -105,6 +105,11 @@ async fn host() -> (Rig, tempfile::TempDir) {
         json!({"op":"createWorkItem","spaceId":SPACE,"title":"p","operationId":ITEM_OP})).await.unwrap();
     mark_project(&client, &item, "mark-p").await;
     core.workspace.create_chat("manager", Some(SPACE), Some(&core.device_id), None, None).unwrap();
+    // A Manager works on its item, as every adoption path requires.
+    client.call(methods::WORK_OUTLINE_MUTATE,
+        json!({"op":"assignChatToWorkItem","chatId":"manager","workItemId":item,"operationId":"assign-manager"}))
+        .await
+        .unwrap();
     core.workspace.adopt_standing_role(StandingRoleKind::Manager, &item, "manager", &[]).unwrap();
     core.workspace
         .create_chat_with_parent("worker-1", Some(SPACE), Some(&core.device_id), None, None, Some("manager".into()))
