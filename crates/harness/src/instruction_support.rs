@@ -503,6 +503,20 @@ mod declared_strategy_tests {
         }
     }
 
+    /// A launch delivers a revision whenever Mast-global rows exist (D-85),
+    /// even on an item with no instructions of its own, and the launch fails
+    /// on a harness without a channel. So every real harness must declare
+    /// one: Cursor and the ACP agents get the D-101 warning, never a refusal.
+    #[test]
+    fn every_real_harness_has_an_instruction_channel() {
+        use HarnessId::*;
+        for harness in [ClaudeCode, Codex, Cursor, Devin, Grok, Hermes, Pi, Opencode, Antigravity] {
+            assert!(declared_replace_strategy(harness).is_some(), "{harness:?}");
+        }
+        use crate::Harness;
+        assert!(crate::cursor::CursorHarness::new().instruction_support().is_supported());
+    }
+
     #[test]
     fn native_agent_files_adapter_declarations_match_the_table() {
         use crate::Harness;
