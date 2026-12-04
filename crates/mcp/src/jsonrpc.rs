@@ -51,8 +51,8 @@ Chats: reference by id, unique prefix, or exact title; `whoami` is yours. `send_
 the reply once that turn finishes; answer an `awaitingInput` chat with \
 `respond_to_input`.\n\
 \n\
-Work Outline tools (`work_outline_*`) manage your item and descendants. Mutations and `create_chat` take an optional idempotency key: omitted, Mast \
-derives one per turn; pass your own to retry in a later turn.\n\
+Work Outline tools (`work_outline_*`) manage your item and descendants. Mutations and `create_chat` take an optional idempotency key (derived per \
+turn when omitted).\n\
 \n\
 Coordinating: `create_chat` with `workItemId` (your item or a descendant) \
 and a `prompt` runs work. Workers can use `report_to_parent`; use \

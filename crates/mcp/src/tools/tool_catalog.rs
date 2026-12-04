@@ -251,7 +251,7 @@ fn optional_idempotency_key_schema() -> Value {
 fn turn_idempotency_key_schema() -> Value {
     json!({
         "type": "string",
-        "description": "Optional. Omit it and Mast derives one from this call, your chat and the current turn, so a retry in the same turn replays the first result. Pass your own to retry in a later turn; use a new key for a new change."
+        "description": "Optional: omitted, Mast derives one per call and turn. Pass your own to retry in a later turn."
     })
 }
 

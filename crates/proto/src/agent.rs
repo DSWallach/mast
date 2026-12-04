@@ -1965,7 +1965,7 @@ pub mod agent_tools {
                 p("waitingUntil", "offload: unix ms or ISO time"),
                 KEY_TURN,
             ],
-            example: r#"{"workItemId": "<item id>", "action": "place", "position": {"before": "<queued item id>"}, "idempotencyKey": "queue-1"}"#,
+            example: r#"{"workItemId": "<item id>", "action": "place", "position": {"before": "<queued item id>"}}"#,
         },
         ToolUsage {
             tool: tools::WORK_QUEUE_PAUSE,
@@ -1975,7 +1975,7 @@ pub mod agent_tools {
                 p("projectId", "defaults to your managed project"),
                 KEY_TURN,
             ],
-            example: r#"{"paused": true, "reason": "waiting on the release freeze", "idempotencyKey": "pause-1"}"#,
+            example: r#"{"paused": true, "reason": "waiting on the release freeze"}"#,
         },
         ToolUsage {
             tool: tools::MERGE_QUEUE_ARM,
