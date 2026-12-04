@@ -1,0 +1,10 @@
+- Tests and hand-off: engine tests that failed under desktop load now wait for events instead of wall-clock time.
+  - Hand-off: rows held behind a successor's pending command now move forward as soon as the successor drains it, via a kick from the drain. A missed kick still lands on a backoff that is now capped at 8 s, where before it doubled up to 60 s.
+  - Archived side chats: an archived side chat no longer re-drains its queue.
+  - Wall-clock budget tests:
+    - The tests: `mutations_stay_fast_on_a_large_local_registry`, `checkout_index_budget_and_no_changes` and `layout_budget_reuses_revision_and_bucket`.
+    - They are now enforced only under the new nextest `budget` profile, which runs one test at a time. `scripts/run_release_tests.sh` runs that profile in its budget step.
+    - In the parallel suites they print their times but no longer fail on a loaded host.
+  - Test fixes:
+    - Rigs: the work_outline_launch, quota_probes and agent_tools rigs now wait for the chat, the turn, the hold or the live feed they then read, instead of assuming the order things happen in.
+    - The run_command limit test gates its commands on files instead of `sleep`.
