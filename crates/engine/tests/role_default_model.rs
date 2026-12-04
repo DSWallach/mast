@@ -556,6 +556,24 @@ async fn lead_in_project(rig: &Rig) -> (mast_engine::agent_tools::AgentTokenLeas
     (lease, token)
 }
 
+/// The project's Manager (on Opus, as in the field), holding an agent token.
+/// Needs [`lead_in_project`] first.
+async fn manager_on_project(rig: &Rig) -> (mast_engine::agent_tools::AgentTokenLease, String) {
+    rig.client
+        .call(
+            methods::WORK_OUTLINE_MUTATE,
+            json!({"op":"assignChatToWorkItem","chatId":"manager","workItemId":item_id("proj"),"operationId":"manager-assign"}),
+        )
+        .await
+        .unwrap();
+    let manager_config = mast_proto::ChatConfig { model: Some("claude-opus-5-5".into()), ..rig.core.workspace.chat_config("lead").unwrap() };
+    rig.core.workspace.set_chat_config("manager", &manager_config).unwrap();
+    rig.core.workspace.adopt_standing_role(mast_proto::StandingRoleKind::Manager, &item_id("proj"), "manager", &[]).unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint("manager", "run-1", SPACE, &rig.core.device_id);
+    let token = lease.token().to_owned();
+    (lease, token)
+}
+
 /// What the MCP `create_chat` sends for a Lead's worker launch: it always
 /// fills a config with the local default harness, and with the local default
 /// model when the caller named a window (which it checks against that model).
@@ -656,18 +674,7 @@ async fn a_manager_started_worker_takes_the_projects_worker_model_effort_and_win
     let rig = rig().await;
     // The project and its items; the Lead stays idle here.
     let (_lead_lease, _) = lead_in_project(&rig).await;
-    rig.client
-        .call(
-            methods::WORK_OUTLINE_MUTATE,
-            json!({"op":"assignChatToWorkItem","chatId":"manager","workItemId":item_id("proj"),"operationId":"manager-assign"}),
-        )
-        .await
-        .unwrap();
-    let manager_config = mast_proto::ChatConfig { model: Some("claude-opus-5-5".into()), ..rig.core.workspace.chat_config("lead").unwrap() };
-    rig.core.workspace.set_chat_config("manager", &manager_config).unwrap();
-    rig.core.workspace.adopt_standing_role(mast_proto::StandingRoleKind::Manager, &item_id("proj"), "manager", &[]).unwrap();
-    let lease = rig.core.sessions.agent_tokens().mint("manager", "run-1", SPACE, &rig.core.device_id);
-    let token = lease.token().to_owned();
+    let (_lease, token) = manager_on_project(&rig).await;
 
     // Nothing configured: the built-in worker launch.
     let config = lead_launch(&rig, &token, mcp_launch("m-bare", None, None, None)).await;
@@ -693,5 +700,50 @@ async fn a_manager_started_worker_takes_the_projects_worker_model_effort_and_win
     set_default(&rig, "space-effort", None, "worker", json!({"effort": {"value": "high"}})).await;
     let config = lead_launch(&rig, &token, mcp_launch("m-space", None, None, None)).await;
     assert_eq!(config.reasoning, Some(mast_proto::ReasoningLevel::High));
+    rig.core.shutdown().await;
+}
+
+/// D-107 with the defaults only at the Space: a worker the Manager or a Lead
+/// starts with no model, effort or window takes the Space's worker model,
+/// effort and window. A stored `Auto` on the project or an item is not a
+/// choice yet, so the launch keeps walking up to the Space.
+#[tokio::test]
+async fn a_space_worker_default_reaches_manager_and_lead_started_workers_through_auto() {
+    use mast_proto::ReasoningLevel::High;
+    let rig = rig().await;
+    let (_lead_lease, lead) = lead_in_project(&rig).await;
+    let (_manager_lease, manager) = manager_on_project(&rig).await;
+    set_default(
+        &rig, "space-worker", None, "worker",
+        json!({"model": model_value("claude-haiku-5-5"), "effort": {"value": "high"}, "contextWindow": {"value": 500_000}}),
+    )
+    .await;
+    let space = (HarnessId::ClaudeCode, Some("claude-haiku-5-5"), Some(High), Some("500k"));
+    let shape = |c: &mast_proto::ChatConfig| (c.harness, c.model.clone(), c.reasoning, window_of(c).map(str::to_owned));
+    let expect = (space.0, space.1.map(str::to_owned), space.2, space.3.map(str::to_owned));
+
+    for (who, token) in [("manager", &manager), ("lead", &lead)] {
+        let config = lead_launch(&rig, token, mcp_launch(&format!("{who}-space"), None, None, None)).await;
+        assert_eq!(shape(&config), expect, "{who}: Space defaults, nothing on the project or item");
+    }
+
+    // Auto on the project (every field) and on the Lead's item (model and
+    // effort) falls through to the Space.
+    set_default(
+        &rig, "proj-auto", Some("proj"), "worker",
+        json!({"model": "auto", "effort": "auto", "contextWindow": "auto"}),
+    )
+    .await;
+    set_default(&rig, "item-auto", Some("lead-item"), "worker", json!({"model": "auto", "effort": "auto"})).await;
+    for (who, token) in [("manager", &manager), ("lead", &lead)] {
+        let config = lead_launch(&rig, token, mcp_launch(&format!("{who}-auto"), None, None, None)).await;
+        assert_eq!(shape(&config), expect, "{who}: Auto above the ticket takes the Space value");
+        let config = lead_launch(&rig, token, mcp_launch(&format!("{who}-auto-window"), None, Some("200k"), None)).await;
+        assert_eq!(
+            (config.model.as_deref(), config.reasoning, window_of(&config)),
+            (Some("claude-haiku-5-5"), Some(High), Some("200k")),
+            "{who}: a named window still takes the Space model and effort"
+        );
+    }
     rig.core.shutdown().await;
 }
