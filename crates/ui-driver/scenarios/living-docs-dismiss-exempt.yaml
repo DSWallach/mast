@@ -31,6 +31,8 @@ steps:
       visible: "#living-docs-owed-0"
     criterion: living-docs-dismiss-exempt.2
     caption: The detail pane shows docs/notes.md's owed update for D-35.
+  - scroll: { at: "#living-docs-table", dy: -600 }
+    caption: Scroll the details down to the detail pane.
   - click: "#living-docs-dismiss-0"
     caption: Dismiss the owed update.
   - expect:
@@ -39,6 +41,8 @@ steps:
     criterion: living-docs-dismiss-exempt.3
     caption: The owed update is gone after the ledger reloads.
   # UNVERIFIED: needs a run on Fedora: assumes the selector on the Exempt inputs reaches the text input.
+  - scroll: { at: "#living-docs-detail", dy: -600 }
+    caption: Scroll down to the Exempt a commit form.
   - type: { into: "#living-docs-exempt-commit", text: "a683ce9f00c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5" }
     caption: Type the commit to exempt.
   - type: { into: "#living-docs-exempt-reason", text: "Typo fix; the doc needs no update." }
