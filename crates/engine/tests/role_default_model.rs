@@ -758,8 +758,8 @@ async fn a_space_worker_default_reaches_manager_and_lead_started_workers_through
 
 /// A Lead, verifier or reviewer child launches on its own role's defaults,
 /// never on the Worker's, whoever starts it. The project sets all four roles
-/// apart, so any mix-up shows. A Lead cannot start a sub-Lead (only the
-/// project's Manager starts Leads), so the Lead case runs from the Manager.
+/// apart, so any mix-up shows. The Lead case runs from the Manager and from a
+/// Lead starting a sub-Lead in its own scope.
 #[tokio::test]
 async fn a_lead_verifier_and_reviewer_child_take_their_own_role_defaults() {
     use mast_proto::ReasoningLevel::{High, Low, Max, Medium};
@@ -804,14 +804,10 @@ async fn a_lead_verifier_and_reviewer_child_take_their_own_role_defaults() {
         assert_eq!(shape(&lead_launch(&rig, token, child("worker", None)).await), worker, "{who}: a worker");
     }
 
-    // A Lead asking for a sub-Lead is refused before any default applies.
+    // A Lead may start a sub-Lead inside its own scope (nested roles), and
+    // that sub-Lead takes the Lead default too.
     let mut sub_lead = mcp_launch("lead-sub-lead", None, None, None);
     sub_lead["standingRole"] = json!("lead");
-    let refused = rig
-        .client
-        .call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({"token": lead, "tool": "chat_launch_child_for_item", "arguments": sub_lead}))
-        .await
-        .unwrap_err();
-    assert!(format!("{refused:?}").contains("must be started by the project's Manager"), "{refused:?}");
+    assert_eq!(shape(&lead_launch(&rig, &lead, sub_lead).await), expect("claude-opus-5-5", High, "200k"), "a Lead-started sub-Lead");
     rig.core.shutdown().await;
 }
