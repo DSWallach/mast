@@ -43,12 +43,13 @@ pub struct Turn<'a> {
     pub command_running: bool,
 }
 
-/// Legacy child workers may have no launch stamp. Project roots need an
+/// Legacy workers may have no launch stamp, and workers routed through a
+/// project's worker destination have no parent chat. Project roots need an
 /// orchestration role, since helper chats also bind there.
-pub(super) fn owns_item(role: Option<mast_proto::LaunchRole>, project: bool, child: bool) -> bool {
+pub(super) fn owns_item(role: Option<mast_proto::LaunchRole>, project: bool) -> bool {
     use mast_proto::LaunchRole::*;
     match role {
-        Some(Worker) | None => child && !project,
+        Some(Worker) | None => !project,
         Some(Lead | Manager | Coordinator) => true,
         Some(_) => false,
     }
@@ -128,13 +129,14 @@ mod tests {
     fn only_work_owners_are_eligible() {
         use mast_proto::LaunchRole::*;
         for role in [Reviewer, Verifier, Assistant, Unknown] {
-            assert!(!owns_item(Some(role), false, true));
+            assert!(!owns_item(Some(role), false));
         }
-        assert!(!owns_item(Some(Worker), true, true));
-        assert!(!owns_item(None, false, false));
-        assert!(owns_item(None, false, true));
+        assert!(!owns_item(Some(Worker), true));
+        assert!(!owns_item(None, true));
+        assert!(owns_item(None, false));
+        assert!(owns_item(Some(Worker), false));
         for role in [Lead, Manager, Coordinator] {
-            assert!(owns_item(Some(role), true, false));
+            assert!(owns_item(Some(role), true));
         }
     }
 

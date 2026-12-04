@@ -852,15 +852,19 @@ async fn dropped_input_channel_cancels_instead_of_allowing() {
 }
 
 #[tokio::test]
-async fn app_server_exit_with_pending_approval_ends_errored_not_hung() {
+async fn app_server_exit_with_pending_approval_ends_interrupted_not_hung() {
     let (controls, _steer, _token, mut asked) = silent_controls();
     let events = run_to_end(&harness(), gated_request("scenario:ask-eof"), controls).await;
     assert!(asked.try_recv().is_ok(), "approval reached the user");
+    // The fake app-server exits 0 mid-turn: the turn settles as a resumable
+    // interruption that keeps the thread id, never a success or a hang.
     assert!(
         matches!(
             events.last(),
             Some(AgentEvent::Done {
-                status: DoneStatus::Errored,
+                status: DoneStatus::Interrupted,
+                error: None,
+                session_id: Some(_),
                 ..
             })
         ),

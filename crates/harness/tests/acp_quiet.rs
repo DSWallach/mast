@@ -257,7 +257,7 @@ async fn unresponsive_quiet_turn_is_killed_on_cancel() {
 }
 
 #[tokio::test]
-async fn missing_response_at_eof_is_error_not_success() {
+async fn missing_response_at_eof_is_interrupted_not_success() {
     init_env();
     let (controls, _steer, _token) = controls();
     let mut stream = AcpHarness::pi()
@@ -265,7 +265,9 @@ async fn missing_response_at_eof_is_error_not_success() {
         .run(request("eof"), controls)
         .await
         .unwrap();
-    assert_done(&collect_until_done(&mut stream).await, DoneStatus::Errored);
+    // The fixture exits 0 without answering the prompt: a clean exit mid-turn
+    // is a resumable interruption, never a success.
+    assert_done(&collect_until_done(&mut stream).await, DoneStatus::Interrupted);
 }
 
 #[tokio::test]
