@@ -77,8 +77,11 @@ fn source_label(
             item.title,
             match role {
                 mast_proto::StandingRoleKind::Manager => "Manager",
-                mast_proto::StandingRoleKind::Assistant => "Space Manager",
+                mast_proto::StandingRoleKind::Assistant | mast_proto::StandingRoleKind::SpaceManager => "Space Manager",
                 mast_proto::StandingRoleKind::Lead => "Lead",
+                mast_proto::StandingRoleKind::Coordinator => "Coordinator",
+                mast_proto::StandingRoleKind::Reviewer => "Reviewer",
+                mast_proto::StandingRoleKind::Verifier => "Verifier",
             }
         ),
         _ => chat.title.clone().unwrap_or_else(|| "this chat".into()),

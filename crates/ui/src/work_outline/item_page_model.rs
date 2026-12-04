@@ -308,6 +308,7 @@ mod tests {
             visible: true,
             activity,
             tool_failures: None,
+            launch_role: None,
         }
     }
 
@@ -403,6 +404,7 @@ mod tests {
             state: StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         };
         snap.standing_roles = vec![role("p", "m"), role("o", "top")];
         let chats = vec![

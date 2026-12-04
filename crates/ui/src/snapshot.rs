@@ -1179,6 +1179,7 @@ fn outline_with_requests(space: &str) -> mast_proto::WorkOutlineSnapshot {
                 state: mast_proto::StandingRoleState::Idle,
                 worker_model: None,
                 read_only: None,
+                disabled_at_ms: None,
             });
         }
     }
@@ -2111,6 +2112,7 @@ fn item_page_preview_chats() -> Vec<crate::work_outline::model::OutlineChat> {
         visible: true,
         activity: now - ago,
         tool_failures: None,
+        launch_role: None,
     };
     vec![
         chat(CHAT_API, "API worker", mast_proto::ChatIndicator::Working, Some("work/api-v2"), "claude-sonnet-5-5", 2 * 60_000),
@@ -2137,6 +2139,7 @@ fn item_page_preview_snapshot(mut snapshot: mast_proto::WorkOutlineSnapshot) -> 
         state: mast_proto::StandingRoleState::Idle,
         worker_model: None,
         read_only: None,
+        disabled_at_ms: None,
     });
     snapshot
 }

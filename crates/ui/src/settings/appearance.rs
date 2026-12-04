@@ -2790,7 +2790,7 @@ impl Render for AppearancePage {
                     cx.emit(AppearanceSettingsEvent::CombineRoleWithItemChanged(!ui_settings.combine_role_with_item));
                     cx.notify();
                 }))).into_any_element());
-        settings_rows.push(widgets::card_row(&theme, false)
+        overview_rows.push(widgets::card_row(&theme, false)
             .child(widgets::row_tile(&theme, icons::LIST))
             .child(div().flex_1().child(widgets::row_title(&theme, "Pinned items are always visible"))
                 .child(widgets::meta_line(&theme, vec![div().child("Keep pinned items in the sidebar when their parents are collapsed.").into_any_element()])))

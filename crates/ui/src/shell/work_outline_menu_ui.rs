@@ -1873,6 +1873,7 @@ mod tests {
             state: mast_proto::StandingRoleState::Idle,
             worker_model: None,
             read_only: None,
+            disabled_at_ms: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let mut fixture = crate::work_outline::instructions::fixture::snapshot("s1");
