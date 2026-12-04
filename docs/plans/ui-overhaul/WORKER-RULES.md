@@ -33,7 +33,7 @@ Read this before you start. These rules are in force, and the plan is `docs/plan
    - `cargo clippy -p mast-ui -p mast-ui-driver --all-targets -- -D warnings`, once with and once without `--features snapshot`;
    - `cargo nextest run -p mast-ui -p mast-ui-driver`;
    - your ui-flow scenarios and previews.
-   If your ticket touches crates outside mast-ui, mast-ui-driver and mast-theme, also run those crates' tests (and `-p mast-theme` if you touched it). Changes to `crates/engine/src/rpc.rs` still need `cargo nextest run --workspace`. Don't run the full-workspace nextest or clippy yourself: the Manager runs them once, at integration, before each fast-forward of the feature branch.
+   If your ticket touches crates outside mast-ui, mast-ui-driver and mast-theme, also run those crates' tests (and `-p mast-theme` if you touched it). If you change a `pub` signature in mast-ui, grep the other crates for callers (apps/mast-gallery is one) and run `cargo clippy -p <that crate>` too; the per-crate checks miss broken callers elsewhere. Changes to `crates/engine/src/rpc.rs` still need `cargo nextest run --workspace`. Don't run the full-workspace nextest or clippy yourself: the Manager runs them once, at integration, before each fast-forward of the feature branch.
 5. Release priority: when the Manager says a release's checks have desktop priority, submit no new desktop jobs until told. Jobs already running finish; never kill anything.
 
 ## UI previews
