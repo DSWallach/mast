@@ -1044,6 +1044,58 @@ fn manager_worker_config(
     }
 }
 
+/// The role the child launches as, as the launch itself resolves it
+/// ([`crate::model_defaults::launch_role`] with a parent): a standing role's
+/// own, else the role the caller named, else a worker.
+fn child_role(args: &LaunchChildArgs) -> mast_proto::LaunchRole {
+    if let Some(kind) = args.standing_role {
+        return mast_proto::LaunchRole::of_standing_role(kind);
+    }
+    match args.launch_role {
+        Some(mast_proto::LaunchRole::Unknown) | None => mast_proto::LaunchRole::Worker,
+        Some(role) => role,
+    }
+}
+
+/// The child's own role default model ([`child_role`]), with the item's,
+/// project's and Space's layers as the launch itself reads them.
+fn child_default_model(
+    snapshot: &mast_proto::WorkOutlineSnapshot,
+    args: &LaunchChildArgs,
+) -> Option<mast_proto::StandingRoleModel> {
+    mast_proto::resolve_layers(
+        &crate::model_defaults::role_layers(snapshot, &args.work_item_id, child_role(args), true),
+        &mast_proto::ExplicitChoice::default(),
+    )
+    .model
+    .value
+}
+
+/// The config of a child any caller but a Manager starts (D-107: every role
+/// launches on its defaults). The MCP server fills a config with the local
+/// default harness, and with the local default model when the caller named a
+/// window, so neither counts as a choice: an omitted model is dropped for the
+/// launch to resolve, and the child's own role default ([`child_role`]: a
+/// sub-Lead's Lead default, a verifier's Verifier default, else the Worker's)
+/// fills the harness and model as it does for a Manager's workers. With no role default configured the launch fills the built-in
+/// worker model. What the caller named is kept.
+fn lead_worker_config(
+    snapshot: &mast_proto::WorkOutlineSnapshot,
+    args: &LaunchChildArgs,
+    caller: Option<&mast_proto::ChatConfig>,
+) -> Option<mast_proto::ChatConfig> {
+    let mut config = args.config.clone();
+    if args.model_omitted
+        && let Some(config) = config.as_mut()
+    {
+        config.model = None;
+    }
+    match child_default_model(snapshot, args) {
+        Some(default) => manager_worker_config(caller, Some(default), config, args.harness_omitted, args.model_omitted),
+        None => config,
+    }
+}
+
 fn check_child_auto_approve(
     parent: Option<&mast_proto::ChatConfig>,
     requested: bool,
@@ -4559,25 +4611,14 @@ impl AgentToolsService {
         {
             Some(_) => manager_worker_config(
                 caller.config.as_ref(),
-                mast_proto::resolve(
-                    &snapshot,
-                    &args.work_item_id,
-                    // A Manager child takes the project's Manager default,
-                    // not the Worker one.
-                    if args.standing_role == Some(mast_proto::StandingRoleKind::Manager) {
-                        mast_proto::LaunchRole::Manager
-                    } else {
-                        mast_proto::LaunchRole::Worker
-                    },
-                    &mast_proto::ExplicitChoice::default(),
-                )
-                .model
-                .value,
+                // A Manager, Lead or verifier child takes its own role's
+                // default, not the Worker one.
+                child_default_model(&snapshot, &args),
                 args.config,
                 args.harness_omitted,
                 args.model_omitted,
             ),
-            None => args.config,
+            None => lead_worker_config(&snapshot, &args, caller.config.as_ref()),
         };
         if let Some(config) = &config {
             let caller_is_lead = self.chat_is_lead(&context.grant.chat_id);
