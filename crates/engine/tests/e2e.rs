@@ -3073,6 +3073,9 @@ async fn watch_chats_narrows_to_ids_and_once_ends_the_stream() {
             .create_chat(id, None, Some(&core.device_id), None, Some("/tmp".into()))
             .unwrap();
     }
+    // The chat list is published after the writes land.
+    let published = core.workspace.watch_chats();
+    wait_for(|| published.borrow().len() >= 3, "the chat list to publish").await;
     let client = mast_rpc::memory_client(core.rpc_service());
     async fn next(rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>) -> Option<serde_json::Value> {
         tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("a frame or the end")
@@ -3112,7 +3115,14 @@ async fn watch_chats_narrows_to_ids_and_once_ends_the_stream() {
     core.workspace
         .create_chat("chat-w4", None, Some(&core.device_id), None, Some("/tmp".into()))
         .unwrap();
-    assert_eq!(ids(&next(&mut live).await.unwrap()), ["chat-w2", "chat-w4"]);
+    // A change elsewhere may publish first; every frame keeps the filter.
+    loop {
+        let frame = ids(&next(&mut live).await.unwrap());
+        assert!(frame.iter().all(|id| id == "chat-w2" || id == "chat-w4"), "{frame:?}");
+        if frame == ["chat-w2", "chat-w4"] {
+            break;
+        }
+    }
 
     // Without `ids`, every chat.
     let mut all = client

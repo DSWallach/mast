@@ -1235,12 +1235,15 @@ async fn an_unassigned_chats_turn_end_reads_no_outline() {
     auto_continue_finish(&rig, "assigned-worker").await;
     assert_eq!(rig.wakes.test_worker_ready_outline_reads(), 1);
     assert!(rig.nudge_issued("assigned-worker").await, "the assigned worker is still continued");
-    // Only the worker's row and its parent's are re-read, not every chat.
+    // Only the worker's row, its parent's and its destination Managers' are
+    // re-read, not every chat.
     let mut expected = vec!["assigned-worker".to_owned()];
     if rig.core.workspace.chat(ORCH).unwrap().is_some() {
         expected.push(ORCH.to_owned());
     }
-    assert_eq!(rig.wakes.test_worker_ready_ingested(), expected);
+    let ingested = rig.wakes.test_worker_ready_ingested();
+    assert!(ingested.starts_with(&expected), "{ingested:?}");
+    assert!(!ingested.iter().any(|id| id == "loose-worker"), "an unrelated chat is not re-read: {ingested:?}");
     rig.core.shutdown().await;
 }
 
@@ -1286,6 +1289,9 @@ async fn a_side_chat_never_gets_auto_continue_but_its_worker_does() {
     assert!(!rig.nudge_issued("side-chat").await, "a side chat gets no auto-continue");
     auto_continue_finish(&rig, "main-worker").await;
     assert!(rig.nudge_issued("main-worker").await, "the assigned worker still does");
+    // Its Manager is found through the project's worker destination, not a
+    // parent link: that row is re-read too.
+    assert!(rig.wakes.test_worker_ready_ingested().contains(&"side-orch".to_owned()));
     rig.core.shutdown().await;
 }
 

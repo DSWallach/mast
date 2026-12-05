@@ -2546,10 +2546,12 @@ impl OrchestratorWakes {
         let Some(space_id) = chat.space_id.clone() else {
             return;
         };
-        // Who hears of this worker depends on its own row and its parent's
-        // (see `parents_of`): ingest those two, not every chat.
-        let parent = chat
-            .parent_chat_id
+        // Who hears of this worker depends on its own row, its parent's and
+        // its project's destination Managers (see `parents_of`): ingest those,
+        // not every chat. The destination Managers are known only once the
+        // outline snapshot below is ingested.
+        let parent_id = chat.parent_chat_id.clone();
+        let parent = parent_id
             .as_deref()
             .and_then(|parent| self.inner.workspace.chat(parent).ok().flatten());
         let rows: Vec<Chat> = std::iter::once(chat).chain(parent).collect();
@@ -2557,6 +2559,7 @@ impl OrchestratorWakes {
         {
             *lock(&self.inner.test_worker_ready_ingested) = rows.iter().map(|chat| chat.id.clone()).collect();
         }
+        let mut ingested: HashSet<String> = rows.iter().map(|chat| chat.id.clone()).collect();
         self.ingest_chats(&rows).await;
         #[cfg(debug_assertions)]
         self.inner.test_worker_ready_outline_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2572,6 +2575,34 @@ impl OrchestratorWakes {
             return;
         }
         self.ingest_snapshot(&snapshot).await;
+        // The candidates `parents_of` may pick beyond the parent: the
+        // worker's destination Managers and the successors either has handed
+        // off to.
+        let candidates: Vec<String> = {
+            let state = lock(&self.inner.state);
+            let redirect = |candidate: &str| hand_off_destination(&state.handed_off_to, candidate).to_owned();
+            let mut ids: Vec<String> = state
+                .destination_parents
+                .values()
+                .filter_map(|map| map.get(worker))
+                .flatten()
+                .flat_map(|candidate| [candidate.clone(), redirect(candidate)])
+                .chain(parent_id.as_deref().map(redirect))
+                .collect();
+            ids.sort();
+            ids.dedup();
+            ids
+        };
+        let more: Vec<Chat> = candidates
+            .into_iter()
+            .filter(|id| ingested.insert(id.clone()))
+            .filter_map(|id| self.inner.workspace.chat(&id).ok().flatten())
+            .collect();
+        if !more.is_empty() {
+            #[cfg(debug_assertions)]
+            lock(&self.inner.test_worker_ready_ingested).extend(more.iter().map(|chat| chat.id.clone()));
+            self.ingest_chats(&more).await;
+        }
         let Some(item) = snapshot
             .items
             .iter()
