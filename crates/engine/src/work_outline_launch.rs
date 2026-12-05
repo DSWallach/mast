@@ -2379,11 +2379,17 @@ impl WorkItemLaunchService {
     ) {
         let target = intent.target_chat_id.as_str();
         let _gate = self.gate.lock().await;
-        if let Some(workers) = self.workspace.hand_off_workers(source, target)
-            && let Err(undo) = self.workspace.undo_chat_hand_off(source, target, &workers).and_then(|_| {
-                wakes.revert_orchestrator_hand_off(source, target, &crate::orchestrator_wakes::OrchestratorHandOff::recorded(workers.clone()))
-            })
-        {
+        // The wakes are put back even when the registry part already was (a
+        // restart during an earlier undo), so no route or moved event stays.
+        let workers = self.workspace.hand_off_workers(source, target);
+        let registry = match &workers {
+            Some(workers) => self.workspace.undo_chat_hand_off(source, target, workers).map(drop),
+            None => Ok(()),
+        };
+        if let Err(undo) = registry.and_then(|()| {
+            let recorded = crate::orchestrator_wakes::OrchestratorHandOff::recorded(workers.unwrap_or_default());
+            wakes.revert_orchestrator_hand_off(source, target, &recorded)
+        }) {
             tracing::warn!(%source, %target, error = %undo, "could not return workers of an interrupted role move");
         }
         let now = chrono::Utc::now().timestamp_millis();

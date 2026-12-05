@@ -644,7 +644,7 @@ struct TurnStart {
 /// What one wake transfer changed, so a failed hand-off can put it back.
 /// Saved with the route, so a hand-off a restart interrupted can be put back
 /// too.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WakeTransfer {
     /// The chat the wakes moved to.
@@ -689,7 +689,8 @@ struct State {
     settings_overrides: HashMap<String, WakeSettings>,
     handed_off_to: HashMap<String, String>,
     /// For each source whose hand-off is not finished yet, what its wake
-    /// transfer changed (saved as `handOffUndo`).
+    /// transfer changed. Mirrored into the wake store (`pendingTransfers`) by
+    /// [`OrchestratorWakes::sync_hand_off_undo`] before each write.
     hand_off_undo: HashMap<String, WakeTransfer>,
     hand_off_pending: HashSet<String>,
     // Independent of the generic transfer gate: an unrelated handoff finish
@@ -812,12 +813,6 @@ impl OrchestratorWakes {
             {
                 state.handed_off_to = saved;
             }
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                && let Some(saved) = value.get("handOffUndo")
-                && let Ok(saved) = serde_json::from_value(saved.clone())
-            {
-                state.hand_off_undo = saved;
-            }
             let (auto_continue_default, saved) = read_settings(&bytes);
             state.auto_continue_default = auto_continue_default;
             for (chat, settings) in saved {
@@ -829,6 +824,14 @@ impl OrchestratorWakes {
             let path = settings_path.with_file_name("orchestrator-wake-events.json");
             let mut saved = store::WakeStore::read(&path);
             saved.establish_final_handback_history(workspace.has_locally_authenticated_final_handbacks());
+            state.hand_off_undo = saved.pending_transfers.clone();
+            // Events an unfinished hand-off moved stay until startup recovery
+            // decides which chat keeps them, even on an archived or disabled
+            // target: a refused role move gives them back to the source.
+            let mut moved_in: HashMap<String, HashSet<String>> = HashMap::new();
+            for transfer in saved.pending_transfers.values() {
+                moved_in.entry(transfer.to.clone()).or_default().extend(transfer.held_ids.iter().cloned());
+            }
             state.core.seed_withdrawn(saved.withdrawn_advisories.clone());
             let mut retired_generations = HashMap::new();
             let mut generations = HashMap::new();
@@ -853,6 +856,7 @@ impl OrchestratorWakes {
                 let settings = state.core.settings(&chat);
                 let ineligible = workspace.chat(&chat).ok().flatten().is_some_and(|recipient| recipient.archived)
                     || !settings.enabled;
+                let moved_here = moved_in.get(&chat);
                 let handle = match doc_host.open(&chat) {
                     Ok(handle) => handle,
                     Err(error) => { tracing::warn!(%error, %chat, "could not open wake recipient during recovery"); unavailable.insert(chat); continue; }
@@ -916,7 +920,8 @@ impl OrchestratorWakes {
                         // ID can outlive a crash); delivered ordinary entries keep the
                         // existing completion rules.
                         let kind_off = !settings.wakes_for(entry.event.kind);
-                        let disabled = ineligible
+                        let pending_transfer = moved_here.is_some_and(|ids| ids.contains(&entry.event.id));
+                        let disabled = (ineligible && !pending_transfer)
                             || (kind_off && (entry.event.final_handback.is_some() || report_in_transcript.is_none()));
                         let discard = !delivered_handback && (disabled || entry.discarded || cancelled);
                         changed |= entry.discarded != discard;
@@ -1669,7 +1674,19 @@ impl OrchestratorWakes {
         }
         state.handed_off_to.insert(from.to_owned(), to.to_owned());
         state.timers.remove(from);
+        // A repeat of an unfinished transfer (a restart came between its
+        // event save and its settings save) keeps what the first one
+        // recorded and adds what this one moved.
+        let undo = match state.hand_off_undo.get(from).filter(|saved| saved.to == to) {
+            Some(saved) => {
+                let mut merged = saved.clone();
+                merged.held_ids.extend(undo.held_ids);
+                merged
+            }
+            None => undo,
+        };
         state.hand_off_undo.insert(from.to_owned(), undo.clone());
+        self.sync_hand_off_undo(state);
         undo
     }
 
@@ -1679,6 +1696,7 @@ impl OrchestratorWakes {
     fn revert_wake_transfer(&self, state: &mut State, from: &str, to: &str, undo: &WakeTransfer) {
         if state.hand_off_undo.get(from).is_some_and(|saved| saved.to == to) {
             state.hand_off_undo.remove(from);
+            self.sync_hand_off_undo(state);
         }
         match &undo.prior_route {
             Some(route) => state.handed_off_to.insert(from.to_owned(), route.clone()),
@@ -2059,8 +2077,8 @@ impl OrchestratorWakes {
     pub(crate) fn revert_orchestrator_hand_off(&self, from: &str, to: &str, done: &OrchestratorHandOff) -> Result<(), String> {
         let mut state = lock(&self.inner.state);
         // A replay, or a restart, found the transfer already made by an
-        // earlier call or process: the record saved with its route says what
-        // it moved, so only those events go back.
+        // earlier call or process: the record saved with the moved events
+        // says what it moved, so only those events go back.
         let saved = done.wakes.is_none().then(|| state.hand_off_undo.get(from).filter(|saved| saved.to == to).cloned()).flatten();
         match done.wakes.as_ref().or(saved.as_ref()) {
             Some(undo) => self.revert_wake_transfer(&mut state, from, to, undo),
@@ -2113,6 +2131,7 @@ impl OrchestratorWakes {
             // Moving back is the undo; nothing is left to put back either way.
             state.hand_off_undo.remove(to);
             state.hand_off_undo.remove(from);
+            self.sync_hand_off_undo(&state);
         }
         for worker in workers {
             if let Some(info) = state.chats.get_mut(worker) {
@@ -2134,7 +2153,20 @@ impl OrchestratorWakes {
         let before = state.hand_off_undo.len();
         state.hand_off_undo.retain(|_, saved| saved.to != to);
         if state.hand_off_undo.len() != before {
-            self.persist(&state);
+            self.sync_hand_off_undo(&state);
+            if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_mut()
+                && let Err(error) = persistence.write()
+            {
+                tracing::warn!(%error, "could not save the finished hand-off");
+            }
+        }
+    }
+
+    /// Copy the unfinished transfers into the wake store, so the next write
+    /// of the moved events carries them too. Call with the state lock held.
+    fn sync_hand_off_undo(&self, state: &State) {
+        if let Some(persistence) = lock(&self.inner.event_turns.persistence).as_mut() {
+            persistence.store.pending_transfers = state.hand_off_undo.clone();
         }
     }
 
@@ -2153,7 +2185,6 @@ impl OrchestratorWakes {
             "orchestrators": state.settings_overrides,
             "autoContinueWorkers": state.auto_continue,
             "handedOffTo": state.handed_off_to,
-            "handOffUndo": state.hand_off_undo,
         });
         let bytes = serde_json::to_vec_pretty(&settings).map_err(std::io::Error::other)?;
         let staging = path.with_extension("handoff-tmp");

@@ -904,6 +904,40 @@ async fn a_hand_off_reverted_after_a_restart_gives_back_only_what_it_moved() {
     rig.core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hand_off_stopped_between_its_saves_to_an_archived_target_is_put_back_after_a_restart() {
+    let rig = Rig::new().await;
+    rig.core.workspace.create_space("split-space", &rig.core.device_id, "/tmp", None, false).unwrap();
+    for (id, parent) in [("split-source", None), ("split-successor", None), ("split-worker", Some("split-source"))] {
+        rig.core.workspace.create_chat_with_parent(id, Some("split-space"), Some(&rig.core.device_id), None, None, parent.map(str::to_owned)).unwrap();
+    }
+    let own_settings = WakeSettings { turn_finished: false, ..WakeSettings::default() };
+    rig.wakes.set_settings("split-source", WakeSettings { auto_continue: true, ..WakeSettings::default() }).await;
+    rig.wakes.set_settings("split-successor", own_settings).await;
+    rig.wakes.report_to_parent("split-worker", "the source's report").await.unwrap();
+    let settings_before = std::fs::read(&rig.store).unwrap();
+    rig.wakes.test_hand_off_unfinished("split-source", "split-successor").await.unwrap();
+    // The process stopped after the events were saved and before the
+    // settings and route were; meanwhile the target was archived.
+    std::fs::write(&rig.store, &settings_before).unwrap();
+    rig.core.workspace.set_chat_archived("split-successor", true).unwrap();
+
+    let tick = rig.clock.clone();
+    let restarted = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(),
+        rig.core.workspace.clone(), Some(rig.store.clone()), Arc::new(move || tick.load(Ordering::SeqCst)));
+    let held = |id: &str| restarted.status(id).held.iter().map(|e| e.worker_chat_id.clone()).collect::<Vec<_>>();
+    assert_eq!(held("split-successor"), vec!["split-worker"], "the moved report waits on the archived target for recovery");
+    let workers = rig.core.workspace.hand_off_workers("split-source", "split-successor").expect("the registry recorded the hand-off");
+    rig.core.workspace.undo_chat_hand_off("split-source", "split-successor", &workers).unwrap();
+    restarted.test_revert_recorded_hand_off("split-source", "split-successor", workers).unwrap();
+    assert_eq!(held("split-source"), vec!["split-worker"], "the moved report came back");
+    assert!(held("split-successor").is_empty());
+    assert_eq!(restarted.settings("split-successor"), own_settings);
+    let routed = restarted.report_to_parent("split-worker", "after the undo").await.unwrap();
+    assert_eq!(routed.parent_chat_id, "split-source");
+    rig.core.shutdown().await;
+}
+
 /// Ends held turns. A `send` that arrives before the run has subscribed is kept
 /// for the next run, so a test that finishes a turn the moment it is in flight
 /// does not lose the signal.

@@ -28,6 +28,11 @@ pub(super) struct WakeStore {
     /// time: a notice from before it must not come back after a restart.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub withdrawn_advisories: HashMap<String, i64>,
+    /// Hand-offs not finished yet, by source: what each wake transfer moved
+    /// and changed. Saved in the same write as the events it moved, so a
+    /// restart can always put them back.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub pending_transfers: HashMap<String, super::WakeTransfer>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
