@@ -107,7 +107,10 @@ One load flake used to throw away a whole ~25 minute gate run. Now the release g
   is one deadline for the run and all its retries, enforced by the helper: on expiry it kills the whole
   process group (descendants holding the output pipe included) and the step fails with exit 124. A
   timeout, a run killed by a signal, or a test binary Cargo reports as crashed (`(signal: N, ...)`)
-  ends the step as a failure on any attempt, the first run or a retry. Each flaky pass is recorded as soon
+  ends the step as a failure on any attempt, the first run or a retry. A failed retry earns another attempt only when its
+  output is a complete libtest report of that one test failing; anything else (a harness that exits
+  early, a filter that ran nothing) ends the step. Runs get `CARGO_TERM_COLOR=never`, and any ANSI
+  colour left in the output is stripped before parsing. Each flaky pass is recorded as soon
   as it happens, so a later terminal attempt cannot drop it from the `FLAKY:` section. A test that fails only after other tests ran in the same process shows up
   as flaky, which is what it is.
 - **Budget tests are never retried**: a budget that passes only on retry is a failure. The release

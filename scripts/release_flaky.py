@@ -90,6 +90,9 @@ def libtest_failures(text):
 
 
 TIMED_OUT = 124
+# Colour codes would hide the lines the parsers match (`     Running`, `test X ... ok`): runs force
+# CARGO_TERM_COLOR=never, and any colour that still gets through (libtest --color=always) is stripped.
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 KILL_GRACE = 5  # seconds between SIGTERM and SIGKILL for the process group
 _running = []   # the process group being run, killed when this helper is told to stop
 
@@ -113,7 +116,8 @@ def run(cmd, deadline):
     timed out). The run ends at the deadline even if a descendant still holds stdout open: the
     whole group is killed and timed out is True. A run that timed out is a hard failure."""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            errors="replace", start_new_session=True)
+                            errors="replace", start_new_session=True,
+                            env=dict(os.environ, CARGO_TERM_COLOR="never"))
     _running[:] = [proc]
     chunks = []
 
@@ -143,7 +147,7 @@ def run(cmd, deadline):
         except ProcessLookupError:
             pass
     _running.clear()
-    return proc.wait(), "".join(chunks), timed_out
+    return proc.wait(), ANSI_RE.sub("", "".join(chunks)), timed_out
 
 
 def stop(signum, _frame):
@@ -219,6 +223,13 @@ def cmd_libtest(argv):
                 append(list_path, [{"suite": suite, "name": name, "attempts": attempt}])
                 print(f"{suite}: FLAKY {name} passed on attempt {attempt}")
                 break
+            # Only an ordinary test failure (complete libtest output naming exactly this test) earns
+            # another attempt. Anything else (a harness that exited early, e.g. process::exit(2), a
+            # filter that ran nothing, a build error) ends the step.
+            if libtest_failures(rtext) != [name]:
+                print(f"{suite}: retry {attempt - 1} of {name} ended (exit {rcode}) without a complete "
+                      "libtest report of that test failing; the step fails", file=sys.stderr)
+                return rcode or 1
         else:
             hard.append(name)
     if hard:

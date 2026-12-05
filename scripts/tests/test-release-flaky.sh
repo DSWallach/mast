@@ -79,7 +79,7 @@ case " $* " in *" --exact "*)
     nomatch) echo "running 0 tests"; exit 0 ;;
     twobin) case "$name" in a::two) echo "test $name ... ok"; exit 0 ;; esac ;;
   esac
-  printf 'test %s ... FAILED\n\nfailures:\n    %s\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n' "$name" "$name"; exit 101 ;;
+  printf '     Running unittests (target/debug/deps/unittests-0123)\ntest %s ... FAILED\n\nfailures:\n    %s\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n' "$name" "$name"; exit 101 ;;
 esac
 R() { printf '     Running %s (target/debug/deps/%s-0123)\n' "$1" "$1"; }
 bin1="$(R unittests)"'\nrunning 2 tests\ntest a::one ... ok\ntest a::two ... FAILED\n\nfailures:\n\n---- a::two stdout ----\npanicked\n\nfailures:\n    a::two\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n\n'
@@ -118,7 +118,7 @@ out="$(L crash "$tmp/lc" 2>&1)"; code=$?
 [ $code = 101 ] && ok "libtest: a crash with no test names fails without retries" || bad "libtest crash exit $code"
 lacks "$out" "RETRY" "libtest: nothing retried after a crash"
 out="$(L nomatch "$tmp/ln" 2>&1)"; code=$?
-[ $code = 101 ] && ok "libtest: a retry that runs no test is not a pass" || bad "libtest nomatch exit $code"
+[ $code != 0 ] && ok "libtest: a retry that runs no test is not a pass" || bad "libtest nomatch exit $code"
 out="$(L twobin "$tmp/l2" 2>&1)"; code=$?
 [ $code = 101 ] && ok "libtest: a hard failure in the second binary still fails the step" || bad "libtest twobin exit $code"
 has "$out" "RETRY 1/2 first_run::boots" "libtest: failures from every binary are retried"
@@ -155,7 +155,9 @@ has "$out" "of a::two timed out" "libtest: says the retries ran out of time"
 # First-run outcomes: pass | fail2 (a::two fails) | fail23 (a::two and a::three fail) | crash (a
 # binary dies, Cargo reports the signal) | crashsum (complete summary plus a crashed binary) |
 # signal (the run is killed) | hang | stuck (a child holds stdout) | prebanner | budget.
-# Retry outcomes: ok | fail | nomatch (exit 0, no test ran) | crash | signal | hang.
+# colorfail2 (fail2 with Cargo's ANSI colours) | envpass (passes only under CARGO_TERM_COLOR=never).
+# Retry outcomes: ok | colorok | fail | nomatch (exit 0, no test ran) | rcrash | rexit2 (the harness
+# exits 2 before its summary, e.g. a failed assertion and process::exit(2)) | signal | hang.
 cat > "$tmp/planfake" <<'SH'
 #!/usr/bin/env bash
 n=$(( $(cat "$FAKE_STATE" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE_STATE"
@@ -179,6 +181,14 @@ case "$what" in
   signal) fails a::two; kill -ABRT $$ ;;
   hang) fails a::two; sleep 30; exit 101 ;;
   stuck) fails a::two; ( exec sleep 30 ) & exit 101 ;;
+  colorfail2) fails a::two | sed $'s/^     Running/\e[1m\e[92m     Running\e[0m/; s/FAILED/\e[31mFAILED\e[0m/'; exit 101 ;;
+  envpass) [ "$CARGO_TERM_COLOR" = never ] || { echo "CARGO_TERM_COLOR=$CARGO_TERM_COLOR"; exit 3; }
+    R unittests; printf 'running 1 test\ntest a::one ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n'; exit 0 ;;
+  colorok) printf $'\e[1m\e[92m     Running\e[0m unittests src/main.rs (target/debug/deps/mast-0123)\n\nrunning 1 test\ntest %s ... \e[32mok\e[0m\n\ntest result: \e[32mok\e[0m. 1 passed; 0 failed; 0 ignored\n' "$name"; exit 0 ;;
+  # Real Cargo output for a test binary that exits 2 before printing its summary.
+  rexit2) printf '     Running unittests src/main.rs (target/debug/deps/mast-0123)\n\nrunning 1 test\n'
+    printf "thread 'main' panicked at src/main.rs:12:5:\nassertion failed: setup\n"
+    printf "error: test failed, to rerun pass \`--bin mast\`\n\nCaused by:\n  process didn't exit successfully: \`target/debug/deps/mast-0123 --exact %s --test-threads=1\` (exit status: 2)\n" "$name"; exit 101 ;;
   ok) R unittests; printf 'running 1 test\ntest %s ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n' "$name"; exit 0 ;;
   nomatch) R unittests; printf 'running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored\n'; exit 0 ;;
   fail) R unittests; printf 'running 1 test\ntest %s ... FAILED\n\nfailures:\n    %s\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n' "$name" "$name"; exit 101 ;;
@@ -210,8 +220,12 @@ pass|60|0|0|0|clean pass
 fail2:ok|60|0|1|1|flaky: passes on retry 1
 fail2:fail:ok|60|0|1|2|flaky: passes on retry 2
 fail2:fail:fail|60|101|0|2|hard failure after every retry
-fail2:nomatch:nomatch|60|101|0|2|a retry that runs no test is not a pass
-fail2:nomatch:ok|60|0|1|2|a retry that runs no test, then a real pass
+fail2:nomatch:ok|60|1|0|1|a retry that runs no test is terminal, not a pass
+fail2:rexit2:ok|60|101|0|1|a retry whose harness exits 2 without a summary is terminal
+fail23:ok:rexit2|60|101|1|2|an early harness exit on a later retry keeps the earlier flaky pass
+colorfail2:ok|60|0|1|1|ANSI-coloured Cargo output still parses and retries
+fail2:colorok|60|0|1|1|an ANSI-coloured retry pass counts
+envpass|60|0|0|0|runs get CARGO_TERM_COLOR=never
 fail23:ok:ok|60|0|2|2|two flaky tests in one binary
 fail23:fail:fail:ok|60|101|1|3|one hard, one flaky: fails, the flaky pass still recorded
 crash|60|101|0|0|crash on the first run: no retry
@@ -287,7 +301,7 @@ case "$args" in *" -p mast --bin mast --test first_run "*)
   case "$args" in *" --exact "*)
     name="${args##* --exact }"; name="${name%% *}"
     if [ "$name" = mast::flaky ]; then echo "test $name ... ok"; exit 0; fi
-    printf 'test %s ... FAILED\n\nfailures:\n    %s\n\ntest result: FAILED. 0 passed; 1 failed\n' "$name" "$name"; exit 101 ;;
+    printf '     Running unittests (target/debug/deps/x-0123)\nrunning 1 test\ntest %s ... FAILED\n\nfailures:\n    %s\n\ntest result: FAILED. 0 passed; 1 failed\n' "$name" "$name"; exit 101 ;;
   esac
   R() { printf '     Running %s (target/debug/deps/%s-0123)\n' "$1" "$1"; }
   if [ "${MOCK_MAST:-pass}" = pass ]; then R unittests; R first_run; printf 'running 0 tests\n\ntest result: ok. 0 passed; 0 failed\n\nrunning 1 test\ntest mast::a ... ok\n\ntest result: ok. 1 passed; 0 failed\n'; exit 0; fi
@@ -301,7 +315,7 @@ case "$args" in *" -p mast-ui --lib "*)
   case "$args" in *" --exact "*)
     name="${args##* --exact }"; name="${name%% *}"
     if [ "${MOCK_UI:-pass}" = flaky ]; then echo "test $name ... ok"; exit 0; fi
-    printf 'test %s ... FAILED\n\nfailures:\n    %s\n\ntest result: FAILED. 0 passed; 1 failed\n' "$name" "$name"; exit 101 ;;
+    printf '     Running unittests (target/debug/deps/x-0123)\nrunning 1 test\ntest %s ... FAILED\n\nfailures:\n    %s\n\ntest result: FAILED. 0 passed; 1 failed\n' "$name" "$name"; exit 101 ;;
   esac
   printf '     Running unittests (target/debug/deps/mast_ui-0123)\n'
   if [ "${MOCK_UI:-pass}" = pass ]; then printf 'running 1 test\ntest ui::a ... ok\n\ntest result: ok. 1 passed; 0 failed\n'; exit 0; fi
