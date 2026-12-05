@@ -1899,18 +1899,6 @@ impl Shell {
         )
     }
 
-    fn render_team_summary(team: &TeamFacts, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let parts = team.roll_up_parts();
-        if parts.is_empty() { return div().child("No active workers").into_any_element(); }
-        let mut summary = crate::components::linear_parts::team_summary(theme);
-        for (index, (status, label)) in parts.into_iter().enumerate() {
-            if index > 0 { summary = summary.child("·"); }
-            let indicator = crate::status_style::animated_indicator(status, theme.appearance, format!("team-summary-{index}"), cx.entity_id(), cx);
-            summary = summary.child(indicator).child(SharedString::from(label));
-        }
-        summary.into_any_element()
-    }
-
     /// The Team tab's body: roll-up line, then one row per worker.
     pub(super) fn render_team_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();

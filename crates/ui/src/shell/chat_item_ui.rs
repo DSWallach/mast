@@ -1343,24 +1343,6 @@ impl Shell {
         block.into_any_element()
     }
 
-    /// "Add to outline": show the chat in the Outline, where it can be moved
-    /// under an item.
-    fn reveal_chat_in_outline(
-        &mut self,
-        chat_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_overview(cx);
-        let page = self.ensure_overview_page(cx);
-        page.update(cx, |overview, cx| {
-            overview.focus_outline_on_chat(None, window, cx)
-        });
-        let key = crate::work_outline::model::row_key::chat(chat_id);
-        let outline = page.read(cx).outline_entity();
-        outline.update(cx, |outline, cx| outline.reveal(&key, cx));
-    }
-
     /// Show `item_id` in the Outline (expanding collapsed ancestors).
     pub(super) fn reveal_work_item_in_outline(
         &mut self,

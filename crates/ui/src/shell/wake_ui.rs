@@ -145,6 +145,7 @@ impl Shell {
 
     /// The latest report `worker_chat_id` sent its orchestrator (the active
     /// chat), full text.
+    #[cfg(test)]
     pub(super) fn latest_report_for_worker(&self, worker_chat_id: &str) -> Option<String> {
         self.wakes
             .statuses
@@ -162,6 +163,7 @@ impl Shell {
 
     /// Summaries of the events of `worker_chat_id` the active orchestrator
     /// has not seen (empty when caught up).
+    #[cfg(test)]
     pub(super) fn unseen_for_worker(&self, worker_chat_id: &str) -> Vec<String> {
         self.wakes
             .statuses

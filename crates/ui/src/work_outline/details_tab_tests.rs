@@ -25,7 +25,7 @@ fn role(kind: StandingRoleKind, scope: &str, chat: Option<&str>) -> StandingRole
 fn the_tab_orders_its_sections_as_the_plan_does() {
     assert_eq!(
         TAB_SECTION_ORDER,
-        ["title-status", "required-actions", "artifacts", "description", "instructions", "children", "references", "coordination"]
+        ["title-status", "required-actions", "pull-requests", "artifacts", "description", "instructions", "children", "references", "coordination"]
     );
 }
 

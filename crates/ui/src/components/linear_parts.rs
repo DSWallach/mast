@@ -493,13 +493,6 @@ pub(crate) fn linked_marker(id: String, theme: &Theme) -> gpui::Stateful<gpui::D
         .child("Linked · Reveal")
 }
 
-pub(crate) fn team_summary(theme: &Theme) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(4.0 * super::layout_spacing(theme)))
-}
-
 pub(crate) fn team_column(theme: &Theme, compact: bool) -> gpui::Div {
     div().flex().flex_col().gap(px(
         (if compact { 4.0 } else { 8.0 }) * super::layout_spacing(theme)

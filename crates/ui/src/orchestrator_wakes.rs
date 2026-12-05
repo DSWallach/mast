@@ -172,20 +172,6 @@ impl WakeControl {
         }
     }
 
-    /// One line for the Item tab's accordion row.
-    pub(crate) fn summary(&self) -> String {
-        let mut text = if self.settings.enabled { "On" } else { "Off" }.to_owned();
-        text.push_str(if self.settings.auto_continue {
-            " · Auto-continue on"
-        } else {
-            " · Auto-continue off"
-        });
-        if let Some(chip) = &self.held {
-            text.push_str(" \u{b7} ");
-            text.push_str(&chip.text);
-        }
-        text
-    }
 }
 
 /// Worker chat id -> summaries of its events the orchestrator has not seen
@@ -383,12 +369,6 @@ mod tests {
             }
         );
         assert!(!WakeToggle::AutoContinue.flipped(p.settings).auto_continue);
-        assert_eq!(WakeControl::of(None).summary(), "On · Auto-continue off");
-        let control = WakeControl::of(Some(&WakeStatus {
-            settings: p.settings,
-            ..Default::default()
-        }));
-        assert_eq!(control.summary(), "On · Auto-continue on");
     }
 
     #[test]

@@ -11,8 +11,8 @@ use gpui::{
 };
 use mast_engine::pr_ticket_cache::ChatLinkStatus;
 use mast_proto::{
-    Chat, ChatLinkSource, ChatModelDisplay, PullRequestCiStatus, PullRequestRef,
-    PullRequestReviewDecision, PullRequestState, PullRequestStatusSummary, Space,
+    Chat, ChatLinkSource, ChatModelDisplay, PullRequestCiStatus,
+    PullRequestReviewDecision, PullRequestState, Space,
 };
 
 use crate::theme::Theme;
@@ -36,49 +36,6 @@ pub(crate) struct HeaderPr {
 }
 
 impl HeaderPr {
-    /// `owner/repo` parsed from a `github.com/<owner>/<repo>/pull/<n>` URL.
-    pub(crate) fn repo(&self) -> Option<String> {
-        let rest = self.url.split_once("github.com/")?.1;
-        let mut parts = rest.split('/');
-        let (owner, repo) = (parts.next()?, parts.next()?);
-        (!owner.is_empty() && !repo.is_empty()).then(|| format!("{owner}/{repo}"))
-    }
-
-    /// The `PullRequestRef` the PR cache is keyed by, when the URL names one.
-    pub(crate) fn pull_request_ref(&self) -> Option<PullRequestRef> {
-        let repo = self.repo()?;
-        let (owner, name) = repo.split_once('/')?;
-        let number = if self.number > 0 {
-            self.number
-        } else {
-            pr_number_from_url(&self.url)
-        };
-        (number > 0).then(|| PullRequestRef::new(owner, name, number))
-    }
-
-    /// Fill title and status from a cached summary (the PR cache is fresher
-    /// than the chat-link sweep).
-    /// A `partial` summary (a list's search hit) has no CI or review detail,
-    /// so it keeps what the sweep already knew.
-    pub(crate) fn apply_summary(&mut self, summary: &PullRequestStatusSummary, partial: bool) {
-        if !summary.title.trim().is_empty() {
-            self.title = Some(summary.title.clone());
-        }
-        let known = self.status.unwrap_or_default();
-        self.status = Some(HeaderPrStatus {
-            state: summary.state,
-            checks: if partial {
-                known.checks
-            } else {
-                Some(summary.ci_status).filter(|ci| *ci != PullRequestCiStatus::None)
-            },
-            review: if partial {
-                known.review
-            } else {
-                summary.review_decision
-            },
-        });
-    }
 
     pub(crate) fn status_from_detail(detail: &mast_engine::pr_ticket_cache::PrStatus) -> HeaderPrStatus {
         use mast_engine::pr_ticket_cache::ChecksStatus;
