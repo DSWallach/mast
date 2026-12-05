@@ -306,6 +306,11 @@ fn chat_fixture_with(
                 {"id":"failure","role":"assistant","parts":[{"id":"error","kind":"error","message":"The service is overloaded. Please try again."}],"createdAt":1788900001000_i64,"deviceId":"local","status":"complete"}
             ])).unwrap() }, cx).unwrap();
         }
+        if std::env::var_os("MAST_PREVIEW_ITEM_PRS").is_some() {
+            for chat in state.chats.iter_mut().filter(|chat| chat.id == "fixture-chat") {
+                chat.linked_pr_url = Some("https://github.com/acme/app/pull/8".into());
+            }
+        }
         if std::env::var_os("MAST_PREVIEW_SUBAGENTS").is_some() {
             let spawn = |id: &str, description: &str, status: &str| serde_json::json!({"id":id,"kind":"tool","call":{"kind":"unknown","name":format!("Agent: {description}"),"input":{"description":description}},"resolved":true,"subagentRef":format!("fixture-chat--sub--{id}"),"subagentStatus":status});
             state.receive_transcript_frame(mast_doc::TranscriptFrame::Reset { reset: serde_json::from_value(serde_json::json!([
@@ -337,6 +342,10 @@ fn chat_fixture_with(
         shell.fixture_snapshot_item_panel(cx);
         if std::env::var_os("MAST_PREVIEW_SETTINGS_TAB").is_some() {
             shell.fixture_snapshot_settings_tab(cx);
+        }
+        // `MAST_PREVIEW_CHAT_INFO=1`: the header's Chat info card open.
+        if std::env::var_os("MAST_PREVIEW_CHAT_INFO").is_some() {
+            shell.open_chat_info(cx);
         }
         shell.fixture_snapshot_expand_tool_group(cx);
         if std::env::var_os("MAST_PREVIEW_CODE_REF").is_some() { shell.fixture_changed_code_ref(cx); }
@@ -1182,6 +1191,11 @@ fn outline_with_requests(space: &str) -> mast_proto::WorkOutlineSnapshot {
 
     let mut snapshot = fixture_snapshot(space);
     snapshot.external_references.clear();
+    // `MAST_PREVIEW_ITEM_PRS=1`: the item carries PR #7, and its chat links #8
+    // (option D shows both once, in the Item tab).
+    if std::env::var_os("MAST_PREVIEW_ITEM_PRS").is_some() {
+        snapshot.external_references.push(crate::github::fixture::reference("pr7", space, fixture_ids::API, "app", 7));
+    }
     let item = snapshot
         .items
         .iter_mut()

@@ -311,13 +311,16 @@ pub(crate) fn destination_pr_items(
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "snapshot"))]
 pub(crate) mod fixture {
+    use mast_proto::{PullRequestRef, WorkItemExternalReferenceView};
+    #[cfg(test)]
     use mast_proto::{
-        PullRequestCiStatus, PullRequestMyReviewState, PullRequestRef, PullRequestReviewDecision,
-        PullRequestState, PullRequestStatusSummary, WorkItemExternalReferenceView,
+        PullRequestCiStatus, PullRequestMyReviewState, PullRequestReviewDecision, PullRequestState,
+        PullRequestStatusSummary,
     };
 
+    #[cfg(test)]
     pub(crate) fn summary(repo: &str, number: u64, title: &str) -> PullRequestStatusSummary {
         PullRequestStatusSummary {
             pr_ref: PullRequestRef::new("acme", repo, number),
