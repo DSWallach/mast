@@ -7,7 +7,8 @@
 #
 # Runs on the laptop and renders on the desktop: one `scripts/remote-cargo.sh start --admit --checkout`
 # job at a time on one slot: --slot <a-e>, or --slot auto (default) to claim the first free slot
-# (a-c, then d/e only when the D-25 gate passes) and keep it; a busy slot is retried every 60 s.
+# (a-c, then d/e) and keep it; a busy slot is retried every 60 s. The D-25 gate
+# (desktop-gate.sh --local) must pass before every start, on any slot.
 # It never runs Cargo locally.
 # Each job runs the ui_preview test (what scripts/ui-preview.sh wraps) with its MAST_PREVIEW_*
 # switches passed as Cargo `--config env.*` values, so the job keeps remote-cargo admission.
@@ -45,7 +46,7 @@ while [ "$#" -gt 0 ]; do
         --compact-width) compact_width=$2; shift 2 ;;
         --list) list=1; shift ;;
         --index-only) index_only=1; shift ;;
-        -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -172,8 +173,9 @@ run_job() { # group switches layouts width
         if [ "$slot" = auto ]; then tries="a b c d e"; fi
         for try in $tries; do
             if [ -e "$out/STOP" ]; then echo "STOP file present: not starting $g ($layouts). Remove $out/STOP and re-run to resume." | tee -a "$log"; exit 3; fi
-            if [ "$slot" = auto ] && { [ "$try" = d ] || [ "$try" = e ]; } \
-                && ! ssh -o BatchMode=yes desktop '~/.local/libexec/mast/desktop-gate.sh --local 5' | tail -1 | grep -q free; then
+            # The D-25 gate is checked before every start, on every slot.
+            if ! ssh -o BatchMode=yes desktop '~/.local/libexec/mast/desktop-gate.sh --local 5' | tail -1 | grep -q free; then
+                echo "gate busy: not starting on slot $try" | tee -a "$log"
                 continue
             fi
             ph=$home/Work/mast-target-$try/ui-preview-home
