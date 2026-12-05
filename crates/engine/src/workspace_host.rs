@@ -490,6 +490,10 @@ enum ChatOrigin {
     Provisional(String),
 }
 
+/// `outline_inputs_since`'s result: the key it read, the full generation
+/// sample and the copied inputs.
+type OutlineInputsSince = ((u64, bool), (u64, u64, bool), mast_doc::WorkOutlineInputs);
+
 impl WorkspaceHost {
     /// Load (or migrate, or init) the registry, upsert this device's row, start
     /// the change-driven task, and join the edge registry room when configured.
@@ -2041,7 +2045,7 @@ impl WorkspaceHost {
         &self,
         space_id: &str,
         previous: Option<(u64, bool)>,
-    ) -> Option<((u64, bool), (u64, u64, bool), mast_doc::WorkOutlineInputs)> {
+    ) -> Option<OutlineInputsSince> {
         let synced = self.registry_synced();
         self.read(|doc| {
             let key = (doc.generation(), synced);
