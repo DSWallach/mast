@@ -635,6 +635,13 @@ impl RequiredActionsList {
         self.chats = chats;
     }
 
+    /// Drop the origin column's chat watch now. Closing the panel calls this
+    /// so the watch doesn't wait for the last handle to the list to go.
+    pub(crate) fn release_origin_tail(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        self.origin_tail.release(&state, cx);
+    }
+
     pub(crate) fn focus_handle(&self) -> &FocusHandle {
         &self.focus
     }
