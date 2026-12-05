@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.37]
+
+- Engine restart: a chat whose turn was interrupted by a daemon restart now resumes with its mast-agent tools. The daemon bound its IPC port only after startup recovery had already relaunched interrupted turns, so those turns (and any queued or woken turn started during startup) launched with no `--mcp-config` or MCP server. The port is now bound before startup recovery runs, and a Run that still has to start without agent tools logs a warning.
+
 ## [0.3.36]
 
 - Engine: agent tool calls no longer read the whole registry to find the calling chat's role. The role of every chat comes from one index, rebuilt only when a role changes, and each call reads it once.
