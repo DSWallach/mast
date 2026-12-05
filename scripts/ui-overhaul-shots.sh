@@ -157,7 +157,7 @@ log=$out/jobs.log
 layout_sets="minimal,guided:$width compact:$compact_width"
 [ "$width" = "$compact_width" ] && layout_sets="minimal,compact,guided:$width"
 
-succeeded=$(ls "$out"/raw/*/manifest.json 2>/dev/null | wc -l)
+succeeded=$(find "$out/raw" -mindepth 2 -maxdepth 2 -name manifest.json | wc -l)
 run_job() { # group switches layouts width
     local g=$1 env=$2 layouts=$3 w=$4
     local dest=$out/raw/$g-${layouts//,/-}
