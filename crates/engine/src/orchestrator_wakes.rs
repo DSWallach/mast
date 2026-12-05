@@ -1226,6 +1226,10 @@ impl OrchestratorWakes {
             if let Ok(chats) = this.inner.workspace.read_chats() {
                 this.ingest_chats(&chats).await;
             }
+            // Boot recovery runs before this subscription: take what it raised.
+            for signal in this.inner.sessions.take_recovery_signals() {
+                this.ingest_worker_signal(signal).await;
+            }
             loop {
                 tokio::select! {
                     _ = this.inner.cancel.cancelled() => break,
@@ -2043,7 +2047,8 @@ impl OrchestratorWakes {
         let worker = match &signal {
             WorkerSignal::Input { chat_id, .. }
             | WorkerSignal::ToolFailures { chat_id, .. }
-            | WorkerSignal::RepeatedError { chat_id, .. } => chat_id,
+            | WorkerSignal::RepeatedError { chat_id, .. }
+            | WorkerSignal::RestartExpired { chat_id, .. } => chat_id,
         };
         if let Ok(chats) = self.inner.workspace.read_chats() {
             let space_id = chats
@@ -2125,6 +2130,14 @@ impl OrchestratorWakes {
                 let detail = format!("is waiting for {kind}: {} (answer in Needs You)", truncate(&question, 300));
                 let key = format!("input:{}:{}", chat_id, input.request_id);
                 (chat_id, WakeEventKind::AwaitingInput, detail, key)
+            }
+            WorkerSignal::RestartExpired { chat_id, headers } => {
+                let detail = format!(
+                    "stopped: the engine restarted while it waited for an answer to {}, so that request was cancelled and nothing was run; send_message to tell it how to go on",
+                    truncate(&headers.join("; "), 300)
+                );
+                let key = format!("restart-expired:{}:{}", chat_id, uuid::Uuid::new_v4());
+                (chat_id, WakeEventKind::Errored, detail, key)
             }
             WorkerSignal::ToolFailures { chat_id, failures } => {
                 let detail = format!(

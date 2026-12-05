@@ -1145,6 +1145,30 @@ impl ChatDocHandle {
         Ok(stamped)
     }
 
+    /// Show a question the engine restart closed as open again, so the user
+    /// can still answer it. `false` when the doc has no such question.
+    pub fn reopen_input(&self, request_id: &str) -> Result<bool, DocError> {
+        let reopened = self.doc.reopen_input(request_id)?;
+        if reopened {
+            self.publish_messages();
+        }
+        Ok(reopened)
+    }
+
+    /// Close a question that can no longer be answered and say why on the
+    /// entry that asked it. Idempotent. `false` when the doc has no such
+    /// question.
+    pub fn close_input(&self, request_id: &str, note: &str) -> Result<bool, DocError> {
+        let entry = self.doc.read_entries()?.into_iter().find(|entry| {
+            entry.parts.iter().any(|part| matches!(part, MessagePart::Input { request_id: id, .. } if id == request_id))
+        });
+        let Some(entry) = entry else { return Ok(false) };
+        self.doc.resolve_input(request_id)?;
+        self.doc.append_error_part(&entry.id, &format!("{}-closed-{request_id}", entry.id), note)?;
+        self.publish_messages();
+        Ok(true)
+    }
+
     fn publish_messages(&self) {
         let _import = lock(&self.transcript_import);
         self.publish_messages_locked();
@@ -7954,6 +7978,7 @@ impl DocHost {
                         Some(format!("{}-reply", entry.id)), entry.issued_at,
                     ).await?;
                     handle.doc.resolve_input(request_id)?;
+                    sessions.forget_restored_input(chat_id, request_id);
                     return Ok(delivered);
                 }
                 if sessions.has_turn_quota() && sessions.has_pending_input(chat_id, request_id) {
@@ -7998,6 +8023,27 @@ impl DocHost {
                 if let Err(error) = mast_proto::validate_input_answers(&questions, &mut validated_answers) {
                     return Ok((SessionCommandStatus::Rejected, Some(error)));
                 }
+                // A question boot recovery showed again after a restart: the
+                // turn waits until every such question is answered, then goes
+                // on with all the answers at once.
+                let restored = sessions.answer_restored_input(chat_id, request_id, &validated_answers);
+                let prompt = match restored {
+                    Some(crate::sessions::RestoredAnswer::Waiting(open)) => {
+                        if let Err(err) = handle.doc.resolve_input(request_id) {
+                            tracing::warn!(chat = %chat_id, request = %request_id, error = %err,
+                                "restored input resolve failed");
+                        }
+                        handle.publish_messages();
+                        return Ok((
+                            SessionCommandStatus::Applied,
+                            Some(format!("answer recorded; {open} more question{} to answer", if open == 1 { "" } else { "s" })),
+                        ));
+                    }
+                    Some(crate::sessions::RestoredAnswer::Ready { answered, granted }) => {
+                        restored_answers_prompt(&answered, granted)
+                    }
+                    None => respond_input_prompt(&questions, &validated_answers),
+                };
                 // The run died under the question (engine restart, crash).
                 // The question is still open in the doc and the command is
                 // durable, so honor it anyway — stamp the part resolved and
@@ -8014,7 +8060,7 @@ impl DocHost {
                         Some("no pending input request and no prior run config".into()),
                     ));
                 };
-                request.prompt = respond_input_prompt(&questions, &validated_answers);
+                request.prompt = prompt;
                 // Whoever answered owns the new turn: the user's answer from the
                 // question UI is never held; an agent's answer (or one another
                 // chat sent) stays under the caps.
@@ -9566,6 +9612,27 @@ fn approval_reply_prompt(questions: &[UserInputQuestion], answers: &[UserInputAn
         return None;
     }
     Some(label.trim().to_owned())
+}
+
+/// The prompt of the turn that goes on after the user answered every question
+/// a restart left open: what happened, then each answer as
+/// [`respond_input_prompt`] gives it. Pure.
+pub fn restored_answers_prompt(
+    answered: &[(Vec<UserInputQuestion>, Vec<UserInputAnswer>)],
+    granted: bool,
+) -> String {
+    let mut parts = vec![
+        "[Mast] The engine restarted while you were waiting for this answer, so the request you were waiting on was not run.".to_string(),
+    ];
+    for (questions, answers) in answered {
+        parts.push(respond_input_prompt(questions, answers));
+    }
+    if granted {
+        parts.push(
+            "Make the approved call again now, exactly as before: Mast will not ask a second time.".to_string(),
+        );
+    }
+    parts.join("\n\n")
 }
 
 /// The resumed-turn prompt for answers to a question whose run died: each

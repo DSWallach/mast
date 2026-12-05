@@ -164,6 +164,8 @@ mod quota_settings;
 mod ref_diff_targets;
 #[path = "../relay_delivery.rs"]
 mod relay_delivery;
+#[path = "../restart_approvals.rs"]
+mod restart_approvals;
 #[path = "../restart_resume.rs"]
 mod restart_resume;
 #[path = "../scheduled_followup.rs"]

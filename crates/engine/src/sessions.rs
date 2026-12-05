@@ -88,6 +88,97 @@ fn is_yes_no_approval(questions: &[UserInputQuestion]) -> bool {
     matches!(questions, [question] if question.is_approval() && question.options.starts_with(&["Yes".to_owned(), "No".to_owned()]))
 }
 
+/// How long a Yes given to a question shown again after a restart stays good
+/// for the one call it covers.
+const RESTART_GRANT_TTL_MS: i64 = 30 * 60 * 1000;
+
+/// The note on a card whose question a restart left unanswerable.
+const RESTART_EXPIRED_CARD_NOTE: &str =
+    "This request expired: the engine restarted before it was answered, so nothing was run.";
+
+/// The note on a card a restart reopened when a newer turn ran before it was
+/// answered.
+const RESTART_SUPERSEDED_CARD_NOTE: &str =
+    "This request was closed unanswered: the chat ran a newer turn, so nothing was run.";
+
+/// A one-time pass for one exact call, from a Yes given after a restart.
+#[derive(Debug, Clone)]
+struct RestartGrant {
+    key: String,
+    expires_at_ms: i64,
+}
+
+/// What makes two approval prompts "the same call": the provider's structured
+/// command and its directory, else the structured permission, else the
+/// prompt's header and text. The options are left out because rules mode
+/// adds Always allow choices to them.
+fn restart_grant_key(question: &UserInputQuestion) -> String {
+    if let Some(details) = &question.command_approval {
+        return format!("command:{}:{}", details.command, details.cwd.as_deref().unwrap_or(""));
+    }
+    if let Some(permission) = &question.permission {
+        return format!("permission:{}", serde_json::to_string(permission).unwrap_or_default());
+    }
+    format!("prompt:{}\n{}", question.header, question.question)
+}
+
+/// A short name for a question in notes and wakes: the command it asks to run
+/// when there is one, else its header.
+fn restart_request_label(question: &UserInputQuestion) -> String {
+    match friction_approval(question) {
+        Some(approval) => {
+            let command: String = approval.command.chars().take(120).collect();
+            format!("{} `{command}`", question.header)
+        }
+        None => question.header.clone(),
+    }
+}
+
+/// The note put ahead of a resumed turn's prompt when the restart closed
+/// questions it had asked. `None` when it closed none.
+fn restart_expired_note(labels: &[String]) -> Option<String> {
+    if labels.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[Mast] The engine restarted while you were waiting for an answer to: {}. That request was cancelled and nothing was run. Ask again if you still need it.",
+        labels.join("; "),
+    ))
+}
+
+/// Sort a chat's open questions at boot: `(shown again, closed)`. A question
+/// is shown again only when the chat may go on and it was asked within
+/// `fresh_ms`; with any shown, answered ones stay with them.
+fn split_open_approvals(
+    records: Vec<crate::run_journal::PendingApprovalRecord>,
+    now: i64,
+    fresh_ms: i64,
+    chat_may_continue: bool,
+) -> (Vec<crate::run_journal::PendingApprovalRecord>, Vec<crate::run_journal::PendingApprovalRecord>) {
+    if !chat_may_continue {
+        return (Vec::new(), records);
+    }
+    let (held, expired): (Vec<_>, Vec<_>) = records
+        .into_iter()
+        .partition(|record| record.answers.is_some() || now - record.asked_at_ms < fresh_ms);
+    if held.iter().all(|record| record.answers.is_some()) {
+        let mut all = held;
+        all.extend(expired);
+        return (Vec::new(), all);
+    }
+    (held, expired)
+}
+
+/// What answering a question shown again after a restart did.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RestoredAnswer {
+    /// Recorded; this many restored questions of the chat still wait.
+    Waiting(usize),
+    /// Every restored question is answered: send these as the next turn.
+    /// `granted` says a Yes left a one-time pass for its call.
+    Ready { answered: Vec<(Vec<UserInputQuestion>, Vec<UserInputAnswer>)>, granted: bool },
+}
+
 pub(crate) fn friction_approval(question: &UserInputQuestion) -> Option<mast_proto::FrictionApproval> {
     let header = question.header.as_str();
     if !(header.starts_with("Approve command") || header.starts_with("Approve file change") || header.starts_with("Approve permissions") || header.starts_with("Approve tool") || header == "MCP server request" || header == "Permission") { return None; }
@@ -229,6 +320,9 @@ pub enum WorkerSignal {
     /// The same tool call failed with the same error several times in a row
     /// (`orchestrator_wakes::autonomy`). Only autonomous workers wake on it.
     RepeatedError { chat_id: String, error: crate::orchestrator_wakes::autonomy::RepeatedError },
+    /// Boot recovery closed questions a restart left unanswered and did not
+    /// pick the turn back up: the chat stopped, and its parent should know.
+    RestartExpired { chat_id: String, headers: Vec<String> },
 }
 
 #[cfg(test)]
@@ -286,6 +380,15 @@ struct Inner {
     sessions_tx: watch::Sender<Vec<Session>>,
     worker_signals: broadcast::Sender<WorkerSignal>,
     awaiting_inputs: Mutex<HashMap<String, Vec<mast_proto::AwaitingInput>>>,
+    /// One-time passes from a Yes given to an approval boot recovery showed
+    /// again, by chat: the exact call, asked again, runs without asking.
+    restart_grants: Mutex<HashMap<String, Vec<RestartGrant>>>,
+    /// Signals boot recovery raised before anything subscribed to
+    /// `worker_signals`; the wake service takes them when it starts.
+    recovery_signals: Mutex<Vec<WorkerSignal>>,
+    /// Set by [`SessionsEngine::shutdown`]: turns ending now keep their open
+    /// questions on disk for the next boot.
+    shutting_down: AtomicBool,
     turn_failures: Mutex<HashMap<String, mast_proto::ToolFailures>>,
     auto_capture_friction: AtomicBool,
     friction_approvals: Mutex<HashMap<String, Vec<(String, String)>>>,
@@ -589,6 +692,9 @@ impl SessionsEngine {
                 sessions_tx,
                 worker_signals,
                 awaiting_inputs: Mutex::new(HashMap::new()),
+                restart_grants: Mutex::new(HashMap::new()),
+                recovery_signals: Mutex::new(Vec::new()),
+                shutting_down: AtomicBool::new(false),
                 turn_failures: Mutex::new(HashMap::new()),
                 auto_capture_friction: AtomicBool::new(true),
                 friction_approvals: Mutex::new(HashMap::new()),
@@ -1032,6 +1138,12 @@ impl SessionsEngine {
 
     pub fn watch_worker_signals(&self) -> broadcast::Receiver<WorkerSignal> {
         self.inner.worker_signals.subscribe()
+    }
+
+    /// Signals boot recovery raised before the first subscriber. Taken once,
+    /// after subscribing, so none is lost and none is seen twice.
+    pub fn take_recovery_signals(&self) -> Vec<WorkerSignal> {
+        std::mem::take(&mut *lock(&self.inner.recovery_signals))
     }
 
     /// Record a failed agent-tool dispatch only while its token's run is live.
@@ -2145,6 +2257,12 @@ impl SessionsEngine {
                         question.permission = None;
                     }
                 }
+                // A Yes given after a restart covers this exact call once. A
+                // deny rule above has already answered and wins.
+                if ruled.is_none() && auto_eligible && inner.take_restart_grant(&chat_id, &questions[0]) {
+                    ruled_decider = mast_proto::LedgerDecider::Auto;
+                    ruled = Some((true, "Approved by the user before the engine restarted".to_owned()));
+                }
                 let request_id = new_id();
                 if auto_eligible {
                     lock(&approval_requests).insert(request_id.clone());
@@ -2207,6 +2325,15 @@ impl SessionsEngine {
                         }
                     }
                     if !captured.is_empty() { lock(&inner.friction_approvals).insert(request_id.clone(), captured); }
+                    // Kept until answered, so a restart can show it again.
+                    inner.journal.note_pending_approval(&chat_id, crate::run_journal::PendingApprovalRecord {
+                        request_id: request_id.clone(),
+                        asked_at_ms: now_ms(),
+                        questions: questions.clone(),
+                        answers: None,
+                        restored: false,
+                        harness: Some(harness_id),
+                    });
                     let _ = engine_tx.send(AgentEvent::InputRequested {
                         request_id,
                         questions,
@@ -2622,8 +2749,9 @@ impl SessionsEngine {
     pub fn auto_decline_input(&self, chat_id: &str, request_id: &str, summary: &str) -> Result<bool, EngineError> {
         use crate::orchestrator_wakes::autonomy;
         let pending = lock(&self.inner.runs).get(chat_id).map(|run| run.pending_inputs.clone());
-        let Some(questions) = pending.and_then(|pending| lock(&pending).get(request_id).map(|(questions, _)| questions.clone())) else {
-            return Ok(false);
+        let live = pending.and_then(|pending| lock(&pending).get(request_id).map(|(questions, _)| questions.clone()));
+        let Some(questions) = live else {
+            return self.auto_decline_restored_input(chat_id, request_id);
         };
         if questions.is_empty()
             || questions.iter().any(|question| !question.is_approval() || autonomy::is_human_only_admin(question))
@@ -2647,6 +2775,168 @@ impl SessionsEngine {
             InputResolution::User,
             Some((mast_proto::LedgerDecision::Denied, mast_proto::LedgerDecider::Auto, String::new(), summary.to_owned())),
         )
+    }
+
+    /// Record an answer to a question boot recovery showed again. `None` when
+    /// `request_id` is not such a question. A Yes to a plain Yes/No approval
+    /// leaves a one-time pass so the same call, asked again by the next turn,
+    /// runs without asking; a deny rule still wins over it.
+    pub(crate) fn answer_restored_input(
+        &self,
+        chat_id: &str,
+        request_id: &str,
+        answers: &[UserInputAnswer],
+    ) -> Option<RestoredAnswer> {
+        let (record, open, finished) = self.inner.journal.update_pending_approvals(chat_id, |records| {
+            let index = records
+                .iter()
+                .position(|record| record.request_id == request_id && record.restored && record.answers.is_none())?;
+            records[index].answers = Some(answers.to_vec());
+            let record = records[index].clone();
+            let open = records.iter().filter(|record| record.restored && record.answers.is_none()).count();
+            let finished = (open == 0).then(|| {
+                let (answered, rest): (Vec<_>, Vec<_>) = std::mem::take(records).into_iter().partition(|record| record.restored);
+                *records = rest;
+                answered
+            });
+            Some((record, open, finished))
+        })?;
+        self.record_restored_decision(chat_id, &record, answers);
+        let granted = is_yes_no_approval(&record.questions)
+            && answers.iter().any(|answer| answer.labels.first().is_some_and(|label| label.eq_ignore_ascii_case("yes")));
+        if granted {
+            lock(&self.inner.restart_grants).entry(chat_id.to_owned()).or_default().push(RestartGrant {
+                key: restart_grant_key(&record.questions[0]),
+                expires_at_ms: now_ms() + RESTART_GRANT_TTL_MS,
+            });
+        }
+        let waiting = {
+            let mut awaiting = lock(&self.inner.awaiting_inputs);
+            let list = awaiting.entry(chat_id.to_owned()).or_default();
+            list.retain(|input| input.request_id != request_id);
+            let waiting = !list.is_empty();
+            if !waiting {
+                awaiting.remove(chat_id);
+            }
+            waiting
+        };
+        if waiting {
+            // Show the next open question as the one the chat waits on.
+            self.set_status(chat_id, SessionStatus::AwaitingInput, false);
+        }
+        match finished {
+            None => Some(RestoredAnswer::Waiting(open)),
+            Some(answered) => {
+                let granted = granted || lock(&self.inner.restart_grants).contains_key(chat_id);
+                Some(RestoredAnswer::Ready {
+                    answered: answered
+                        .into_iter()
+                        .map(|record| (record.questions, record.answers.unwrap_or_default()))
+                        .collect(),
+                    granted,
+                })
+            }
+        }
+    }
+
+    /// Forget a restored question answered some other way (a typed reply).
+    pub(crate) fn forget_restored_input(&self, chat_id: &str, request_id: &str) {
+        self.inner.journal.forget_pending_approval(chat_id, request_id);
+        if let Some(list) = lock(&self.inner.awaiting_inputs).get_mut(chat_id) {
+            list.retain(|input| input.request_id != request_id);
+        }
+    }
+
+    fn record_restored_decision(
+        &self,
+        chat_id: &str,
+        record: &crate::run_journal::PendingApprovalRecord,
+        answers: &[UserInputAnswer],
+    ) {
+        use mast_proto::{LedgerDecider, LedgerDecision, LedgerSource};
+        let Some(ws) = self.inner.workspace() else { return };
+        let harness = record
+            .harness
+            .and_then(|harness| serde_json::to_value(harness).ok())
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".into());
+        let rows: Vec<_> = record
+            .questions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, question)| {
+                friction_approval(question).map(|approval| (ledger_request_id(&record.request_id, index), question, approval))
+            })
+            .collect();
+        let inputs: Vec<_> = rows
+            .iter()
+            .map(|(id, question, approval)| {
+                let label = answers
+                    .iter()
+                    .find(|answer| answer.question_id == question.id)
+                    .and_then(|answer| answer.labels.first())
+                    .map(|label| label.to_lowercase());
+                let decision = match label.as_deref() {
+                    Some(label) if label.starts_with("yes") => LedgerDecision::Allowed,
+                    Some(label) if label.starts_with("no") => LedgerDecision::Denied,
+                    _ => LedgerDecision::Cancelled,
+                };
+                crate::workspace_host::ApprovalLedgerInput {
+                    chat_id,
+                    request_id: id,
+                    command: &approval.command,
+                    cwd: question.command_approval.as_ref().and_then(|details| details.cwd.as_deref()),
+                    harness: harness.clone(),
+                    source: LedgerSource::Prompt,
+                    decided: Some((decision, LedgerDecider::User, None)),
+                }
+            })
+            .collect();
+        if let Err(error) = ws.record_approval_ledger(&inputs) {
+            tracing::warn!(chat = %chat_id, %error, "approval history could not record a restored answer");
+        }
+    }
+
+    /// The approval deadline of an autonomous worker reached a question boot
+    /// recovery showed again: decline it the way the user would, through the
+    /// chat's command queue, so the declined call is reported to the agent in
+    /// a new turn.
+    fn auto_decline_restored_input(&self, chat_id: &str, request_id: &str) -> Result<bool, EngineError> {
+        use crate::orchestrator_wakes::autonomy;
+        let Some(record) = self
+            .inner
+            .journal
+            .pending_approvals(chat_id)
+            .into_iter()
+            .find(|record| record.request_id == request_id && record.restored && record.answers.is_none())
+        else {
+            return Ok(false);
+        };
+        if record.questions.is_empty()
+            || record.questions.iter().any(|question| !question.is_approval() || autonomy::is_human_only_admin(question))
+        {
+            return Ok(false);
+        }
+        let Some(answers) = record
+            .questions
+            .iter()
+            .map(|question| {
+                autonomy::decline_label(question)
+                    .map(|label| UserInputAnswer { question_id: question.id.clone(), labels: vec![label] })
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(false);
+        };
+        let Some(host) = self.inner.doc_host() else { return Ok(false) };
+        let command_id = mast_proto::derive_id(&format!("{chat_id}:{request_id}"), "restart-auto-decline");
+        let payload = mast_doc::SessionCommandPayload::RespondInput {
+            request_id: request_id.to_owned(),
+            answers,
+            origin: mast_proto::TurnOrigin::Agent,
+        };
+        host.queue_command_with_id(chat_id, &command_id, payload)?;
+        Ok(true)
     }
 
     pub(crate) fn has_any_pending_input(&self, chat_id: &str) -> bool {
@@ -2819,6 +3109,7 @@ impl SessionsEngine {
                 request_id: request_id.to_string(),
             });
         }
+        self.inner.journal.forget_pending_approval(chat_id, request_id);
         Ok(applied)
     }
 
@@ -2836,8 +3127,12 @@ impl SessionsEngine {
         const RESUME_FRESH_MS: i64 = 12 * 60 * 60 * 1000;
 
         let stale = self.inner.journal.stale_sessions()?;
-        let mut recoverable: std::collections::BTreeSet<String> = stale.into_iter().collect();
-        recoverable.extend(self.inner.journal.graceful_restart_sessions()?);
+        let mut interrupted_chats: std::collections::BTreeSet<String> = stale.into_iter().collect();
+        interrupted_chats.extend(self.inner.journal.graceful_restart_sessions()?);
+        // A chat still showing a restored question after an earlier boot has
+        // nothing else left on disk to bring it here.
+        let mut recoverable = interrupted_chats.clone();
+        recoverable.extend(self.inner.journal.pending_approval_sessions()?);
         let mut recovered = 0usize;
         // The scheduler database opens on the first chat that needs it and
         // serves the rest of the pass.
@@ -2929,18 +3224,47 @@ impl SessionsEngine {
                 self.inner.journal.clear_interrupted(&chat_id);
             }
             let archived = self.inner.chat_is_archived(&chat_id);
-            let will_resume = !superseded
+            // Questions the run was waiting on when the engine stopped. A
+            // fresh one in a chat that may go on is shown again and the turn
+            // waits for its answer instead of resuming, which would only ask
+            // again; every other one is closed with a note.
+            let (held, mut expired) = split_open_approvals(
+                self.inner.journal.pending_approvals(&chat_id),
+                now_ms(),
+                RESUME_FRESH_MS,
+                !superseded && !archived && !standing_scheduled,
+            );
+            let hold = !held.is_empty();
+            let will_resume = !hold
+                && !superseded
                 && !archived
                 && should_resume_stale(fresh, prompt.is_some(), attempts, MAX_AUTO_RESUME, standing_scheduled);
+            let interrupted = interrupted_chats.contains(&chat_id);
+            if !interrupted {
+                // Only the question record brought this chat here: its turn
+                // was settled by an earlier boot.
+                if hold {
+                    expired.extend(self.restore_open_approvals(&chat_id, &handle, held));
+                }
+                let headers = self.settle_open_approvals(&chat_id, &handle, expired);
+                if !headers.is_empty() {
+                    self.inner.emit_recovery_signal(WorkerSignal::RestartExpired { chat_id: chat_id.clone(), headers });
+                }
+                recovered += 1;
+                continue;
+            }
 
             if graceful_restart && !will_resume {
                 // Do not make every later boot reconsider an unrecoverable or
-                // exhausted restart forever.
+                // exhausted restart forever. A held question keeps its own
+                // record, which brings the chat back here on the next boot.
                 self.inner.journal.clear_graceful_restart(&chat_id);
             }
 
             let note = if standing_scheduled {
                 "Scheduled turn outcome unknown after engine restart; not automatically retried"
+            } else if hold {
+                "Run interrupted by engine restart — waiting for your answer"
             } else if will_resume {
                 "Run interrupted by engine restart — resuming"
             } else {
@@ -2963,6 +3287,16 @@ impl SessionsEngine {
             }
             let stamped = handle.mark_abandoned_streams(note)?.len();
             self.set_status(&chat_id, SessionStatus::Idle, false);
+            if hold {
+                expired.extend(self.restore_open_approvals(&chat_id, &handle, held));
+            }
+            let expired_headers = self.settle_open_approvals(&chat_id, &handle, expired);
+            if !expired_headers.is_empty() && !will_resume {
+                self.inner.emit_recovery_signal(WorkerSignal::RestartExpired {
+                    chat_id: chat_id.clone(),
+                    headers: expired_headers.clone(),
+                });
+            }
             let outcome = if will_resume {
                 InterruptedOutcome::Resumed
             } else if archived {
@@ -2973,10 +3307,16 @@ impl SessionsEngine {
             } else {
                 InterruptedOutcome::Stale
             };
-            self.inner
-                .journal
-                .note_interrupted(&chat_id, outcome, now_ms());
-            tracing::info!(chat = %chat_id, stamped, will_resume, attempts, "recovered stale session journal");
+            if hold && self.inner.awaiting_input_count(&chat_id) > 0 {
+                // The question card is the way on; a Resume offer would
+                // re-send the turn behind it and ask again.
+                self.inner.journal.clear_interrupted(&chat_id);
+            } else {
+                self.inner
+                    .journal
+                    .note_interrupted(&chat_id, outcome, now_ms());
+            }
+            tracing::info!(chat = %chat_id, stamped, will_resume, hold, attempts, "recovered stale session journal");
             recovered += 1;
 
             if !will_resume {
@@ -2984,9 +3324,85 @@ impl SessionsEngine {
             }
             let attempt = self.inner.journal.note_resume_attempt(&chat_id);
             let (user_id, prompt_text) = prompt.expect("gated by will_resume");
-            self.spawn_revival(chat_id, user_id, prompt_text, attempt);
+            self.spawn_revival_with_note(chat_id, user_id, prompt_text, attempt, restart_expired_note(&expired_headers));
         }
         Ok(recovered)
+    }
+
+    /// Show `held` questions again after a restart: reopen their cards, put
+    /// the chat back to waiting on them and tell its parent. Returns the
+    /// questions that could not be shown (no card left in the doc), for the
+    /// caller to close.
+    fn restore_open_approvals(
+        &self,
+        chat_id: &str,
+        handle: &ChatDocHandle,
+        held: Vec<crate::run_journal::PendingApprovalRecord>,
+    ) -> Vec<crate::run_journal::PendingApprovalRecord> {
+        let mut lost = Vec::new();
+        let mut shown = Vec::new();
+        for record in held {
+            // An answer given after an earlier restart is already recorded:
+            // its card stays closed while the others wait.
+            if record.answers.is_some() {
+                shown.push(record);
+                continue;
+            }
+            match handle.reopen_input(&record.request_id) {
+                Ok(true) => shown.push(record),
+                Ok(false) => lost.push(record),
+                Err(error) => {
+                    tracing::warn!(chat = %chat_id, request = %record.request_id, %error, "could not show a question again after restart");
+                    lost.push(record);
+                }
+            }
+        }
+        if shown.iter().all(|record| record.answers.is_some()) {
+            // Nothing left to answer: close the rest too.
+            lost.extend(shown);
+            return lost;
+        }
+        let ids: HashSet<String> = shown.iter().map(|record| record.request_id.clone()).collect();
+        self.inner.journal.update_pending_approvals(chat_id, |records| {
+            for record in records.iter_mut().filter(|record| ids.contains(&record.request_id)) {
+                record.restored = true;
+            }
+        });
+        let waiting: Vec<mast_proto::AwaitingInput> = shown
+            .into_iter()
+            .filter(|record| record.answers.is_none())
+            .map(|record| mast_proto::AwaitingInput { request_id: record.request_id, questions: record.questions })
+            .collect();
+        lock(&self.inner.awaiting_inputs).insert(chat_id.to_owned(), waiting.clone());
+        self.set_status(chat_id, SessionStatus::AwaitingInput, false);
+        for input in waiting {
+            self.inner.emit_recovery_signal(WorkerSignal::Input { chat_id: chat_id.to_owned(), input });
+        }
+        lost
+    }
+
+    /// Close questions a restart left that can no longer be answered: forget
+    /// them, cancel their approval history rows and say on each card that
+    /// nothing was run. Returns a short label per closed question.
+    fn settle_open_approvals(
+        &self,
+        chat_id: &str,
+        handle: &ChatDocHandle,
+        records: Vec<crate::run_journal::PendingApprovalRecord>,
+    ) -> Vec<String> {
+        let mut labels = Vec::new();
+        for record in records {
+            self.inner.journal.forget_pending_approval(chat_id, &record.request_id);
+            if record.answers.is_some() {
+                continue;
+            }
+            self.inner.cancel_ledger_request(chat_id, &record.request_id, record.questions.len());
+            if let Err(error) = handle.close_input(&record.request_id, RESTART_EXPIRED_CARD_NOTE) {
+                tracing::warn!(chat = %chat_id, request = %record.request_id, %error, "could not close a question after restart");
+            }
+            labels.extend(record.questions.iter().map(restart_request_label));
+        }
+        labels
     }
 
     fn revival_request(&self, host: &DocHost, chat_id: &str, prompt: &str) -> Option<RunRequest> {
@@ -3032,15 +3448,25 @@ impl SessionsEngine {
     /// id so the transcript never shows a duplicate) on the remembered harness
     /// session. Shared by boot auto-resume and the user's one-click Resume.
     pub(crate) fn spawn_revival(&self, chat_id: String, user_id: String, prompt_text: String, attempt: u32) {
+        self.spawn_revival_with_note(chat_id, user_id, prompt_text, attempt, None);
+    }
+
+    /// [`Self::spawn_revival`], telling the agent first what the restart
+    /// cancelled. The transcript keeps the user's message as it was: only the
+    /// prompt the agent reads carries the note.
+    fn spawn_revival_with_note(&self, chat_id: String, user_id: String, prompt_text: String, attempt: u32, note: Option<String>) {
         let sessions = self.clone();
         tokio::spawn(async move {
             let Some(host) = sessions.inner.doc_host() else {
                 return;
             };
-            let Some(request) = sessions.revival_request(&host, &chat_id, &prompt_text) else {
+            let Some(mut request) = sessions.revival_request(&host, &chat_id, &prompt_text) else {
                 tracing::warn!(chat = %chat_id, "auto-resume skipped: no run config");
                 return;
             };
+            if let Some(note) = note {
+                request.prompt = format!("{note}\n\n{}", request.prompt);
+            }
             let harness_id = host.harness_for_request(&chat_id, &request);
             if sessions.has_turn_quota() && harness_id != HarnessId::Mock {
                 let command_id = format!(
@@ -3309,6 +3735,7 @@ impl SessionsEngine {
 
     /// Graceful shutdown: interrupt every live run so streaming entries settle.
     pub async fn shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::SeqCst);
         let chats: Vec<String> = lock(&self.inner.runs).keys().cloned().collect();
         for chat_id in chats {
             if self.turn_in_flight(&chat_id) {
@@ -3887,6 +4314,51 @@ impl Inner {
         }]) {
             tracing::warn!(%error, "approval history could not record a pending request");
         }
+    }
+
+    /// Send a boot-recovery signal now if the wake service listens, or keep
+    /// it for [`SessionsEngine::take_recovery_signals`].
+    fn emit_recovery_signal(&self, signal: WorkerSignal) {
+        let mut kept = lock(&self.recovery_signals);
+        if self.worker_signals.receiver_count() == 0 {
+            kept.push(signal);
+        } else {
+            let _ = self.worker_signals.send(signal);
+        }
+    }
+
+    fn awaiting_input_count(&self, chat_id: &str) -> usize {
+        lock(&self.awaiting_inputs).get(chat_id).map_or(0, Vec::len)
+    }
+
+    /// A turn ended normally: no question it or a restart left open can be
+    /// answered any more. Close the cards boot recovery reopened.
+    fn close_open_approvals_after_turn(&self, chat_id: &str) {
+        let records = self.journal.update_pending_approvals(chat_id, std::mem::take);
+        let restored: Vec<_> = records.into_iter().filter(|record| record.restored && record.answers.is_none()).collect();
+        if restored.is_empty() {
+            return;
+        }
+        let Some(handle) = self.doc_host().and_then(|host| host.open(chat_id).ok()) else { return };
+        for record in restored {
+            if let Err(error) = handle.close_input(&record.request_id, RESTART_SUPERSEDED_CARD_NOTE) {
+                tracing::warn!(chat = %chat_id, request = %record.request_id, %error, "could not close a restored question");
+            }
+        }
+    }
+
+    /// Use the one-time pass for `question`, if a Yes after a restart left one.
+    fn take_restart_grant(&self, chat_id: &str, question: &UserInputQuestion) -> bool {
+        let key = restart_grant_key(question);
+        let now = now_ms();
+        let mut grants = lock(&self.restart_grants);
+        let Some(list) = grants.get_mut(chat_id) else { return false };
+        list.retain(|grant| grant.expires_at_ms > now);
+        let found = list.iter().position(|grant| grant.key == key).map(|index| list.remove(index));
+        if list.is_empty() {
+            grants.remove(chat_id);
+        }
+        found.is_some()
     }
 
     /// Settle the ledger records of a request that ended without an answer.
@@ -6464,6 +6936,11 @@ async fn drive_run(
                     let _ = tx.send(Vec::new());
                 }
             }
+            // A turn the engine's own shutdown ended keeps its open questions
+            // for boot recovery; any other end closes them for good.
+            if !inner.shutting_down.load(Ordering::SeqCst) {
+                inner.close_open_approvals_after_turn(&chat_id);
+            }
             let message_status = match status {
                 DoneStatus::Interrupted => MessageStatus::Aborted,
                 DoneStatus::Completed | DoneStatus::Errored => MessageStatus::Complete,
@@ -6620,6 +7097,73 @@ fn should_resume_stale(fresh: bool, has_unqueued_prompt: bool, attempts: u32, ma
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn restart_question(command: Option<&str>) -> UserInputQuestion {
+        let mut value = serde_json::json!({
+            "id": "q1", "header": "Approve command", "question": "Run it?", "options": ["Yes", "No"],
+        });
+        if let Some(command) = command {
+            value["commandApproval"] = serde_json::json!({"command": command, "cwd": "/repo"});
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn restart_record(id: &str, asked_at_ms: i64, answered: bool) -> crate::run_journal::PendingApprovalRecord {
+        crate::run_journal::PendingApprovalRecord {
+            request_id: id.into(),
+            asked_at_ms,
+            questions: vec![restart_question(Some("make"))],
+            answers: answered.then(|| vec![UserInputAnswer { question_id: "q1".into(), labels: vec!["Yes".into()] }]),
+            restored: true,
+            harness: None,
+        }
+    }
+
+    fn ids(records: &[crate::run_journal::PendingApprovalRecord]) -> Vec<&str> {
+        records.iter().map(|record| record.request_id.as_str()).collect()
+    }
+
+    #[test]
+    fn open_approvals_are_shown_again_only_when_fresh_and_the_chat_may_go_on() {
+        let now = 100_000;
+        let records = || vec![restart_record("fresh", now - 10, false), restart_record("old", 0, false), restart_record("answered", 0, true)];
+        let (held, expired) = split_open_approvals(records(), now, 1_000, true);
+        assert_eq!(ids(&held), vec!["fresh", "answered"]);
+        assert_eq!(ids(&expired), vec!["old"]);
+        // An archived, handed-off or scheduled chat shows nothing again.
+        let (held, expired) = split_open_approvals(records(), now, 1_000, false);
+        assert!(held.is_empty());
+        assert_eq!(expired.len(), 3);
+        // Answers alone, with nothing left to ask, have no card to wait on.
+        let (held, expired) = split_open_approvals(vec![restart_record("answered", 0, true), restart_record("old", 0, false)], now, 1_000, true);
+        assert!(held.is_empty());
+        assert_eq!(ids(&expired), vec!["answered", "old"]);
+    }
+
+    #[test]
+    fn a_restart_grant_matches_the_same_call_only() {
+        let make = restart_question(Some("make"));
+        let mut other_dir = make.clone();
+        other_dir.command_approval.as_mut().unwrap().cwd = Some("/elsewhere".into());
+        let mut rules_mode = make.clone();
+        rules_mode.options.push("Always allow: `Bash(make:*)`".into());
+        rules_mode.question = "Run make?".into();
+        assert_eq!(restart_grant_key(&make), restart_grant_key(&rules_mode), "options and wording do not matter");
+        assert_ne!(restart_grant_key(&make), restart_grant_key(&other_dir));
+        assert_ne!(restart_grant_key(&make), restart_grant_key(&restart_question(Some("make clean"))));
+        let plain = restart_question(None);
+        assert_eq!(restart_grant_key(&plain), "prompt:Approve command\nRun it?");
+    }
+
+    #[test]
+    fn the_restart_note_names_each_cancelled_request() {
+        assert_eq!(restart_expired_note(&[]), None);
+        let note = restart_expired_note(&[restart_request_label(&restart_question(Some("make"))), "Pick a branch".into()]).unwrap();
+        assert!(note.starts_with("[Mast] The engine restarted while you were waiting for an answer to: Approve command `make`; Pick a branch."), "{note}");
+        assert!(note.contains("nothing was run"));
+        let long = "x".repeat(300);
+        assert_eq!(restart_request_label(&restart_question(Some(&long))).len(), "Approve command ``".len() + 120);
+    }
 
     #[test]
     fn git_default_probe_uses_the_commands_own_cwd() {

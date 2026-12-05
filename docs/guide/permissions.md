@@ -182,6 +182,31 @@ command. Shells, interpreters and wrappers like `env` or `xargs` get no
 suggestion. To allow something wider or narrower, edit the file. Remove
 rules from **Settings → Agents → Permission rules** or from the file.
 
+## After a restart
+
+A question an agent is waiting on survives a Mast restart or crash. When the
+engine comes back, the same card is open again in the chat and in Needs You,
+and the chat waits on it: the turn is not sent again behind it.
+
+- **Answering it** starts the chat's next turn with your answer and a note that
+  the engine restarted, because the request the agent was waiting on did not
+  run. After **Yes** to a Yes/No approval, the agent can make the same call
+  once more without being asked again: the same command in the same directory,
+  or the same permission request, within 30 minutes. That pass is used once,
+  is kept only in memory, and never covers a different call. Your deny rules
+  still win over it.
+- **Questions too old to show again** are closed with "This request expired".
+  That happens when the question was asked more than 12 hours before the
+  restart, or the chat was archived, handed off or is a scheduled run. If the
+  turn is resumed, its prompt starts with a note naming the cancelled request,
+  so the agent can ask again. If not, a worker's Manager or Lead is woken with
+  the same news.
+- **Stopping the chat** closes its questions for good; they don't come back
+  after a restart. A card shown again after a restart that the chat moves past
+  with a newer turn is closed as unanswered.
+- An agent answering a shown-again card with `respond_to_input` works the same
+  way, and an autonomous worker's approval deadline still declines it.
+
 ## Providers
 
 | Agent | What Rules mode checks |
