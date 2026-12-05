@@ -1,15 +1,44 @@
 use super::*;
 
+/// [`FILTER`]'s rows before any optional predicate.
+macro_rules! filter_rows {
+    () => {
+        "FROM measurements m JOIN turns t ON t.id=m.turn_id LEFT JOIN usage_agents a ON a.turn_id=m.turn_id AND a.source=m.source AND a.kind='measurement'
+    WHERE m.scope!='resumeBaseline'"
+    };
+}
+
+/// [`FILTER`]'s billing rules (supersession), after the optional predicates.
+macro_rules! filter_billing {
+    () => {
+        "
+    AND (m.scope!='legacy' OR NOT EXISTS(SELECT 1 FROM measurements x WHERE x.turn_id=m.turn_id AND x.scope NOT IN ('legacy','resumeBaseline')))
+    AND (m.scope IN ('turn','turnIncludingChildren','legacy') OR NOT EXISTS(SELECT 1 FROM measurements x WHERE x.turn_id=m.turn_id AND (x.scope='turnIncludingChildren' OR x.model=m.model OR (x.scope='turn' AND x.role=m.role)) AND x.scope IN ('turn','turnIncludingChildren')))"
+    };
+}
+
 // Aggregates replace request observations, including child-role observations.
 // A `turn` aggregate covers every request of its thread (role), whatever model
 // label the request was written with. Legacy counts are only used when a turn
 // has no richer measurements.
-pub(super) const FILTER:&str="FROM measurements m JOIN turns t ON t.id=m.turn_id LEFT JOIN usage_agents a ON a.turn_id=m.turn_id AND a.source=m.source AND a.kind='measurement'
-    WHERE m.scope!='resumeBaseline' AND (?1 IS NULL OR m.model=?1) AND (?2 IS NULL OR t.at>=?2)
+pub(super) const FILTER: &str = concat!(
+    filter_rows!(),
+    " AND (?1 IS NULL OR m.model=?1) AND (?2 IS NULL OR t.at>=?2)
     AND (?3 IS NULL OR t.at<?3) AND (?4 IS NULL OR t.activity=?4)
-    AND (?5 IS NULL OR COALESCE(a.agent_type,CASE WHEN m.role='subagent' THEN NULL ELSE json_extract(t.context,'$.agentType') END,'Unknown agent type')=?5)
-    AND (m.scope!='legacy' OR NOT EXISTS(SELECT 1 FROM measurements x WHERE x.turn_id=m.turn_id AND x.scope NOT IN ('legacy','resumeBaseline')))
-    AND (m.scope IN ('turn','turnIncludingChildren','legacy') OR NOT EXISTS(SELECT 1 FROM measurements x WHERE x.turn_id=m.turn_id AND (x.scope='turnIncludingChildren' OR x.model=m.model OR (x.scope='turn' AND x.role=m.role)) AND x.scope IN ('turn','turnIncludingChildren')))";
+    AND (?5 IS NULL OR COALESCE(a.agent_type,CASE WHEN m.role='subagent' THEN NULL ELSE json_extract(t.context,'$.agentType') END,'Unknown agent type')=?5)",
+    filter_billing!(),
+);
+
+/// [`TokenUsage::harness_tokens_since`]'s query: [`FILTER`] with only the
+/// lower bound on the turn time (`:since`). The absent optional predicates
+/// are left out instead of bound to NULL: written as `(?2 IS NULL OR
+/// t.at>=?2)` the bound hides the `turns_time` index, and every measurement
+/// is scanned (1 s of CPU per call on a 110k-measurement ledger).
+pub(super) const HARNESS_TOKENS_SINCE: &str = concat!(
+    "SELECT COALESCE(SUM(m.input+m.output),0) ",
+    filter_rows!(), " AND t.at>=:since", filter_billing!(),
+    " AND json_extract(t.context,'$.harness')=:harness",
+);
 
 pub(super) fn selection(kind: TokenKind) -> (&'static str, &'static str) {
     match kind {
@@ -124,10 +153,8 @@ impl TokenUsage {
         .map_err(fail)?;
         db.busy_timeout(std::time::Duration::from_secs(2)).map_err(fail)?;
         db.query_row(
-            &format!(
-                "SELECT COALESCE(SUM(m.input+m.output),0) {FILTER} AND json_extract(t.context,'$.harness')=?6"
-            ),
-            params![None::<String>, since_ms, None::<i64>, None::<String>, None::<String>, harness],
+            HARNESS_TOKENS_SINCE,
+            rusqlite::named_params! { ":since": since_ms, ":harness": harness },
             |row| row.get(0),
         )
         .map_err(fail)

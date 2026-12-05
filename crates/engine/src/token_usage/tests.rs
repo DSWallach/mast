@@ -798,6 +798,7 @@ fn driver_shutdown_drains_token_usage_with_live_clones() {
 }
 
 mod efficiency;
+mod quota_query;
 mod report;
 mod turns;
 
