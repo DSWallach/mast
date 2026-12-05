@@ -1868,15 +1868,15 @@ mod tests {
     #[test]
     fn mcp_tools_also_offer_the_whole_server() {
         let request = mcp("claude_ai_Notion", "notion-fetch");
-        let rules = suggest_rules(&request);
+        let rules = suggest_rules(&request, &RuleSet::default(), None);
         assert_eq!(rules, ["mcp__claude_ai_Notion__notion-fetch", "mcp__claude_ai_Notion"]);
         for rule in &rules {
             assert_eq!(rule_covers(rule, &request, &RuleSet::default(), None), Ok(true), "{rule}");
         }
         // The server rule covers the same server under another provider's name.
         assert_eq!(rule_covers("mcp__claude_ai_Notion", &mcp("notion", "notion-create-pages"), &RuleSet::default(), None), Ok(true));
-        assert_eq!(suggest_rules(&cmd("git log --oneline")), ["Bash(git log:*)"]);
-        assert!(suggest_rules(&cmd("python3 x.py")).is_empty());
+        assert_eq!(suggest_rules(&cmd("git log --oneline"), &RuleSet::default(), None), ["Bash(git log:*)"]);
+        assert!(suggest_rules(&cmd("python3 x.py"), &RuleSet::default(), None).is_empty());
     }
 
     #[test]
