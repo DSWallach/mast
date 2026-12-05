@@ -77,6 +77,10 @@ fn collapse_all_keeps_the_children_of_a_section_that_is_forced_open(cx: &mut gpu
 #[gpui::test]
 fn the_glance_rail_stacks_below_the_sections_on_a_narrow_page(cx: &mut gpui::TestAppContext) {
     use crate::ui_style::UiStyle;
+    cx.update(|cx| {
+        gpui_base::init(cx);
+        cx.set_global(Theme::default().with_ui_style(UiStyle::MINIMAL));
+    });
     let state = cx.new(|_| crate::state::AppState::new());
     let (details, vcx) = cx.add_window_view(move |_, cx| {
         let mut details = WorkItemDetails::new(state, gpui::WeakEntity::new_invalid(), "space-1".into(), LAUNCH.into(), cx);
