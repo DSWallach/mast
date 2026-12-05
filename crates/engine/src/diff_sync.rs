@@ -1728,15 +1728,27 @@ impl SharedWatch {
 }
 struct WatchSubscription {
     shared: Arc<Mutex<SharedWatch>>,
+    routes: Arc<Mutex<HashMap<u64, WatchRoute>>>,
     id: u64,
     paths: Vec<(PathBuf, notify::RecursiveMode)>,
 }
 impl Drop for WatchSubscription {
     fn drop(&mut self) {
-        let mut shared = lock(&self.shared);
-        lock(&shared.routes).remove(&self.id);
-        for (path, mode) in &self.paths {
-            shared.release(path, *mode);
+        // The route goes at once, so no kick reaches a dropped entry.
+        lock(&self.routes).remove(&self.id);
+        let shared = Arc::clone(&self.shared);
+        let paths = std::mem::take(&mut self.paths);
+        let release = move || {
+            let mut shared = lock(&shared);
+            for (path, mode) in &paths {
+                shared.release(path, *mode);
+            }
+        };
+        // Unwatching waits on notify's event thread and may re-walk a
+        // subtree, so it must not run on an async worker.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn_blocking(release)),
+            Err(_) => release(),
         }
     }
 }
@@ -1767,6 +1779,12 @@ fn shared_watch(common: &Path) -> Option<Arc<Mutex<SharedWatch>>> {
     registry.insert(common.to_path_buf(), Arc::downgrade(&shared));
     Some(shared)
 }
+/// Falling back is one-way for an entry: its watchers are built once, when
+/// the entry is added, and nothing retries them. A checkout that fell back to
+/// repair polling (inotify near its limit, a failed watch, a tree over the
+/// watch budget) stays on it until the entry is rebuilt, which happens when
+/// its chats leave and come back or the engine restarts. The repair tick keeps
+/// its diff correct in the meantime, only slower to notice edits.
 fn warn_watch_fallback() {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
@@ -1830,8 +1848,9 @@ fn build_watchers_with_limit(identity: &CheckoutIdentity, kick_tx: &Kicker, near
                 warn_watch_fallback();
             }
         }
+        let routes = Arc::clone(&state.routes);
         drop(state);
-        (vec![WatchSubscription { shared, id, paths }], root_watched && all_watched)
+        (vec![WatchSubscription { shared, routes, id, paths }], root_watched && all_watched)
     }
 }
 
