@@ -1,1 +1,0 @@
-- Reduce engine CPU usage during frequent unrelated work-outline updates by narrowing artifact question synchronization and batching chat origin lookups.
