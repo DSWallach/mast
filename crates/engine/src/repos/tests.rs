@@ -40,6 +40,48 @@ async fn checkout_identity_from_disk_matches_git_and_spawns_nothing() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
+fn head_sha_from_disk_matches_git_for_loose_packed_detached_and_linked() {
+    let git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main");
+    std::fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    // An unborn branch has no ref yet: ask git.
+    assert_eq!(head_sha_from_fs(&main), None);
+    git(&main, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let one = git(&main, &["rev-parse", "HEAD"]);
+    assert_eq!(head_sha_from_fs(&main).as_deref(), Some(one.as_str()), "loose ref");
+    git(&main, &["pack-refs", "--all"]);
+    assert!(!main.join(".git/refs/heads/main").exists());
+    assert_eq!(head_sha_from_fs(&main).as_deref(), Some(one.as_str()), "packed ref");
+    git(&main, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let two = git(&main, &["rev-parse", "HEAD"]);
+    assert_eq!(head_sha_from_fs(&main).as_deref(), Some(two.as_str()), "a loose ref beats the packed one");
+    let linked = dir.path().join("linked");
+    git(&main, &["worktree", "add", "-q", "-b", "side", linked.to_str().unwrap(), &one]);
+    assert_eq!(head_sha_from_fs(&linked).as_deref(), Some(one.as_str()), "linked worktree, shared refs");
+    git(&linked, &["checkout", "-q", "--detach", &two]);
+    assert_eq!(head_sha_from_fs(&linked).as_deref(), Some(two.as_str()), "detached");
+    assert_eq!(common_git_dir(&checkout_layout_from_fs(&linked).unwrap().1), std::fs::canonicalize(main.join(".git")).unwrap());
+    // HEAD on something other than a branch: ask git.
+    std::fs::write(main.join(".git/HEAD"), "ref: refs/tags/v1\n").unwrap();
+    assert_eq!(head_sha_from_fs(&main), None);
+}
+
+#[test]
 fn worktree_branches_are_created_as_mast_and_both_prefixes_are_ours() {
     assert_eq!(
         worktree_branch_from_title("Fix login flow"),
