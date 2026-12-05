@@ -4119,7 +4119,9 @@ impl ArtifactsService {
         }
         let number = args.revision.unwrap_or(artifact.current_revision);
         let revision = artifact.revision(number).ok_or_else(|| {
-            let kept: Vec<String> = artifact.revisions.iter().map(|r| r.id.to_string()).collect();
+            let mut kept: Vec<_> = artifact.revisions.iter().map(|r| r.id).collect();
+            kept.sort_unstable();
+            let kept: Vec<String> = kept.iter().map(ToString::to_string).collect();
             ArtifactError::not_found(format!(
                 "revision {number} of artifact {id} is not kept; kept revisions: {}",
                 if kept.is_empty() { "none".to_owned() } else { kept.join(", ") }

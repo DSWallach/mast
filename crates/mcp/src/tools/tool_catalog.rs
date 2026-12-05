@@ -287,7 +287,7 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                     "maxDepth": { "type": "integer", "minimum": 0, "maximum": 8, "default": 4, "description": "Levels of descendants below the item to include." },
                     "includeArchived": { "type": "boolean", "default": false, "description": "Also list archived items and chats." },
                     "includeCompleted": { "type": "boolean", "default": false, "description": "Also list completed items and their subtrees." },
-                    "includeEffectiveInstructions": { "type": "boolean", "default": false, "description": "Also give each listed item its effectiveInstructions (as work_outline_read_current shows them) and effectiveDefaults (the model, effort and context window a Worker, Reviewer or Lead launched there resolves, with each value's source)." }
+                    "includeEffectiveInstructions": { "type": "boolean", "default": false, "description": "Add each item's effectiveInstructions and effectiveDefaults (Worker, Reviewer and Lead model, effort, context window, with sources)." }
                 }
             }),
         },
@@ -695,11 +695,11 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "artifactId": { "type": "string", "description": "The artifact id or its mast-artifact: link." },
-                    "revision": { "type": "integer", "minimum": 1, "description": "A kept revision; defaults to the current one." },
+                    "artifactId": { "type": "string", "description": "Id or mast-artifact: link." },
+                    "revision": { "type": "integer", "minimum": 1, "description": "Kept revision; default current." },
                     "metadataOnly": { "type": "boolean", "default": false },
-                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Byte offset into the content (nextOffset of the previous page)." },
-                    "maxBytes": { "type": "integer", "minimum": 1, "maximum": 49152, "description": "Page size; defaults to 49152." }
+                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "nextOffset of the previous page." },
+                    "maxBytes": { "type": "integer", "minimum": 1, "maximum": 49152, "description": "Page size." }
                 },
                 "required": ["artifactId"],
                 "additionalProperties": false
@@ -1157,7 +1157,7 @@ impl ToolCatalogProfile {
                 tool.description = "Read your work item, status, effective instructions and open user action requests. Returns null if unassigned.";
             }
             agent_tool_names::READ_SUBTREE => {
-                tool.description = "Read your item (or workItemId) and descendants with chats and open requests. includeCompleted=true adds completed subtrees; includeEffectiveInstructions=true adds instructions and model defaults.";
+                tool.description = "Your item (or workItemId) and descendants with chats and open requests. includeCompleted: completed subtrees; includeEffectiveInstructions: instructions, model defaults.";
             }
             agent_tool_names::HEALTH => {
                 tool.description = "Read-only cleanup checks for your work item or a descendant using cached Linear and PR facts.";
@@ -1263,10 +1263,10 @@ impl ToolCatalogProfile {
                 tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions.";
             }
             agent_tool_names::ARTIFACT_READ => {
-                tool.description = "Read an artifact of your Space by artifactId: metadata and paged text (offset=nextOffset). metadataOnly skips content.";
+                tool.description = "An artifact of your Space by artifactId: metadata, paged text (offset=nextOffset). metadataOnly skips text.";
             }
             agent_tool_names::QUOTA_STATUS => {
-                tool.description = "Cached account quota windows and your chat's token totals. Managers, Leads and Coordinators get the full view; others get usage with an opaque accountRef.";
+                tool.description = "Cached quota windows and your token totals. Manager/Lead/Coordinator: full view; others: usage with opaque accountRef.";
             }
             agent_tool_names::BRIEFING_READ => {
                 tool.description = "Scheduled-task briefings, needYou count; kind=manager-status|edition. task: one; index:true: run times.";
