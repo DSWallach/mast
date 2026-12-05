@@ -2222,6 +2222,38 @@ async fn a_resolved_command_drops_its_hold() {
     fixture.core.shutdown().await;
 }
 
+/// C15: Stop on a chat whose turn is held for quota cancels the held turn, so
+/// it does not start when a fresh reading shows room.
+#[tokio::test]
+async fn stop_cancels_a_held_turn_so_headroom_does_not_start_it() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let prompt = "quota fixture stopped while held";
+    let held = fixture.submit("stop-held", prompt, None).await;
+    fixture
+        .wait_for_verdict(&held.command_id, "reading_missing")
+        .await;
+    assert!(held_attempts(&fixture));
+
+    fixture
+        .core
+        .doc_host
+        .queue_command(&held.chat_id, mast_doc::SessionCommandPayload::Interrupt {})
+        .unwrap();
+    let commands = fixture.drain(&held.chat_id).await;
+    let run = commands.iter().find(|c| c.id == held.command_id).unwrap();
+    assert_eq!(run.status, SessionCommandStatus::Rejected);
+    assert_eq!(run.resolution.as_deref(), Some("Stopped while held for quota"));
+    assert!(!held_attempts(&fixture));
+    assert!(fixture.core.doc_host.quota_store().quota_held_chats(None).unwrap().is_empty());
+
+    fixture.reading(Provider::ClaudeCode, 0.10);
+    fixture.poll();
+    fixture.drain(&held.chat_id).await;
+    assert!(fixture.starts(prompt).is_empty());
+    assert_eq!(fixture.broker.reservations_issued(), 0);
+    fixture.core.shutdown().await;
+}
+
 #[tokio::test]
 async fn an_attempt_id_reused_for_another_chat_is_a_mismatch_not_a_replay() {
     let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;

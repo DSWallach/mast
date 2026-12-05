@@ -15,6 +15,10 @@ the local IPC carries no bearer token and must not leave this machine.
 Output: a JSON object on stdout. Each window has usedPercent and remainingPercent (0-100).
 Exit: 0 when every harness has at least one window, 1 otherwise (the JSON still prints, with the
 reasons in "errors"), 2 for a usage error.
+
+A harness whose probe returns no windows, but which had windows in a run under 60 minutes ago
+with no window reset since, is a warning and not an error: the engine admits on that reading
+too. The last real windows per harness are kept in $XDG_CACHE_HOME/mast/check-quotas-last.json.
 """
 import argparse
 import base64
@@ -252,6 +256,58 @@ def collect_agy(exe, timeout, errors):
         return None
 
 
+RECENT_READING_SECONDS = 60 * 60
+
+
+def cache_path():
+    root = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(root, "mast", "check-quotas-last.json")
+
+
+def load_cache(path):
+    try:
+        with open(path, encoding="utf-8") as file:
+            data = json.load(file)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_cache(path, cache):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as file:
+            json.dump(cache, file)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def parse_time(text):
+    try:
+        return datetime.datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def recent_reading(entry, now):
+    """Minutes since a cached reading still usable at `now`: under the age limit, no reset since."""
+    if not isinstance(entry, dict) or not entry.get("windows"):
+        return None
+    at = parse_time(entry.get("at"))
+    if at is None or at.tzinfo is None:
+        return None
+    age = (now - at).total_seconds()
+    if not 0 <= age < RECENT_READING_SECONDS:
+        return None
+    for w in entry["windows"]:
+        reset = parse_time(w.get("resetsAt")) if w.get("resetsAt") else None
+        if reset is not None and reset.tzinfo is not None and reset <= now:
+            return None
+    return int(age // 60)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     port = os.environ.get("MAST_IPC_PORT", "").strip()
@@ -272,16 +328,30 @@ def main():
                              "note": None,
                              "windows": windows})
 
+    now = datetime.datetime.now(datetime.timezone.utc)
+    path = cache_path()
+    cache = load_cache(path)
     harnesses = {}
     for harness in HARNESSES:
         rows = [a for a in accounts if a["harness"] == harness]
         ready = any(a["windows"] for a in rows)
-        if not ready:
-            errors.append(f"no usage windows for {harness}")
-        harnesses[harness] = {"ready": ready, "accounts": rows}
+        entry = {"ready": ready, "accounts": rows}
+        if ready:
+            windows = [w for a in rows for w in a["windows"]]
+            cache[harness] = {"at": now.isoformat(), "windows": windows}
+        else:
+            minutes = recent_reading(cache.get(harness), now)
+            if reachable and minutes is not None:
+                warnings.append(f"no usage windows for {harness} now; "
+                                f"using its reading from {minutes} min ago")
+                entry = {"ready": True, "recentReading": cache[harness], "accounts": rows}
+            else:
+                errors.append(f"no usage windows for {harness}")
+        harnesses[harness] = entry
+    save_cache(path, cache)
 
     result = {
-        "checkedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "checkedAt": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "engineReachable": reachable,
         "forcedUsageProbe": not args.cached,
         "ok": all(h["ready"] for h in harnesses.values()),

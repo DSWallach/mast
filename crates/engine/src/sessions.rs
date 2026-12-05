@@ -76,6 +76,12 @@ fn ledger_request_id(request_id: &str, index: usize) -> String {
     if index == 0 { request_id.to_owned() } else { format!("{request_id}#{index}") }
 }
 
+/// Usage-limit codes whose `resets_at` names when the run can resume. Codex
+/// reports `usage_limit` with a reset parsed from "try again at" (C58).
+fn is_reset_code(code: &str) -> bool {
+    matches!(code, "usage_5h" | "usage_weekly" | "usage_weekly_model" | "usage_limit")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputResolution {
     Automatic,
@@ -1114,7 +1120,7 @@ impl SessionsEngine {
         }
         let recovered = self.inner.journal.find_rev(chat_id, |_, event| match event {
             AgentEvent::Error { code: Some(code), resets_at: Some(at), .. }
-                if matches!(code.as_str(), "usage_5h" | "usage_weekly" | "usage_weekly_model") => Some(Some(at)),
+                if is_reset_code(code) => Some(Some(at)),
             AgentEvent::SessionStarted { .. } => Some(None),
             _ => None,
         }).ok().flatten().flatten().map(Self::cap_usage_limit_reset);
@@ -3527,7 +3533,7 @@ impl Inner {
                     lock(&self.usage_limits).insert(chat_id.to_owned(), None);
                 }
                 AgentEvent::Error { code: Some(code), resets_at: Some(at), .. }
-                    if matches!(code.as_str(), "usage_5h" | "usage_weekly" | "usage_weekly_model") => {
+                    if is_reset_code(code) => {
                         lock(&self.usage_limits).insert(chat_id.to_owned(), Some(SessionsEngine::cap_usage_limit_reset(*at)));
                     }
                 _ => {}
@@ -6773,6 +6779,26 @@ mod tests {
             session_id: String::new(), assistant_message_id: String::new(), chat_id: None, space_id: None,
         });
         assert_eq!(engine.usage_limit_reset("chat"), None);
+    }
+
+    /// C58: a Codex `usage_limit` error with a parsed "try again at" reset is
+    /// tracked like the Claude windows, so the worker resumes at the reset.
+    #[test]
+    fn a_codex_usage_limit_reset_is_tracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Arc::new(RunJournal::open(dir.path()).unwrap());
+        let at = chrono::Utc::now().timestamp_millis() + 60_000;
+        journal.append("codex", &AgentEvent::Error {
+            message: "You've hit your usage limit. Try again at 3:59 PM.".into(),
+            code: Some("usage_limit".into()), resets_at: Some(at),
+        }).unwrap();
+        let engine = SessionsEngine::new("device".into(), journal.clone(), Arc::new(HarnessRegistry::new()));
+        assert_eq!(engine.usage_limit_reset("codex"), Some(at));
+        engine.inner.publish("live", &AgentEvent::Error {
+            message: "limit".into(), code: Some("usage_limit".into()), resets_at: Some(at),
+        });
+        assert_eq!(engine.usage_limit_reset("live"), Some(at));
+        assert!(!is_reset_code("rate_limit"));
     }
 
     #[test]

@@ -1280,6 +1280,9 @@ mod unreadable_claim_report_tests {
     }
 }
 
+/// Resolution of a command held for quota when the user pressed Stop.
+const STOPPED_WHILE_HELD: &str = "Stopped while held for quota";
+
 impl DocHost {
     pub(crate) fn quota_store(&self) -> Arc<DocsStore> {
         self.inner.store.clone()
@@ -1292,6 +1295,63 @@ impl DocHost {
         if let Err(error) = self.inner.store.discard_quota_hold(attempt_id) {
             tracing::warn!(attempt = %attempt_id, %error, "could not drop a finished quota hold");
         }
+    }
+
+    /// Cancel the held turns of `chat_id` with `reason` (see
+    /// [`Self::cancel_quota_holds`]). `None` when the chat cannot be opened
+    /// or a held command is being retried right now.
+    pub(crate) fn cancel_chat_quota_holds(&self, chat_id: &str, reason: &str) -> Option<usize> {
+        let handle = self.open(chat_id).ok()?;
+        self.cancel_quota_holds(&handle, reason)
+    }
+
+    /// Cancel the chat's turns held for quota: on Stop (C15), or when a held
+    /// worker moves to a successor. A held command is marked processed, then
+    /// rejected with `reason`, so no later drain or restart runs it. A held
+    /// queue row stays in the queue, which is paused, so a fresh reading does
+    /// not send it. Returns how many held commands were cancelled, or `None`
+    /// when one is being retried right now and was left alone.
+    pub(crate) fn cancel_quota_holds(&self, handle: &ChatDocHandle, reason: &str) -> Option<usize> {
+        let held: HashSet<String> = match self.inner.store.quota_held_attempts() {
+            Ok(held) => held.into_iter().filter(|(_, chat)| *chat == handle.chat_id).map(|(id, _)| id).collect(),
+            Err(error) => {
+                tracing::warn!(chat = %handle.chat_id, %error, "could not read quota holds to cancel");
+                return None;
+            }
+        };
+        if held.is_empty() {
+            return Some(0);
+        }
+        let mut cancelled = 0;
+        let mut busy = false;
+        for command in handle.doc.read_commands().unwrap_or_default() {
+            if command.status != SessionCommandStatus::Pending || !held.contains(&command.id) {
+                continue;
+            }
+            // A drain is claiming it again right now; whatever that decides
+            // stands, and the caller may try again.
+            if lock(&self.inner.executing).contains(&command.id) {
+                busy = true;
+                continue;
+            }
+            // Processed first: a crash before the rejection leaves a dead
+            // command the sweep terminalizes, never one that runs.
+            if let Err(error) = self.inner.store.mark_processed(&command.id) {
+                tracing::warn!(chat = %handle.chat_id, %error, "could not cancel a held command");
+                continue;
+            }
+            self.resolve_command(handle, &command.id, SessionCommandStatus::Rejected, Some(reason));
+            cancelled += 1;
+        }
+        if held.iter().any(|id| handle.doc.has_queued_id(id)) {
+            handle.queue_paused.store(true, Ordering::Release);
+        }
+        for id in &held {
+            if !lock(&self.inner.executing).contains(id) {
+                self.discard_quota_hold(id);
+            }
+        }
+        (!busy).then_some(cancelled)
     }
 
     /// Record a gated command that is about to be delivered without a quota
@@ -7907,6 +7967,7 @@ impl DocHost {
             }
             SessionCommandPayload::Interrupt {} => {
                 self.interrupt_and_pause_queue(sessions, handle).await?;
+                self.cancel_quota_holds(handle, STOPPED_WHILE_HELD);
                 Ok((SessionCommandStatus::Applied, None))
             }
             SessionCommandPayload::ConfirmInstructionContextReset {

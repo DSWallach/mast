@@ -694,7 +694,7 @@ name (default: the local engine's device).
 | `send_message`     | `QueueCommand` Run / Steer, or `QueueMessage`             |
 | `report_to_parent` | `ReportToParent` (wake queue, "worker report" event)      |
 | `wait_for_turn`    | `WatchSessions` until the chat settles                    |
-| `interrupt_chat`   | `QueueCommand` Interrupt                                  |
+| `interrupt_chat`   | `QueueCommand` Interrupt (also cancels turns held for quota) |
 | `respond_to_input` | `QueueCommand` RespondInput                               |
 | `archive_chat`     | `Mutate setChatArchived`                                  |
 | `briefing_read`    | `AgentToolCall` (read-only; latest results artifacts)     |

@@ -352,6 +352,56 @@ enum Outcome {
     Settled(String),
     /// A step could not finish yet; try again shortly.
     Retry,
+    /// The limit resets soon: look again later without spending an attempt.
+    Wait,
+}
+
+/// A worker whose usage limit resets within this long waits for the reset and
+/// resumes on the same login instead of moving (C58).
+const NEAR_RESET_MS: i64 = 30 * 60 * 1000;
+/// How long past the reset a waiting worker may take to resume before the
+/// fallback decides as usual.
+const RESET_GRACE_MS: i64 = 2 * 60 * 1000;
+
+/// Whether a limit resetting at `reset` is near enough at `now` to wait for.
+fn waits_for_reset(reset: Option<i64>, now: i64) -> bool {
+    reset.is_some_and(|at| at - now <= NEAR_RESET_MS && now < at.saturating_add(RESET_GRACE_MS))
+}
+
+/// How long a worker turn is held for quota before Mast looks at moving it
+/// (C15, C58). Counted from when this host first saw the hold, so a restart
+/// starts the count again.
+pub(crate) const HOLD_DEADLINE_MS: i64 = 10 * 60 * 1000;
+
+/// What to do with a turn held for quota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldTurn {
+    /// Keep holding: before the deadline, or the limit resets soon and the
+    /// reset wakes it.
+    Wait,
+    /// Keep holding and say so once: the policy is pinned freeze.
+    Notice,
+    /// Move the worker to a successor on a provider with room.
+    Move,
+}
+
+/// What to do with a turn held for `held_for_ms`, from its hold receipt: the
+/// limiting window's reset and the quota policy the gate held it under.
+pub(crate) fn held_turn_action(held_for_ms: i64, receipt: &serde_json::Value, now_ms: i64) -> HeldTurn {
+    if held_for_ms < HOLD_DEADLINE_MS {
+        return HeldTurn::Wait;
+    }
+    let admission = &receipt["admission"];
+    let reset = admission["limiting_reset_at"].as_str()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.timestamp_millis());
+    if waits_for_reset(reset, now_ms) {
+        return HeldTurn::Wait;
+    }
+    if admission["policy"].as_str() == Some("pinnedFreeze") {
+        return HeldTurn::Notice;
+    }
+    HeldTurn::Move
 }
 
 #[derive(Clone)]
@@ -419,6 +469,10 @@ pub(crate) fn start_with_headroom(
                     }
                     Outcome::Retry => {
                         *attempts.entry(chat.clone()).or_default() += 1;
+                        waiting.insert(chat);
+                    }
+                    Outcome::Wait => {
+                        attempts.remove(&chat);
                         waiting.insert(chat);
                     }
                     Outcome::Ignore => {
@@ -648,6 +702,10 @@ impl CreditFallback {
             Some(decision) => decision,
             None if !allow_new => return Outcome::Ignore,
             None => {
+                if manager.is_none()
+                    && waits_for_reset(self.sessions.usage_limit_reset(chat_id), chrono::Utc::now().timestamp_millis()) {
+                    return Outcome::Wait;
+                }
                 let Some(decision) = self.decide(chat_id, &code, manager.as_ref()) else { return Outcome::Ignore };
                 // Two writers racing here both read back the first record.
                 if !self.mark(&format!("{base}:decided:{}", decision.encode())) { return Outcome::Retry; }
@@ -1261,6 +1319,61 @@ impl CreditFallback {
         Some(SwapRequest { harness: Some(harness), account: Some(account), model: None, drain: true, reason: "provider at its hard cap".into() })
     }
 
+    /// Move workers whose turn has been held for quota past
+    /// [`HOLD_DEADLINE_MS`] (C15, C58). A limit that resets soon keeps the hold;
+    /// pinned freeze, or no other provider with room, keeps it and tells the
+    /// parent once. Otherwise the held turns are cancelled first, so they can
+    /// never also run on this chat, and the worker moves through the swap path
+    /// the hard-cap drain uses. Only a local worker chat with a work item
+    /// moves. `first_seen` maps a held attempt to when this host first saw it.
+    pub(crate) async fn move_held_turns(&self, first_seen: &mut HashMap<String, i64>) {
+        let store = self.host.quota_store();
+        let Ok(held) = store.quota_held_attempts() else { return };
+        let now = chrono::Utc::now().timestamp_millis();
+        first_seen.retain(|id, _| held.iter().any(|(attempt, _)| attempt == id));
+        let mut moved: HashSet<String> = HashSet::new();
+        for (attempt, chat) in held {
+            let since = *first_seen.entry(attempt.clone()).or_insert(now);
+            if moved.contains(&chat) { continue; }
+            let Some(receipt) = store.quota_receipt(&attempt).ok().flatten()
+                .and_then(|receipt| serde_json::from_str::<serde_json::Value>(&receipt).ok())
+            else { continue };
+            let action = held_turn_action(now - since, &receipt, now);
+            if action == HeldTurn::Wait
+                || swap_source_blocker(&self.workspace, &self.sessions, &chat, None).is_some()
+            {
+                continue;
+            }
+            let base = format!("{LEDGER_KEY_PREFIX}held-turn:{chat}:{attempt}");
+            let minutes = (now - since) / 60_000;
+            let plan = if action == HeldTurn::Move { self.drain_plan(&chat) } else { None };
+            let Some(mut request) = plan else {
+                let why = if action == HeldTurn::Notice {
+                    "the quota policy is pinned freeze, so it stays on its provider"
+                } else {
+                    "no other enabled provider has room"
+                };
+                let line = format!("Quota hold: chat {chat} has been held for quota for {minutes} min and keeps holding: {why}.");
+                self.send(&chat, &base, "held-notice", "held-turn-notice", &line).await;
+                continue;
+            };
+            request.reason = "held for quota past its deadline".into();
+            let target = request.harness.map(harness_name).unwrap_or_default();
+            let reason = format!("Moved to a successor on {target} after {minutes} min held for quota");
+            if self.host.cancel_chat_quota_holds(&chat, &reason).is_none() { continue; }
+            moved.insert(chat.clone());
+            match self.request_swap(&chat, request, false).await {
+                Ok(outcome) => tracing::info!(%chat, ?outcome, "a worker held for quota was moved"),
+                Err(error) => {
+                    tracing::warn!(%chat, %error, "a worker held for quota could not be moved");
+                    let line = format!(
+                        "Quota hold: chat {chat} was held for quota for {minutes} min; its held turn was cancelled to move it, but the move failed: {error}. Resend its last instruction.");
+                    self.send(&chat, &base, "move-failed", "held-turn-move-failed", &line).await;
+                }
+            }
+        }
+    }
+
     pub(crate) async fn request_swap(&self, chat: &str, mut request: SwapRequest, now: bool) -> Result<SwapOutcome, String> {
         {
             let _gate = self.launch.lock_gate().await;
@@ -1500,6 +1613,26 @@ mod tests {
     struct UnknownHeadroom;
 
     impl Headroom for UnknownHeadroom {}
+
+    /// C15/C58: a held turn waits out its deadline and a near reset; then it
+    /// moves under balanced failover, or only raises a notice when pinned.
+    #[test]
+    fn a_held_turn_moves_after_its_deadline_unless_pinned_or_resetting() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T12:00:00Z").unwrap().timestamp_millis();
+        let at = |mins: i64| chrono::DateTime::from_timestamp_millis(now + mins * 60_000).unwrap().to_rfc3339();
+        let receipt = |policy: &str, reset: Option<String>| serde_json::json!({
+            "admission": { "policy": policy, "limiting_reset_at": reset, "verdict": "capped" },
+        });
+        let past = HOLD_DEADLINE_MS;
+        let balanced = |reset| held_turn_action(past, &receipt("balancedFailover", reset), now);
+        assert_eq!(held_turn_action(past - 1, &receipt("balancedFailover", None), now), HeldTurn::Wait);
+        assert_eq!(balanced(None), HeldTurn::Move, "an unknown reset (no reading) moves");
+        assert_eq!(balanced(Some(at(10))), HeldTurn::Wait, "a reset 10 min away wakes it");
+        assert_eq!(balanced(Some(at(120))), HeldTurn::Move);
+        assert_eq!(balanced(Some(at(-5))), HeldTurn::Move, "a reset long past did not wake it");
+        assert_eq!(held_turn_action(past, &receipt("pinnedFreeze", Some(at(120))), now), HeldTurn::Notice);
+        assert_eq!(held_turn_action(past, &receipt("pinnedFreeze", Some(at(5))), now), HeldTurn::Wait);
+    }
 
     #[test]
     fn a_swap_request_round_trips_through_its_ledger_key() {

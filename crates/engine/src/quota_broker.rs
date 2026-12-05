@@ -334,6 +334,11 @@ const CLAUDE_RATE_LIMITED_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 /// work after its usual max age (see [`QuotaBroker::freshness_in`]). Past this
 /// it is stale whatever it says.
 const STALE_GRACE_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+/// Measured turn spend (C15): the most recent samples kept per source, and
+/// how many it takes before they set the reserve.
+const MEASURED_SAMPLES: usize = 20;
+const MEASURED_MIN_SAMPLES: usize = 5;
+
 /// Spend assumed to have gone unobserved per hour of a reading's age, on top
 /// of the launches Mast reserved since it. Sized for the 5-hour session like
 /// the launch cost and scaled to each window by [`window_cost`] (10% of a
@@ -583,18 +588,87 @@ struct ProviderState {
     /// When a claim last used this source; a managed source that stays idle
     /// for [`IDLE_SOURCE_INTERVALS`] poll intervals stops being polled.
     last_claimed: Option<DateTime<Utc>>,
+    /// What this source's turns really spent, from its readings.
+    spend: TurnSpend,
+}
+
+/// Measured per-turn spend of one source (C15). Each new reading of the same
+/// login, with no window reset since the last, gives one sample: the rise of
+/// its account-wide windows, in 5-hour share, over the turns started between
+/// the two readings.
+#[derive(Default)]
+struct TurnSpend {
+    /// `(label, used, resets_at)` of the last reading's account-wide windows.
+    basis: Vec<(String, f32, Option<DateTime<Utc>>)>,
+    /// Turns started since the basis reading.
+    turns: u32,
+    samples: std::collections::VecDeque<f32>,
+}
+
+impl TurnSpend {
+    fn turn_started(&mut self) {
+        self.turns = self.turns.saturating_add(1);
+    }
+
+    /// Take a new reading as the basis, sampling the spend since the last one.
+    /// `same_login` false starts over.
+    fn observe(&mut self, provider: Provider, reading: &ProbeReading, same_login: bool) {
+        let windows: Vec<_> = reading.windows.iter()
+            .filter(|w| matches!(w.scope, UsageWindowScope::AccountWide))
+            .map(|w| (w.label.clone(), w.used_fraction, w.resets_at))
+            .collect();
+        if !same_login {
+            self.samples.clear();
+        } else if self.turns > 0 {
+            // The largest rise of any window seen in both readings, as 5-hour
+            // share; a reset window (a fall or a new reset time) gives none.
+            let rise = windows.iter().filter_map(|(label, used, resets_at)| {
+                let (_, before, _) = self.basis.iter()
+                    .find(|(l, _, r)| l == label && r == resets_at)?;
+                let scale = window_cost(provider, 1.0, label, &UsageWindowScope::AccountWide);
+                (*used >= *before && scale > 0.0).then(|| (used - before) / scale)
+            }).fold(None, |max: Option<f32>, rise| Some(max.map_or(rise, |m| m.max(rise))));
+            if let Some(rise) = rise.filter(|r| r.is_finite()) {
+                if self.samples.len() == MEASURED_SAMPLES {
+                    self.samples.pop_front();
+                }
+                self.samples.push_back(rise / self.turns as f32);
+            }
+        }
+        self.basis = windows;
+        self.turns = 0;
+    }
+
+    /// The reserve for one turn: the configured `cost`, or the 75th percentile
+    /// of the measured samples when there are enough and it is higher. Only
+    /// Codex turns are sized from measurement.
+    fn reserve(&self, provider: Provider, cost: f32) -> f32 {
+        if provider != Provider::Codex || self.samples.len() < MEASURED_MIN_SAMPLES {
+            return cost;
+        }
+        let mut sorted: Vec<f32> = self.samples.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let p75 = sorted[((sorted.len() - 1) as f32 * 0.75).round() as usize];
+        cost.max(p75)
+    }
 }
 
 impl ProviderState {
-    /// When this source's reading was observed, if it is a Claude reading
-    /// kept across usage-endpoint rate limits that may still admit work: younger
-    /// than [`STALE_GRACE_MAX_AGE`] with no window reset since.
+    /// When this source's reading was observed, if it is a reading kept
+    /// across failed probes that may still admit work: younger than
+    /// [`STALE_GRACE_MAX_AGE`] with no window reset since. A Claude reading is
+    /// kept across usage-endpoint rate limits, and any provider's across a
+    /// probe that answered with no usage windows (C15).
     fn aged_reading_at(&self, provider: Provider, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         let grace = chrono::Duration::from_std(STALE_GRACE_MAX_AGE).unwrap();
         let reading = self.reading.as_ref().filter(|r| !r.windows.is_empty())?;
         let reading_at = self.reading_at?;
-        (provider == Provider::ClaudeCode
-            && self.outcome == Some(ProbeOutcome::RateLimited)
+        let kept = match self.outcome {
+            Some(ProbeOutcome::RateLimited) => provider == Provider::ClaudeCode,
+            Some(ProbeOutcome::Empty) => true,
+            _ => false,
+        };
+        (kept
             && self.last_polled.is_some()
             && now - reading_at < grace
             && !reset_passed(reading, now))
@@ -1435,8 +1509,9 @@ impl QuotaBroker {
     }
 
     /// Whether a source's reading may still admit work, and on what margin.
-    /// Only a reading kept across Claude usage-endpoint rate limits can be
-    /// [`Freshness::Aged`]; every other failure drops its reading.
+    /// Only a reading kept across Claude usage-endpoint rate limits or across
+    /// probes with no usage windows can be [`Freshness::Aged`]; every other
+    /// failure drops its reading.
     fn freshness_in(
         &self,
         state: &State,
@@ -1728,13 +1803,30 @@ impl QuotaBroker {
         let outcome = ProbeOutcome::of(&result);
         tracing::info!(target: "quota", provider = provider.slug(), source = %source.key(), ?outcome, "usage probe");
         let entry = state.entry_mut(provider, source);
+        // A probe that answers with no usage windows keeps the last real
+        // reading of the same login while it is younger than the grace and no
+        // window has reset; it then admits as an aged reading (C15).
+        let grace = chrono::Duration::from_std(STALE_GRACE_MAX_AGE).unwrap();
+        let keep_on_empty = outcome == ProbeOutcome::Empty
+            && entry.reading.as_ref().is_some_and(|r| !r.windows.is_empty() && !reset_passed(r, now))
+            && entry.reading_at.is_some_and(|at| now - at < grace)
+            && match &result {
+                Ok((_, account)) => *account == entry.account,
+                Err(_) => true,
+            };
         entry.last_polled = Some(now);
         entry.outcome = Some(outcome);
         match result {
             Ok((reading, account)) => {
-                entry.reading = Some(reading);
-                entry.reading_at = Some(observed_at);
-                entry.account = account;
+                if !reading.windows.is_empty() && !keep_on_empty {
+                    let same_login = entry.account.is_some() && entry.account == account;
+                    entry.spend.observe(provider, &reading, same_login);
+                }
+                if !keep_on_empty {
+                    entry.reading = Some(reading);
+                    entry.reading_at = Some(observed_at);
+                    entry.account = account;
+                }
                 entry.needs_sign_in = false;
                 entry.incomplete = false;
                 entry.incomplete_detail = None;
@@ -1753,7 +1845,7 @@ impl QuotaBroker {
                 // still expire it, and dispatch still verifies the login. When
                 // a cold source has no reading yet, a verified cached sample
                 // from the token's gate can seed it with its original age.
-                if !retain {
+                if !retain && !keep_on_empty {
                     match error {
                         ProbeError::ClaudeUsageRateLimitedCached {
                             login_generation,
@@ -1858,6 +1950,36 @@ impl QuotaBroker {
             reservation.pool = Some(account.pool);
         }
         id
+    }
+
+    /// Count a turn that goes out without admission (a user-typed turn past
+    /// the cap, a turn under a quota override) against `(provider, source)`,
+    /// sized like an admitted turn, and as a turn for the measured spend.
+    /// Nothing is polled. A source with no state yet is left alone.
+    pub(crate) fn reserve_turn_unchecked(
+        &self,
+        provider: Provider,
+        source: &Source,
+        account: Option<ProbeAccount>,
+        model: Option<&str>,
+        cost: f32,
+    ) -> Option<u64> {
+        let cost = {
+            let mut state = self.lock_state();
+            let entry = match source {
+                Source::Default => state.providers.get_mut(&provider),
+                Source::Managed(id) => state.managed.get_mut(&(provider, id.clone())),
+            }?;
+            entry.spend.turn_started();
+            entry.spend.reserve(provider, cost)
+        };
+        Some(self.reserve_unchecked(provider, source, account, model, cost))
+    }
+
+    /// The reserve a turn of configured `cost` takes on `(provider, source)`.
+    #[cfg(test)]
+    pub(crate) fn turn_reserve(&self, provider: Provider, source: &Source, cost: f32) -> f32 {
+        self.lock_state().entry(provider, source).map_or(cost, |entry| entry.spend.reserve(provider, cost))
     }
 
     /// A no-op for a reservation already released, aged out or expired.
@@ -2050,6 +2172,7 @@ impl QuotaBroker {
         let mut state = self.lock_state();
         let now = self.clock.now();
         let config = self.config();
+        let cost = state.entry(provider, source).map_or(cost, |entry| entry.spend.reserve(provider, cost));
         let mut receipt = AccountAdmission {
             verdict: AdmissionVerdict::AccountUnverified,
             checked_at: now,
@@ -2140,6 +2263,7 @@ impl QuotaBroker {
             receipt.reservation = Some(Self::reserve_locked(
                 &mut state, provider, source, res_scope, cost, now,
             ));
+            state.entry_mut(provider, source).spend.turn_started();
         } else {
             receipt.verdict = AdmissionVerdict::Capped;
         }
@@ -5627,6 +5751,100 @@ mod tests {
         *shared.lock().unwrap() = Err(ProbeError::Unavailable("connection failed".into()));
         b.poll_source_now(Provider::ClaudeCode, &Source::Default);
         assert_eq!(admit().verdict, AdmissionVerdict::ReadingMissing);
+    }
+
+    /// C15: a Codex probe that answers with no usage windows admits on the
+    /// last real reading of the login while it is under an hour old and no
+    /// window has reset, then fails closed.
+    #[test]
+    fn an_empty_probe_admits_on_a_recent_reading_until_the_grace_ends() {
+        let acct = ProbeAccount::new([11; 32], [12; 32]);
+        let good = ProbeReading { windows: vec![window(0.09, None)], credit_budget_fraction: None };
+        let (b, clock, shared) = bound_broker(BrokerConfig::default(), good.clone(), acct);
+        let admit = || b.dispatch_on_account(Provider::Codex, Some(acct), 0.02);
+        let empty = || Ok(ProbeReading { windows: vec![], credit_budget_fraction: None });
+        b.poll_source_now(Provider::Codex, &Source::Default);
+        let fresh = admit();
+        assert_eq!(fresh.verdict, AdmissionVerdict::Reserved);
+        b.release(fresh.reservation.unwrap());
+
+        *shared.lock().unwrap() = empty();
+        clock.advance(Duration::from_secs(10 * 60));
+        b.poll_source_now(Provider::Codex, &Source::Default);
+        let aged = admit();
+        assert_eq!(aged.verdict, AdmissionVerdict::Reserved, "a 10-minute-old reading admits");
+        assert_eq!(aged.usage_fraction, Some(0.09));
+        b.release(aged.reservation.unwrap());
+
+        // "No usage data" from the endpoint is the same empty answer.
+        *shared.lock().unwrap() = Err(ProbeError::Unavailable("no usage data".into()));
+        clock.advance(Duration::from_secs(20 * 60));
+        b.poll_source_now(Provider::Codex, &Source::Default);
+        let aged = admit();
+        assert_eq!(aged.verdict, AdmissionVerdict::Reserved);
+        b.release(aged.reservation.unwrap());
+
+        // Past an hour the kept reading is dropped and admission fails closed.
+        *shared.lock().unwrap() = empty();
+        clock.advance(Duration::from_secs(31 * 60));
+        b.poll_source_now(Provider::Codex, &Source::Default);
+        assert_eq!(admit().verdict, AdmissionVerdict::ReadingMissing);
+
+        // A reading whose window has reset is never kept.
+        *shared.lock().unwrap() = Ok(ProbeReading {
+            windows: vec![window(0.09, Some(clock.now() + chrono::TimeDelta::seconds(30)))],
+            credit_budget_fraction: None,
+        });
+        b.poll_source_now(Provider::Codex, &Source::Default);
+        *shared.lock().unwrap() = empty();
+        clock.advance(Duration::from_secs(60));
+        b.poll_source_now(Provider::Codex, &Source::Default);
+        assert_eq!(admit().verdict, AdmissionVerdict::ReadingMissing);
+    }
+
+    /// C15: a Codex turn reserves what its turns really spent. After five
+    /// readings each showing 5% per turn, a turn configured at 1% reserves 5%;
+    /// a reset window gives no sample, and Claude keeps its configured cost.
+    #[test]
+    fn a_codex_turn_reserves_its_measured_spend() {
+        let acct = ProbeAccount::new([11; 32], [12; 32]);
+        let reading = |used| ProbeReading { windows: vec![window(used, None)], credit_budget_fraction: None };
+        let (b, clock, shared) = bound_broker(BrokerConfig::default(), reading(0.10), acct);
+        for provider in [Provider::Codex, Provider::ClaudeCode] {
+            *shared.lock().unwrap() = Ok(reading(0.10));
+            b.poll_source_now(provider, &Source::Default);
+            for step in 1..=5 {
+                assert_eq!(b.turn_reserve(provider, &Source::Default, 0.01), 0.01, "too few samples yet");
+                let turn = b.dispatch_on_account(provider, Some(acct), 0.01);
+                assert_eq!(turn.verdict, AdmissionVerdict::Reserved);
+                b.release(turn.reservation.unwrap());
+                *shared.lock().unwrap() = Ok(reading(0.10 + 0.05 * step as f32));
+                clock.advance(Duration::from_secs(120));
+                b.poll_source_now(provider, &Source::Default);
+            }
+        }
+        let codex = b.turn_reserve(Provider::Codex, &Source::Default, 0.01);
+        assert!((codex - 0.05).abs() < 1e-4, "measured {codex}");
+        assert_eq!(b.turn_reserve(Provider::ClaudeCode, &Source::Default, 0.01), 0.01);
+        assert_eq!(b.turn_reserve(Provider::Codex, &Source::Default, 0.08), 0.08, "never below the configured cost");
+        // No turn since the last reading: a fresh one adds no sample.
+        *shared.lock().unwrap() = Ok(reading(0.35));
+        b.poll_source_now(Provider::Codex, &Source::Default);
+        let turn = b.dispatch_on_account(Provider::Codex, Some(acct), 0.01);
+        assert!((turn.estimated_attempt_fraction - 0.05).abs() < 1e-4);
+        b.release(turn.reservation.unwrap());
+
+        // A turn that went out without admission counts as a turn too: the
+        // admitted turn above and two more make a 5% rise 1.67% a turn.
+        for _ in 0..2 {
+            assert!(b.reserve_turn_unchecked(Provider::Codex, &Source::Default, Some(acct), None, 0.01).is_some());
+        }
+        *shared.lock().unwrap() = Ok(reading(0.40));
+        clock.advance(Duration::from_secs(120));
+        b.poll_source_now(Provider::Codex, &Source::Default);
+        let last = *b.lock_state().providers[&Provider::Codex].spend.samples.back().unwrap();
+        assert!((last - 0.05 / 3.0).abs() < 1e-4, "sample {last}");
+        assert!(b.reserve_turn_unchecked(Provider::Codex, &Source::Managed("none".into()), None, None, 0.01).is_none());
     }
 
     fn claude_week(label: &str, used: f32, scope: UsageWindowScope) -> ScopedUsageWindow {

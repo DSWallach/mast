@@ -9,6 +9,9 @@
 //! cut short, and nothing happens when no provider has room, so a full set of
 //! providers does not make workers hop.
 //!
+//! A worker whose turn has been held for quota past its deadline moves the
+//! same way (see [`CreditFallback::move_held_turns`]).
+//!
 //! The drain and the `swap_worker` tool share one record per chat (see
 //! [`crate::credit_fallback::SwapRequest`]): whichever asks first is carried
 //! out, and a chat that already has a successor, a pending hand-off or a
@@ -36,6 +39,8 @@ pub(crate) trait DrainQuota: Send + Sync {
 
 /// How often waiting swaps are looked at when no session changes.
 const RECHECK: Duration = Duration::from_secs(2);
+/// How often turns held for quota are checked against their deadline.
+const HELD_RECHECK: Duration = Duration::from_secs(30);
 
 /// Whether `quota` says `harness` is at its hard cap.
 fn at_hard_cap(quota: &dyn DrainQuota, harness: HarnessId) -> bool {
@@ -58,10 +63,16 @@ pub(crate) fn start(
         let mut recheck = tokio::time::interval(RECHECK);
         recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut woke = true;
+        let mut held_since = HashMap::new();
+        let mut held_checked: Option<tokio::time::Instant> = None;
         loop {
             if cancel.is_cancelled() { return; }
             for chat in fallback.pending_swaps() {
                 fallback.finish_pending_swap(&chat).await;
+            }
+            if held_checked.is_none_or(|at| at.elapsed() >= HELD_RECHECK) {
+                fallback.move_held_turns(&mut held_since).await;
+                held_checked = Some(tokio::time::Instant::now());
             }
             if woke {
                 let boundaries: Vec<String> = rx.borrow().iter().filter_map(|session| {

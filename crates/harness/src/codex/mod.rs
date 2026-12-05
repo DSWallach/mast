@@ -1013,8 +1013,12 @@ fn normalize_authentication_event(ev: &mut AgentEvent) {
 /// its usage limit with the account-wide `usage_limit` code (the same code
 /// Cursor uses), so the engine can hand the work to another harness. Only a
 /// code-less top-level error is tagged; the wording is Codex's own.
+///
+/// Codex names the reset only in its text ("… or try again at 3:59 PM.", in
+/// the machine's local time), so that time becomes `resets_at` (C15). The
+/// engine then waits for a reset that is close instead of failing over.
 fn classify_usage_limit(ev: &mut AgentEvent) {
-    if let AgentEvent::Error { message, code: code @ None, .. } = ev {
+    if let AgentEvent::Error { message, code: code @ None, resets_at } = ev {
         let lower = message.to_ascii_lowercase();
         if lower.contains("out of credits")
             || lower.contains("hit your usage limit")
@@ -1022,8 +1026,49 @@ fn classify_usage_limit(ev: &mut AgentEvent) {
             || lower.contains("usage limit reached")
         {
             *code = Some("usage_limit".into());
+            if resets_at.is_none() {
+                *resets_at = try_again_at(message, &chrono::Local::now());
+            }
         }
     }
+}
+
+/// The reset in "try again at 3:59 PM" (or "at 15:59") as Unix milliseconds:
+/// the next such wall-clock time after `now` in `now`'s zone. `None` when the
+/// text names no time of day (a date, "try again later").
+fn try_again_at<Tz: chrono::TimeZone>(message: &str, now: &chrono::DateTime<Tz>) -> Option<i64> {
+    let lower = message.to_ascii_lowercase();
+    let at = lower.find("try again at ")? + "try again at ".len();
+    let rest = &lower[at..];
+    let (hour, rest) = rest.split_once(':')?;
+    let hour: u32 = hour.trim().parse().ok()?;
+    let minute: u32 = rest.get(..2)?.parse().ok()?;
+    let suffix = rest[2..].trim_start();
+    let hour = if suffix.starts_with("pm") || suffix.starts_with("p.m.") {
+        if !(1..=12).contains(&hour) {
+            return None;
+        }
+        hour % 12 + 12
+    } else if suffix.starts_with("am") || suffix.starts_with("a.m.") {
+        if !(1..=12).contains(&hour) {
+            return None;
+        }
+        hour % 12
+    } else {
+        hour
+    };
+    let time = chrono::NaiveTime::from_hms_opt(hour, minute, 0)?;
+    let zone = now.timezone();
+    let mut day = now.date_naive();
+    for _ in 0..2 {
+        if let Some(candidate) = zone.from_local_datetime(&day.and_time(time)).earliest()
+            && candidate > *now
+        {
+            return Some(candidate.timestamp_millis());
+        }
+        day = day.succ_opt()?;
+    }
+    None
 }
 
 async fn send(tx: &mpsc::Sender<Result<AgentEvent, HarnessError>>, mut ev: AgentEvent) -> bool {
@@ -2414,6 +2459,28 @@ use crate::{Signal, send_signal, shutdown_child};
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_usage_limit_names_its_reset_from_try_again_at() {
+        use chrono::TimeZone;
+        let zone = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
+        let now = zone.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap();
+        let at = |h, m, day| zone.with_ymd_and_hms(2026, 12, day, h, m, 0).unwrap().timestamp_millis();
+        let text = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 3:59 PM.";
+        // C15: the reset Codex names becomes the error's reset time.
+        assert_eq!(try_again_at(text, &now), Some(at(15, 59, 2)));
+        // A time already past today is tomorrow's.
+        assert_eq!(try_again_at("… or try again at 6:22 AM.", &now), Some(at(6, 22, 3)));
+        assert_eq!(try_again_at("try again at 12:05 AM", &now), Some(at(0, 5, 3)));
+        assert_eq!(try_again_at("try again at 12:30 PM", &now), Some(at(12, 30, 2)));
+        assert_eq!(try_again_at("try again at 17:45", &now), Some(at(17, 45, 2)));
+        for none in ["try again later", "try again at Dec 5th, 2026", "try again at 13:00 PM", "try again at 9:7 PM"] {
+            assert_eq!(try_again_at(none, &now), None, "{none}");
+        }
+        let mut event = AgentEvent::Error { message: text.into(), code: None, resets_at: None };
+        classify_usage_limit(&mut event);
+        assert!(matches!(event, AgentEvent::Error { code: Some(ref code), resets_at: Some(_), .. } if code == "usage_limit"));
+    }
+
     #[test]
     fn a_credits_error_is_tagged_account_wide_and_other_errors_are_not() {
         let tag = |message: &str, code: Option<&str>| {

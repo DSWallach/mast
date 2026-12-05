@@ -841,8 +841,15 @@ impl TurnGate {
         };
         if overridden {
             // "Ignore quota limits" turns quota management off for this scope:
-            // no probe, no reading, no login check, no reservation.
-            return self.record_overridden(&attempt, harness_id, provider);
+            // no probe, no reading, no login check, never a hold. A Codex turn
+            // still counts against the reading it spends from (C15).
+            let permit = self.record_overridden(&attempt, harness_id, provider)?;
+            let kind = match attempt.origin {
+                mast_proto::TurnOrigin::User => TurnKind::UserMessage,
+                _ => attempt.job,
+            };
+            self.count_unadmitted_turn(provider, account_id, None, model, usage, kind);
+            return Ok(permit);
         }
         if let Some(readings) = self.service.0.offline.get() {
             // The offline fixture stands in for the broker: a turn is admitted
@@ -915,10 +922,32 @@ impl TurnGate {
                     attempt.attempt_id.to_owned(),
                     user_warning(provider.harness_id(), &admission),
                 );
+                self.count_unadmitted_turn(provider, account_id, route.account, model, None, kind);
                 Ok(None)
             }
             SubmissionQuota::AlreadyClaimed => Err(EngineError::QuotaAlreadyClaimed),
         }
+    }
+
+    /// A Codex turn that goes out without admission (a user-typed turn past
+    /// the cap, a quota override) is still spend the next admission must see:
+    /// reserve it unchecked and count it for the measured turn cost (C15).
+    /// Never polls, never holds; a source with no reading yet is skipped.
+    fn count_unadmitted_turn(
+        &self,
+        provider: Provider,
+        account_id: Option<&str>,
+        account: Option<ProbeAccount>,
+        model: Option<&str>,
+        usage: Option<TokenUsage>,
+        kind: TurnKind,
+    ) {
+        if provider != Provider::Codex || self.service.0.offline.get().is_some() {
+            return;
+        }
+        let Ok(broker) = self.service.broker(&self.accounts, usage, &self.store_root) else { return };
+        let source = account_id.map_or(Source::Default, |id| Source::Managed(id.to_owned()));
+        broker.reserve_turn_unchecked(provider, &source, account, model, self.service.turn_cost(provider, kind, model));
     }
 
     /// Reserve a steer's cost on the chat's route, charged to `run_account`
