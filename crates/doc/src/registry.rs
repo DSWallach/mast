@@ -1053,6 +1053,13 @@ impl RegistryDoc {
     /// result per id is identical to [`Self::overlay_row`] because ops apply
     /// in the same batch order.
     fn overlay_rows(&self, kind: &str) -> Vec<RegistryRow> {
+        if !self.pending.iter().any(|batch| batch.ops.iter().any(|op| op.kind == kind)) {
+            return self.authoritative.get(kind).into_iter()
+                .flat_map(|by_id| by_id.values())
+                .filter(|row| !row.deleted)
+                .cloned()
+                .collect();
+        }
         let mut order: Vec<String> = Vec::new();
         let mut rows: HashMap<String, Option<RegistryRow>> = HashMap::new();
         if let Some(by_id) = self.authoritative.get(kind) {
