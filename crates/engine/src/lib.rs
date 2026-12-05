@@ -1992,17 +1992,22 @@ impl Engine {
         let profile = profile
             .ok_or_else(|| EngineError::Other("synced workspace profile is not ready".into()))?;
 
-        let runtime = Self::assemble_runtime(&config, auth, profile).await?;
-
         // A daemon exists to serve this port, so a bind failure is fatal here —
         // unlike the headed app, which can still work over its in-process
-        // transport (see `serve_ipc`).
+        // transport (see `serve_ipc`). The port is bound before assembly (see
+        // `assemble_and_serve_ipc`).
         let (stop_tx, mut stop_rx) = tokio::sync::mpsc::unbounded_channel();
-        let service: Arc<dyn RpcService> = Arc::new(HeadlessRpc {
-            inner: runtime.core().rpc_service(),
-            stop_tx,
-        });
-        let server = serve_ipc(config.ipc_port, service.clone()).await?;
+        let ServedIpc { assembled: runtime, service, server, .. } = assemble_and_serve_ipc(
+            config.ipc_port,
+            || Self::assemble_runtime(&config, auth, profile),
+            |runtime: &EngineRuntime| -> Arc<dyn RpcService> {
+                Arc::new(HeadlessRpc {
+                    inner: runtime.core().rpc_service(),
+                    stop_tx,
+                })
+            },
+        )
+        .await?;
         // Opt-in direct link for a paired peer (see `peer_link`): off unless
         // `MAST_PEER_LISTEN` names a loopback or tailnet address.
         let peer_listen = mast_proto::env::var("MAST_PEER_LISTEN")
@@ -2106,20 +2111,88 @@ pub async fn serve_ipc(
     port: u16,
     service: std::sync::Arc<dyn mast_rpc::RpcService>,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    Ok(bind_ipc(port).await?.serve(service))
+}
+
+/// Bind the localhost IPC port and record it for agent-tool injection,
+/// without serving yet.
+///
+/// A Run gets its `mast mcp` server (Claude `--mcp-config`, Codex `-c
+/// mcp_servers`, ACP `mcpServers`) only once this process has a bound port
+/// ([`agent_tools::bound_ipc_port`]). Engine assembly already starts Runs:
+/// boot recovery revives turns an engine restart interrupted, and queue
+/// drains and wakes fire. The port must therefore be bound before assembly,
+/// or those Runs launch with no agent tools at all. Clients that connect
+/// before [`IpcListener::serve`] wait in the listen backlog.
+pub async fn bind_ipc(port: u16) -> std::io::Result<IpcListener> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     if let Ok(addr) = listener.local_addr() {
         agent_tools::note_bound_ipc_port(addr.port());
     }
-    tracing::info!(port, "IPC server listening");
-    let service = if perf_probe::enabled() {
-        std::sync::Arc::new(perf_probe::ProbedService(service))
-    } else {
-        service
-    };
-    Ok(tokio::spawn(mast_rpc::serve_ws_listener(
-        listener,
-        outward_transport(service, "local IPC"),
-    )))
+    tracing::info!(port, "IPC port bound");
+    Ok(IpcListener { listener })
+}
+
+/// An engine assembled and served on the IPC port by [`assemble_and_serve_ipc`].
+pub struct ServedIpc<T> {
+    pub assembled: T,
+    /// The service now serving the port.
+    pub service: std::sync::Arc<dyn mast_rpc::RpcService>,
+    pub server: tokio::task::JoinHandle<()>,
+    /// The port actually bound.
+    pub port: Option<u16>,
+}
+
+/// The daemon's startup order: bind the IPC port, then `assemble`, then
+/// serve the assembled engine's service on that port.
+///
+/// The order is the point (bug 67202af1). Assembly starts Runs: boot
+/// recovery revives turns an engine restart interrupted, and queue drains and
+/// wakes fire. A Run started before this process has a bound port gets no
+/// agent tools ([`bind_ipc`]). [`Engine::run`] starts only through here.
+pub async fn assemble_and_serve_ipc<T, Fut>(
+    port: u16,
+    assemble: impl FnOnce() -> Fut,
+    service: impl FnOnce(&T) -> std::sync::Arc<dyn mast_rpc::RpcService>,
+) -> anyhow::Result<ServedIpc<T>>
+where
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let ipc = bind_ipc(port).await?;
+    let port = ipc.port();
+    let assembled = assemble().await?;
+    let service = service(&assembled);
+    let server = ipc.serve(service.clone());
+    Ok(ServedIpc { assembled, service, server, port })
+}
+
+/// A bound IPC port from [`bind_ipc`], not yet serving.
+pub struct IpcListener {
+    listener: tokio::net::TcpListener,
+}
+
+impl IpcListener {
+    /// The port actually bound (resolves a requested port 0).
+    pub fn port(&self) -> Option<u16> {
+        self.listener.local_addr().ok().map(|addr| addr.port())
+    }
+
+    /// Serve the typed RPC on this port.
+    pub fn serve(
+        self,
+        service: std::sync::Arc<dyn mast_rpc::RpcService>,
+    ) -> tokio::task::JoinHandle<()> {
+        tracing::info!(port = self.port(), "IPC server listening");
+        let service = if perf_probe::enabled() {
+            std::sync::Arc::new(perf_probe::ProbedService(service))
+        } else {
+            service
+        };
+        tokio::spawn(mast_rpc::serve_ws_listener(
+            self.listener,
+            outward_transport(service, "local IPC"),
+        ))
+    }
 }
 
 /// Wrap a service for a transport other than the app's own in-process one, so
