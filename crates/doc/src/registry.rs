@@ -73,7 +73,8 @@ mod sidebar_pins;
 mod sidebar_sections;
 mod standing_roles;
 pub use standing_roles::{
-    KIND_STANDING_ROLES, MAX_SPACE_MANAGER_OPERATION_ID_LEN, SpaceManagerDisablePending, SpaceManagerToggle,
+    ChatRoleFlags, KIND_STANDING_ROLES, MAX_SPACE_MANAGER_OPERATION_ID_LEN, SpaceManagerDisablePending,
+    SpaceManagerToggle,
 };
 pub mod work_outline;
 pub use work_outline::{
@@ -578,6 +579,19 @@ impl RegistryDoc {
             .max(self.all_kinds_generation)
     }
 
+    /// The kinds whose rows changed after `generation` (diagnostics: which
+    /// kinds a write touched).
+    pub fn kinds_changed_since(&self, generation: u64) -> Vec<&str> {
+        let mut kinds: Vec<&str> = self
+            .kind_generations
+            .iter()
+            .filter(|(_, at)| **at > generation)
+            .map(|(kind, _)| kind.as_str())
+            .collect();
+        kinds.sort_unstable();
+        kinds
+    }
+
     /// Record that rows of `kind` changed at the current generation (call
     /// after bumping it).
     fn touch_kind(&mut self, kind: &str) {
@@ -1053,6 +1067,13 @@ impl RegistryDoc {
     /// result per id is identical to [`Self::overlay_row`] because ops apply
     /// in the same batch order.
     fn overlay_rows(&self, kind: &str) -> Vec<RegistryRow> {
+        if !self.pending.iter().any(|batch| batch.ops.iter().any(|op| op.kind == kind)) {
+            return self.authoritative.get(kind).into_iter()
+                .flat_map(|by_id| by_id.values())
+                .filter(|row| !row.deleted)
+                .cloned()
+                .collect();
+        }
         let mut order: Vec<String> = Vec::new();
         let mut rows: HashMap<String, Option<RegistryRow>> = HashMap::new();
         if let Some(by_id) = self.authoritative.get(kind) {

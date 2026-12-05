@@ -2184,6 +2184,25 @@ async fn wait_for_no_activity(activity: &crate::quota_probes::Activity) {
     .expect("polling activity outlived the hold and every run");
 }
 
+async fn assert_polling_stops_after_hold(fixture: &Fixture) {
+    let store = fixture.core.doc_host.quota_store();
+    let activity = fixture.core.sessions.quota_activity(store.clone());
+    // This first poll must discard the hold. A run winding down can still
+    // independently keep polling active until it leaves the sessions table.
+    let active = activity();
+    assert!(!held_attempts(fixture));
+    assert!(store.quota_held_sources().unwrap().is_empty());
+    assert!(store.quota_held_chats(None).unwrap().is_empty());
+
+    if active {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while activity() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("polling activity outlived the hold and every run");
+    }
+}
+
 fn held_attempts(fixture: &Fixture) -> bool {
     fixture
         .core
@@ -2211,15 +2230,7 @@ async fn a_cancelled_command_drops_its_hold_and_stops_polling_and_redrain() {
         .doc()
         .set_command_status(&held.command_id, SessionCommandStatus::Cancelled, None)
         .unwrap();
-    // The polling loop's own activity check is what drops it.
-    let activity = fixture.core.sessions.quota_activity(store.clone());
-    assert!(
-        !activity(),
-        "a cancelled hold no longer keeps polling alive"
-    );
-    assert!(!held_attempts(&fixture));
-    assert!(store.quota_held_sources().unwrap().is_empty());
-    assert!(store.quota_held_chats(None).unwrap().is_empty());
+    assert_polling_stops_after_hold(&fixture).await;
 
     // Headroom arrives: nothing is left to wake or start.
     fixture.reading(Provider::ClaudeCode, 0.10);
@@ -2246,23 +2257,7 @@ async fn archiving_a_chat_drops_its_holds() {
         .workspace
         .set_chat_archived(&held.chat_id, true)
         .unwrap();
-    let store = fixture.core.doc_host.quota_store();
-    let activity = fixture.core.sessions.quota_activity(store);
-    let quiet = tokio::time::timeout(Duration::from_secs(10), async {
-        while activity() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    assert!(
-        quiet.is_ok(),
-        "polling activity outlived the hold and every run: held {}, turn in flight {}, archived {:?}, submissions {:?}",
-        held_attempts(&fixture),
-        fixture.core.sessions.turn_in_flight(&held.chat_id),
-        fixture.core.workspace.chat(&held.chat_id).ok().flatten().map(|chat| chat.archived),
-        fixture.submissions.prompts.lock().unwrap(),
-    );
-    assert!(!held_attempts(&fixture));
+    assert_polling_stops_after_hold(&fixture).await;
     fixture.core.shutdown().await;
 }
 
@@ -3074,8 +3069,7 @@ async fn claude_already_held_row_recovers_once_after_usage_throttling() {
         if cancel {
             fixture.core.doc_host.open(&reply.chat_id).unwrap().doc()
                 .set_command_status(&reply.command_id, SessionCommandStatus::Cancelled, None).unwrap();
-            let activity = fixture.core.sessions.quota_activity(fixture.core.doc_host.quota_store());
-            assert!(!activity());
+            assert_polling_stops_after_hold(&fixture).await;
         }
         lock(&fixture.readings)[Provider::ClaudeCode as usize] =
             Err(ProbeError::ClaudeUsageRateLimited([5; 32]));

@@ -149,6 +149,13 @@ pub(crate) fn merge_modified_fields(current: &[String], add: &[&str]) -> Option<
 }
 
 impl RegistryDoc {
+    /// Chat launch needs only this Space setting, even for a large outline.
+    pub fn keep_user_mast_servers(&self, space_id: &str) -> bool {
+        self.row_state(crate::registry::KIND_SPACES, space_id) == RowState::Live
+            && decode_space_settings(self.overlay_row(KIND_WORK_OUTLINE_SPACE_SETTINGS, space_id).as_ref())
+                .user_mast_mcp_in_chats
+    }
+
     pub fn set_worker_automation(
         &mut self,
         p: &mast_proto::work_outline::SetWorkerAutomationParams,

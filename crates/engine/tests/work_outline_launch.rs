@@ -422,6 +422,12 @@ async fn wait_for(mut predicate: impl FnMut() -> bool, what: &str) {
     }
 }
 
+/// A turn is in flight before the harness has received the prompt. Wait for
+/// the mock itself before injecting usage or releasing a held turn.
+async fn wait_for_prompt(rig: &Rig, text: &str, what: &str) {
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains(text)), what).await;
+}
+
 /// Turns whose prompt starts with `prefix` (auto-titling runs use other
 /// prompts on the same mock).
 fn turns_with(rig: &Rig, prefix: &str) -> Vec<mast_harness::mock::RecordedInstructionTurn> {
@@ -12940,6 +12946,31 @@ async fn a_reopened_item_tells_its_new_holder_again() {
     assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
     wake_pass(&rig).await;
     assert_eq!(final_status_wakes(&rig.core, &successor), before + 1, "once");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_spaces_outline_leaves_the_completion_marker_alone() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    settle(&rig, &lead).await;
+    complete_item(&rig, &slice, "complete-slice").await;
+    wake_pass(&rig).await;
+    assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
+
+    // Each Space's outline is ingested on its own. One without the item must
+    // not clear the marker (a cleared marker was set again by the item's own
+    // Space: a registry write per pass); the own Space then has nothing to do.
+    let other = mast_doc::materialize_work_outline("other-space", &rig.core.workspace.work_outline_inputs("other-space"));
+    for _ in 0..3 {
+        rig.core.orchestrator_wakes.ingest_snapshot(&other).await;
+        assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice), "another Space's pass keeps the marker");
+    }
+    let own = mast_doc::materialize_work_outline(SPACE, &rig.core.workspace.work_outline_inputs(SPACE));
+    rig.core.orchestrator_wakes.ingest_snapshot(&own).await;
+    assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
+    assert_eq!(final_status_wakes(&rig.core, &lead), 1, "told once");
     rig.core.shutdown().await;
 }
 

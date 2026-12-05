@@ -255,6 +255,66 @@ async fn frame_within(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn resubscribing_observes_unwatched_changes_per_space() {
+    let tmp = tempfile::tempdir().unwrap();
+    let core = assemble(&tmp.path().join("data"));
+    let client = mast_rpc::memory_client(core.rpc_service());
+    for space in ["space-a", "space-b"] {
+        client.call(methods::MUTATE, json!({
+            "op": "createSpace", "spaceId": space, "deviceId": "dev-a", "path": tmp.path().join(space)
+        })).await.unwrap();
+        mutate(&client, json!({
+            "op": "createWorkItem", "spaceId": space, "title": space,
+            "operationId": format!("create-{space}")
+        })).await.unwrap();
+    }
+    let a = derive_id("create-space-a", roles::ITEM);
+    let b = derive_id("create-space-b", roles::ITEM);
+
+    let mut first = client.subscribe(methods::WATCH_WORK_OUTLINE, json!({"spaceId": "space-a"})).await.unwrap();
+    let mut second = client.subscribe(methods::WATCH_WORK_OUTLINE, json!({"spaceId": "space-a"})).await.unwrap();
+    let mut other = client.subscribe(methods::WATCH_WORK_OUTLINE, json!({"spaceId": "space-b"})).await.unwrap();
+    for stream in [&mut first, &mut second] {
+        let frame = frame_until(stream, |_| true).await;
+        assert_eq!(frame.revision, 1);
+        assert_eq!(frame.item(&a).unwrap().title, "space-a");
+        assert!(frame.item(&b).is_none());
+    }
+    let frame = frame_until(&mut other, |_| true).await;
+    assert_eq!(frame.revision, 1);
+    assert_eq!(frame.item(&b).unwrap().title, "space-b");
+    assert!(frame.item(&a).is_none());
+
+    mutate(&client, json!({"op": "updateWorkItem", "workItemId": a,
+        "changes": {"title": "Watched"}, "operationId": "rename-watched"})).await.unwrap();
+    for stream in [&mut first, &mut second] {
+        let frame = frame_until(stream, |s| s.item(&a).is_some_and(|i| i.title == "Watched")).await;
+        assert_eq!(frame.revision, 2);
+    }
+    drop(first);
+    drop(second);
+    drop(other);
+
+    mutate(&client, json!({"op": "updateWorkItem", "workItemId": a,
+        "changes": {"title": "Unwatched"}, "operationId": "rename-unwatched"})).await.unwrap();
+    for space in ["space-b", "space-a", "space-a"] {
+        let mut stream = client.subscribe(methods::WATCH_WORK_OUTLINE, json!({"spaceId": space})).await.unwrap();
+        // Inspect the first frame directly: waiting for a matching frame could
+        // hide a stale cached snapshot delivered on subscription.
+        let frame = frame_until(&mut stream, |_| true).await;
+        assert_eq!(frame.revision, 1);
+        if space == "space-a" {
+            assert_eq!(frame.item(&a).unwrap().title, "Unwatched");
+            assert!(frame.item(&b).is_none());
+        } else {
+            assert_eq!(frame.item(&b).unwrap().title, "space-b");
+            assert!(frame.item(&a).is_none());
+        }
+    }
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn watch_and_mutate_round_trip_over_rpc() {
     let tmp = tempfile::tempdir().unwrap();
     let core = assemble(&tmp.path().join("data"));
@@ -766,6 +826,57 @@ fn seed_large_registry(data: &std::path::Path, spaces: &[String], chats: usize, 
     store
         .save_snapshot(mast_doc::REGISTRY_DOC_ID, &doc.to_bytes().unwrap())
         .unwrap();
+}
+
+/// Run explicitly on the coordinated benchmark host. Measure the entire RPC
+/// subscription through its first frame, including serialization and transport.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "large registry benchmark; run on a coordinated desktop slot"]
+async fn repeated_outline_subscription_first_frames() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    {
+        let core = assemble_local(&data);
+        let client = mast_rpc::memory_client(core.rpc_service());
+        for space in ["empty", "populated", "unrelated"] {
+            client.call(methods::MUTATE, json!({"op":"createSpace", "spaceId":space, "deviceId":"dev-a", "path":format!("/tmp/{space}")})).await.unwrap();
+        }
+        mutate(&client, json!({"op":"createWorkItem", "spaceId":"populated", "title":"Before", "operationId":"bench-item"})).await.unwrap();
+        core.workspace.flush();
+        core.shutdown().await;
+    }
+    seed_large_registry(&data, &["unrelated".to_string()], 10_000, 0);
+    let core = assemble_local(&data);
+    let client = mast_rpc::memory_client(core.rpc_service());
+    let item = derive_id("bench-item", roles::ITEM);
+    for space in ["empty", "populated"] {
+        let mut samples = Vec::new();
+        for _ in 0..10 {
+            let started = std::time::Instant::now();
+            let mut stream = client.subscribe(methods::WATCH_WORK_OUTLINE, json!({"spaceId":space})).await.unwrap();
+            let frame = frame_within(&mut stream, Duration::from_secs(60), |_| true).await;
+            samples.push(started.elapsed());
+            assert!(frame.available);
+            assert_eq!(frame.revision, 1);
+            assert_eq!(frame.item(&item).is_some(), space == "populated");
+            assert!(frame.unassociated_chat_ids.is_empty());
+        }
+        eprintln!("repeated first frames {space}: {samples:?}");
+    }
+    let mut populated = client.subscribe(methods::WATCH_WORK_OUTLINE, json!({"spaceId":"populated"})).await.unwrap();
+    frame_until(&mut populated, |_| true).await;
+    mutate(&client, json!({"op":"updateWorkItem", "workItemId":item, "changes":{"title":"After"}, "operationId":"bench-rename"})).await.unwrap();
+    frame_until(&mut populated, |s| s.item(&item).is_some_and(|i| i.title == "After")).await;
+    for space in ["empty", "populated"] {
+        let mut stream = client.subscribe(methods::WATCH_WORK_OUTLINE, json!({"spaceId":space})).await.unwrap();
+        let frame = frame_until(&mut stream, |_| true).await;
+        if space == "populated" {
+            assert_eq!(frame.item(&item).unwrap().title, "After");
+        } else {
+            assert!(frame.item(&item).is_none());
+        }
+    }
+    core.shutdown().await;
 }
 
 /// Drag and drop, keyboard moves and renames must show up promptly on a
