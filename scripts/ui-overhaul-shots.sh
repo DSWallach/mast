@@ -28,7 +28,7 @@ set -euo pipefail
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 
-sha_arg=origin/work/uio-int-stage
+sha_arg=origin/work/mast-ui-overhaul
 slot=auto
 out=
 only=
