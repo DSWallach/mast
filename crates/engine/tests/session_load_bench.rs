@@ -256,7 +256,7 @@ fn user(device: &str) -> mast_proto::WorkOutlineActor {
 /// Its Space has a sizeable outline and a directive ledger.
 fn seed_handoff_load(
     core: &EngineCore, root: &std::path::Path, device: &str, coordinators: usize, items: usize, directives: usize,
-) -> Vec<impl Drop> {
+) -> Vec<impl Drop + use<>> {
     use mast_proto::directives::{DirectiveKind, DirectiveScope, ProposeDirectiveParams};
     use mast_proto::{CreateWorkItemParams, UpdateWorkItemParams, WorkItemChanges, WorkOutlineMutation, WorkOutlinePlacement};
     let mut guards = Vec::new();

@@ -130,13 +130,13 @@ pub(crate) fn running_commands(device_id: &str, chat_id: &str) -> Vec<(String, P
 /// Marks a command as running for `chat_id` until the guard drops, so tests
 /// can exercise the waiting signal without spawning a process.
 #[doc(hidden)]
-pub fn track_running_command_for_test(chat_id: &str, run_id: &str) -> impl Drop {
+pub fn track_running_command_for_test(chat_id: &str, run_id: &str) -> impl Drop + use<> {
     track_running_command_since_for_test(chat_id, run_id, chrono::Utc::now().timestamp_millis())
 }
 
 /// [`track_running_command_for_test`] for a command that started at `started_ms`.
 #[doc(hidden)]
-pub fn track_running_command_since_for_test(chat_id: &str, run_id: &str, started_ms: i64) -> impl Drop {
+pub fn track_running_command_since_for_test(chat_id: &str, run_id: &str, started_ms: i64) -> impl Drop + use<> {
     LiveRun::track(run_id, chat_id, started_ms)
 }
 
