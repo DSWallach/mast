@@ -1782,8 +1782,8 @@ fn shared_watch(common: &Path) -> Option<Arc<Mutex<SharedWatch>>> {
 /// Falling back is one-way for an entry: its watchers are built once, when
 /// the entry is added, and nothing retries them. A checkout that fell back to
 /// repair polling (inotify near its limit, a failed watch, a tree over the
-/// watch budget) stays on it until the entry is rebuilt, which happens when
-/// its chats leave and come back or the engine restarts. The repair tick keeps
+/// watch budget) stays on it until the entry is removed and added again: its
+/// chats are gone past the orphan grace, or the engine restarts. The repair tick keeps
 /// its diff correct in the meantime, only slower to notice edits.
 fn warn_watch_fallback() {
     static WARNED: AtomicBool = AtomicBool::new(false);
