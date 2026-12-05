@@ -313,17 +313,13 @@ impl RegistryDoc {
         space_id: &str,
     ) -> (Vec<RegistryRow>, Vec<RegistryRow>, Option<ExecutionSpace>) {
         let of_space = |kind: &str| -> Vec<RegistryRow> {
-            self.overlay_rows(kind)
-                .into_iter()
-                .filter(|row| {
-                    // Keep rows without a decodable space too: the reader
-                    // attributes their repair markers.
-                    row.fields
-                        .get("spaceId")
-                        .and_then(Value::as_str)
-                        .is_none_or(|s| s == space_id)
-                })
-                .collect()
+            let mut rows = Vec::new();
+            self.visit_filtered_rows(kind, |row| {
+                // Malformed space IDs are retained for repair markers.
+                row.fields.get("spaceId").and_then(Value::as_str)
+                    .is_none_or(|s| s == space_id)
+            }, |row| rows.push(row.clone()));
+            rows
         };
         (
             of_space(KIND_EXECUTION_CONFIGURATIONS),

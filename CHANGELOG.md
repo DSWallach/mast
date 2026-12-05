@@ -9,6 +9,10 @@
 - Daily Briefing: still off in this release. `briefing-v1` stays unadvertised because the UI to set a briefing up (the task editor's Briefing field, Space settings → Briefing and a trusted-hosts editor) isn't built yet. Until it is, nothing writes briefing rows, so the rail rows stay hidden. The live-edge test no longer gates it: the Cloudflare edge sync is retired in favour of peer pairing.
 - Engine: the `Briefing` RPC has an `edition` read that returns one day's edition with each task's runs (the newest 96, with the count and time range of the rest) and the dates that have an edition, each with an outcome tone.
 
+## [0.3.33]
+
+- Work Outline subscriptions reuse the last unchanged snapshot for the same Space. Cold reads avoid copying unrelated instruction and configuration rows. Chat launch reads the Space’s MCP setting directly.
+
 ## [0.3.32]
 
 - Friction: `dismiss_friction` is fast again. Each call used to decode every chat, build the whole work outline and decode every friction report twice (once while holding the registry lock), then write two batches; on a large registry calls took minutes. Now a dismissal looks the report up by id and writes one small change (status, cleared promotion, reason) in one batch.
