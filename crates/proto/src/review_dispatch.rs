@@ -165,6 +165,10 @@ pub enum DispatchState {
     Claimed,
     /// The chat exists.
     Started { chat_id: String },
+    /// A review round was queued to an existing reviewer chat and its
+    /// delivery is not confirmed. A retry sends it again, or chooses another
+    /// reviewer when this one is archived or gone.
+    Sending { chat_id: String },
     /// Nothing was started. Re-evaluated on the next delivery.
     Blocked { reason: String, owner: String },
 }

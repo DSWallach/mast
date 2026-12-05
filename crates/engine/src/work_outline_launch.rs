@@ -276,6 +276,20 @@ fn scheduled_item_payload(
 
 /// Branch prefix of worker worktrees. Not `mast/`, so `is_owned_branch` is false.
 const WORK_BRANCH_PREFIX: &str = "work/";
+/// How many fresh attempts a same-key hand-off retry runs after dead
+/// successors before it reuses the last one.
+pub(crate) const MAX_HAND_OFF_ATTEMPTS: u32 = 32;
+
+/// The operation of fresh attempt `n` of hand-off `operation`.
+fn hand_off_attempt(operation: &str, n: u32) -> String {
+    derive_id(operation, &format!("hand-off-attempt-{n}"))
+}
+
+/// Every operation a hand-off with `operation` can run under: its own, then
+/// each fresh attempt in order.
+pub(crate) fn hand_off_attempts(operation: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(operation.to_owned()).chain((1..=MAX_HAND_OFF_ATTEMPTS).map(move |n| hand_off_attempt(operation, n)))
+}
 
 /// Rename a new worker worktree's branch `<slug>` to `work/<slug>`.
 fn move_to_work_branch(worktree: &Path, slug: &str) -> Result<(), String> {
@@ -439,9 +453,10 @@ fn chat_launch_role(
 }
 
 /// A plain worker launch (no role, not a hand-off) is the only kind a Lead's
-/// Worker limits apply to.
+/// Worker limits apply to. A reviewer routed to a Lead or Coordinator reads
+/// and reports; it is not one of its Workers.
 fn hand_off_free(p: &CreateChatForWorkItemParams, hand_off: bool) -> bool {
-    !hand_off && p.standing_role.is_none()
+    !hand_off && p.standing_role.is_none() && p.launch_role != Some(mast_proto::LaunchRole::Reviewer)
 }
 
 fn same_path(a: &str, b: &str) -> bool {
@@ -450,13 +465,34 @@ fn same_path(a: &str, b: &str) -> bool {
         && canonical_lenient(Path::new(a)) == canonical_lenient(Path::new(b))
 }
 
-/// What a start is told when the Manager already exists (started by an earlier
-/// attempt): the message was not sent, so the dialog keeps its text.
 /// A Lead or Coordinator launched on a project whose coordination is not Coordinator.
 pub(crate) const PROJECT_ROLE_REFUSAL: &str =
     "A Lead or Coordinator takes a work item inside a project; a project takes a Coordinator only when its coordination is Coordinator";
-const MANAGER_ALREADY_STARTED: &str =
-    "This project's Manager already started; your message wasn't sent. Open the Manager instead.";
+
+/// The role's name as a person reads it, with what it belongs to.
+fn role_phrase(kind: mast_proto::StandingRoleKind) -> &'static str {
+    use mast_proto::StandingRoleKind as K;
+    match kind {
+        K::Manager => "This project's Manager",
+        K::Lead => "This item's Lead",
+        K::Coordinator => "This item's Coordinator",
+        K::Assistant => "This Space's Assistant",
+        K::SpaceManager => "This Space's Space Manager",
+        K::Reviewer => "This item's Reviewer",
+        K::Verifier => "This item's Verifier",
+    }
+}
+
+/// What a start is told when the role already has a chat: which chat holds
+/// it, whether that chat is live, and what the caller can do instead. The
+/// message was not sent, so the dialog keeps its text.
+fn role_already_started(kind: mast_proto::StandingRoleKind, holder: &str, state: &str) -> String {
+    format!(
+        "{} already started in chat {holder} ({state}); your message wasn't sent. Open that chat or message it (send_message), \
+         or give the role to a new chat by handing off from it (hand_off_orchestrator).",
+        role_phrase(kind),
+    )
+}
 
 fn check_operation_id(operation_id: &str) -> Result<(), WorkOutlineError> {
     let ok = !operation_id.is_empty()
@@ -1368,14 +1404,20 @@ impl WorkItemLaunchService {
                     .is_some()
             })
         });
-        let reply = {
+        let (reply, replaced) = {
             let _gate = self.gate.lock().await;
-            Box::pin(self.create_orchestrator_successor_locked(p, wakes, source, origin, None, true)).await
+            match self.already_replaced_reply(source, &requested, &p.operation_id) {
+                Some(reply) => (Ok(reply), true),
+                None => (Box::pin(self.create_orchestrator_successor_locked(p, wakes, source, origin, None, true)).await, false),
+            }
         };
         // A recovery can return from the saved command before entering the
         // regular launch. A prepared tool call still needs to leave its source.
         self.sessions.agent_tokens().release_prepared(&p.operation_id);
         let reply = reply?;
+        if replaced {
+            return Ok(reply);
+        }
         // A hand-off that archived nothing (the dialog's archive declined)
         // still ends the running turn, once, when this call made it. The
         // terminal ones end theirs inside the launch.
@@ -1392,6 +1434,75 @@ impl WorkItemLaunchService {
                 Some(RunLink { kind: RunLinkKind::Handoff, successor_chat_id: reply.chat_id.clone() })).await;
         }
         Ok(reply)
+    }
+
+    /// The answer to a hand-off of a chat another hand-off already replaced:
+    /// the chat that holds the work now (followed through later hand-offs),
+    /// with a message saying so, instead of a conflict. Nothing is started.
+    /// `None` for a replay or recovery of the hand-off that made the
+    /// successor (those return its recorded result), a worker swap, and a
+    /// chat nothing replaced.
+    fn already_replaced_reply(&self, source: &str, requested: &str, operation_id: &str) -> Option<CreateChatForWorkItemReply> {
+        if crate::credit_fallback::worker_swap_holds_turn(&self.workspace, source) || self.operation_claimed(operation_id) {
+            return None;
+        }
+        let successor = self.workspace.superseded_by(source)?;
+        if successor == requested || self.workspace.completed_hand_off_retry_operation(source, requested).is_some() {
+            return None;
+        }
+        if let Some(op) = self.workspace.chat_execution_binding(&successor).and_then(|binding| binding.operation_id)
+            && (op == operation_id || self.workspace.ledger_holds(&manager_recovery_key(operation_id, &op)))
+        {
+            return None;
+        }
+        let mut current = successor.clone();
+        let mut seen = std::collections::HashSet::from([source.to_owned()]);
+        while let Some(next) = self.workspace.superseded_by(&current)
+            && seen.insert(current.clone())
+        {
+            current = next;
+        }
+        let chat = self.workspace.chat(&current).ok().flatten()?;
+        let role = self
+            .workspace
+            .standing_role_of_chat(&current)
+            .map(|role| format!(" and holds the {} role", role.role.as_str()))
+            .unwrap_or_default();
+        let via = if current == successor { String::new() } else { format!(" (through chat {successor})") };
+        let detail = format!(
+            "Chat {source} was already handed off: chat {current}{via} took over{role} and is {state}. Nothing new was started. \
+             Continue in chat {current}: message it (send_message), or hand off from it (hand_off_orchestrator) if it needs a successor.",
+            state = self.chat_state_phrase(&current),
+        );
+        Some(CreateChatForWorkItemReply {
+            chat_id: current,
+            message_id: String::new(),
+            command_id: String::new(),
+            revision_id: None,
+            application_id: None,
+            execution_root: chat.cwd.unwrap_or_default(),
+            state: WorkItemLaunchState::Started,
+            detail: Some(detail),
+            failover: None,
+        })
+    }
+
+    /// Queue a review round on an existing reviewer chat. The message id makes
+    /// a repeat a no-op.
+    pub(crate) async fn queue_review_round(&self, chat_id: &str, message_id: &str, text: &str) -> Result<(), String> {
+        self.doc_host
+            // Held to the turn's end: a new commit must not steer into a
+            // review still writing its verdict.
+            .queue_message_with_id(chat_id, message_id, text, Vec::new(), true)
+            .await
+            .map_err(|error| error.to_string())?;
+        // The round becomes Started only once its message is on disk: a
+        // crash after Started with the message still in memory would lose
+        // the round, and a Started replay sends nothing. Unsaved, the round
+        // stays Sending and its retry queues it again by id.
+        self.doc_host
+            .persist_chat_now(chat_id)
+            .map_err(|error| format!("the reviewer chat could not be saved: {error}"))
     }
 
     async fn create_orchestrator_successor_locked(
@@ -1415,21 +1526,21 @@ impl WorkItemLaunchService {
             .as_ref()
             .filter(|role| role.role == mast_proto::StandingRoleKind::Manager);
         let submitted_hash = launch_inputs_hash(&successor, origin.archive_choice());
+        // A retry of a hand-off that committed replays it: the key's own
+        // successor, or the successor of a fresh attempt the same key ran
+        // after an earlier successor died (see `live_hand_off_attempt`).
         if !swap
-            && self.workspace.superseded_by(source).as_deref() == Some(requested_successor.as_str())
+            && let Some(to) = self.workspace.superseded_by(source)
+            && let Some(attempt) = hand_off_attempts(&p.operation_id).find(|attempt| derive_id(attempt, roles::CHAT) == to)
             && self
                 .workspace
-                .standing_role_of_chat(&requested_successor)
+                .standing_role_of_chat(&to)
                 .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Manager)
             && self.operation_claimed(&p.operation_id)
+            && self.operation_claimed(&attempt)
         {
             self.claim_inputs(&p.operation_id, &submitted_hash)?;
-            return self.finish_committed_manager_handoff(
-                wakes,
-                source,
-                &requested_successor,
-                &p.operation_id,
-            );
+            return self.finish_committed_manager_handoff(wakes, source, &to, &attempt);
         }
         let mut legacy_recovery = false;
         let tokens = self.sessions.agent_tokens();
@@ -1459,6 +1570,22 @@ impl WorkItemLaunchService {
             // cancelled (role kept, reservation released, unused successor
             // archived, Workers back on the source) before this one reserves.
             let manual = !matches!(origin, HandOffOrigin::User { automatic: true, .. });
+            // The same key after its successor died runs a fresh attempt; the
+            // dead reservation is then released below like any other.
+            if manual && let Some(manager) = manager {
+                let reserved = self
+                    .workspace
+                    .pending_standing_hand_off(manager.role, &manager.scope_item_id)
+                    .filter(|reserved| reserved.from_chat_id == source)
+                    .map(|reserved| reserved.to_chat_id);
+                let attempt = self.live_hand_off_attempt(source, reserved.as_deref(), &successor.operation_id);
+                if attempt != successor.operation_id {
+                    if self.operation_claimed(&successor.operation_id) {
+                        self.claim_inputs(&successor.operation_id, &submitted_hash)?;
+                    }
+                    successor.operation_id = attempt;
+                }
+            }
             if manual
                 && let Some(manager) = manager
                 && let Some(reserved) = self
@@ -1469,13 +1596,43 @@ impl WorkItemLaunchService {
                 && let Some(parked) = tokens
                     .pending_handoffs
                     .automatic_intent(source, &reserved.operation_id)
-                    .filter(|intent| intent.parked)
+                    .filter(|intent| intent.parked || self.reserved_successor_dead(&reserved.to_chat_id))
             {
+                // A parked one, or one whose successor is archived or gone,
+                // cannot finish: it is replaced, not waited for.
                 self.cancel_automatic_handoff(
                     &parked,
                     wakes,
                     &format!("a manual hand-off to chat {requested_successor} replaced it"),
                 )?;
+            }
+            // A manual hand-off that failed (its reserved successor was
+            // archived or deleted before it took the role) can never finish
+            // either. A new key, or the same key (which runs a fresh attempt
+            // above), starts over: the old reservation is released and its
+            // Workers come back first.
+            if manual
+                && let Some(manager) = manager
+                && let Some(reserved) = self
+                    .workspace
+                    .pending_standing_hand_off(manager.role, &manager.scope_item_id)
+                && reserved.from_chat_id == source
+                && reserved.operation_id != successor.operation_id
+                && !tokens.pending_handoffs.automatic_successor(source, &reserved.operation_id)
+                && self.reserved_successor_dead(&reserved.to_chat_id)
+            {
+                let workers = self
+                    .workspace
+                    .abandon_standing_role_hand_off(source, &reserved.to_chat_id, &reserved.operation_id)
+                    .map_err(conflict)?;
+                wakes
+                    .undo_orchestrator_hand_off(source, &reserved.to_chat_id, &workers)
+                    .map_err(|detail| error(WorkOutlineErrorCode::Invalid, detail))?;
+                tokens
+                    .pending_handoffs
+                    .discard(source, &reserved.to_chat_id)
+                    .map_err(|err| engine_error(err.into()))?;
+                self.workspace.persist_registry_now().map_err(engine_error)?;
             }
             let pending = self.workspace.part_done_hand_off_from(source);
             if let Some(manager) = manager
@@ -1489,8 +1646,11 @@ impl WorkItemLaunchService {
                 if pending.is_some() || has_turn {
                     if is_automatic {
                         return Err(conflict(format!(
-                            "Automatic handoff {op} to chat {} is already in progress. See the original Manager chat for its recovery status.",
-                            reserved.to_chat_id
+                            "Automatic handoff {op} to chat {to} ({state}) is already in progress and finishes by itself; nothing new was started. \
+                             Once it finishes, chat {to} holds the Manager role: message it, or hand off from it. A retry of this request \
+                             after that returns chat {to}.",
+                            to = reserved.to_chat_id,
+                            state = self.chat_state_phrase(&reserved.to_chat_id),
                         )));
                     }
                     let same_inputs = self
@@ -2675,7 +2835,7 @@ No active workers.");
                 Some(_) if kind.is_check_role() => {
                     return Err(conflict(lead_role::LeadRefusal::CheckRoleTaken { kind }.to_string()));
                 }
-                Some(_) => return Err(conflict(MANAGER_ALREADY_STARTED)),
+                Some(holder) => return Err(conflict(self.role_already_started(kind, &holder))),
                 None => {
                     for candidate in self.workspace.provisional_role_chats(kind, &p.work_item_id) {
                         if candidate.id == chat_id {
@@ -2697,7 +2857,7 @@ No active workers.");
                             if kind.is_check_role() {
                                 return Err(conflict(lead_role::LeadRefusal::CheckRoleTaken { kind }.to_string()));
                             }
-                            return Err(conflict(MANAGER_ALREADY_STARTED));
+                            return Err(conflict(self.role_already_started(kind, &candidate.id)));
                         }
                     }
                 }
@@ -3226,12 +3386,12 @@ No active workers.");
         // ── 7. first Turn, last ──
         self.check_space_manager_worker(p, &space_id)?;
         if let Some(kind) = p.standing_role
-            && self.launch_role_holder(kind, &p.work_item_id).is_some_and(|current| current != chat_id)
+            && let Some(holder) = self.launch_role_holder(kind, &p.work_item_id).filter(|current| *current != chat_id)
         {
             if kind.is_check_role() {
                 return Err(conflict(lead_role::LeadRefusal::CheckRoleTaken { kind }.to_string()));
             }
-            return Err(conflict(MANAGER_ALREADY_STARTED));
+            return Err(conflict(self.role_already_started(kind, &holder)));
         }
         // A role's first message is queued only once the chat that carries it
         // is saved: the registry row, assignment and binding are what mark the
@@ -3782,6 +3942,55 @@ No active workers.");
                 .map(|_| mast_proto::ROLE_DELEGATION_PARAGRAPH.to_owned()),
             _ => None,
         }
+    }
+
+    /// A chat as a refusal names it: whether it is live, running, idle,
+    /// archived or hosted on another device.
+    pub(crate) fn chat_state_phrase(&self, chat_id: &str) -> &'static str {
+        match self.workspace.chat(chat_id) {
+            Ok(Some(chat)) if chat.archived => "archived",
+            Ok(Some(chat)) if chat.device_id != self.workspace.device_id() => "live on another device",
+            Ok(Some(_)) if self.sessions.has_live_run(chat_id) => "live, running a turn",
+            Ok(Some(_)) => "live, idle",
+            Ok(None) => "no longer exists",
+            Err(_) => "state unknown",
+        }
+    }
+
+    /// Whether a reserved hand-off successor can no longer take its role:
+    /// its chat is archived or gone. An unreadable row is not dead.
+    fn reserved_successor_dead(&self, chat_id: &str) -> bool {
+        matches!(self.workspace.chat(chat_id), Ok(None)) || matches!(self.workspace.chat(chat_id), Ok(Some(chat)) if chat.archived)
+    }
+
+    /// The operation a manual hand-off from `source` runs under: its own key,
+    /// or a fresh attempt derived from it once the successor that key made
+    /// was archived or deleted before it took the role. Such an attempt can
+    /// never finish, so a retry with the same key (the Hand Off dialog reuses
+    /// its key while the inputs are unchanged) recovers instead of reporting
+    /// the dead attempt. Dead attempts are skipped in order, so the same key
+    /// always finds its newest live attempt.
+    fn live_hand_off_attempt(&self, source: &str, reserved: Option<&str>, operation_id: &str) -> String {
+        let mut attempt = operation_id.to_owned();
+        for n in 1..=MAX_HAND_OFF_ATTEMPTS {
+            let chat = derive_id(&attempt, roles::CHAT);
+            // Used: claimed, reserved, or made. An unused attempt is fresh.
+            let used = self.operation_claimed(&attempt)
+                || reserved == Some(chat.as_str())
+                || matches!(self.workspace.chat(&chat), Ok(Some(_)));
+            let dead = used
+                && self.workspace.superseded_by(source).as_deref() != Some(chat.as_str())
+                && self.reserved_successor_dead(&chat);
+            if !dead {
+                return attempt;
+            }
+            attempt = hand_off_attempt(operation_id, n);
+        }
+        attempt
+    }
+
+    fn role_already_started(&self, kind: mast_proto::StandingRoleKind, holder: &str) -> String {
+        role_already_started(kind, holder, self.chat_state_phrase(holder))
     }
 
     /// The chat holding `kind` on `item` for a new launch to clash with. A

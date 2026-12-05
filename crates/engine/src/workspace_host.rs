@@ -1201,6 +1201,11 @@ impl WorkspaceHost {
         self.mutate(|doc| doc.set_chat_parent(chat_id, new_parent, actor, at_ms))
     }
 
+    /// See `RegistryDoc::undo_chat_hand_off`.
+    pub fn undo_chat_hand_off(&self, from: &str, to: &str, workers: &[String]) -> Result<Vec<String>, String> {
+        self.mutate(|doc| doc.undo_chat_hand_off(from, to, workers))
+    }
+
     pub fn hand_off_chat_children(&self, from: &str, to: &str, actor: &str, at_ms: i64) -> Result<(Vec<String>, bool), String> {
         self.mutate(|doc| doc.hand_off_chat_children(from, to, actor, at_ms))
     }

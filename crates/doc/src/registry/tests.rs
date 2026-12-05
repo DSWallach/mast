@@ -372,6 +372,27 @@ fn hand_off_chat_children_records_provenance_and_replays() {
     assert_eq!(provenance["at"], 123);
 }
 
+#[test]
+fn undo_chat_hand_off_returns_only_the_moved_workers_and_clears_the_record() {
+    let mut doc = RegistryDoc::new("dev-a");
+    for (id, parent) in [("source", None), ("destination", None), ("worker", Some("source")), ("own", Some("destination"))] {
+        let mut row = chat(id, "dev-a");
+        row.space_id = Some("space".into());
+        row.parent_chat_id = parent.map(Into::into);
+        doc.upsert_chat(&row).unwrap();
+    }
+    let (workers, _) = doc.hand_off_chat_children("source", "destination", "source", 1).unwrap();
+    assert_eq!(workers, ["worker"]);
+    assert_eq!(doc.undo_chat_hand_off("source", "destination", &workers).unwrap(), ["worker"]);
+    let parent = |doc: &RegistryDoc, id: &str| doc.chat(id).unwrap().unwrap().parent_chat_id;
+    assert_eq!(parent(&doc, "worker").as_deref(), Some("source"));
+    assert_eq!(parent(&doc, "own").as_deref(), Some("destination"), "a chat the destination held before stays");
+    assert_eq!(doc.hand_off_successor("source"), None);
+    assert!(!doc.hand_off_recorded("source", "destination"));
+    // A fresh hand-off into the same destination is not taken for a replay.
+    assert_eq!(doc.hand_off_chat_children("source", "destination", "source", 2).unwrap(), (workers, false));
+}
+
 // Two chats with no Space on one device hand off (the Mast Manager); an
 // empty Space id counts as none. Another device, or one chat in a Space,
 // still refuses.
@@ -579,6 +600,23 @@ pub(super) fn role_doc(ids: &[&str]) -> (RegistryDoc, String) {
         doc.upsert_chat(&row).unwrap();
     }
     (doc, item)
+}
+
+#[test]
+fn abandoning_a_hand_off_to_a_deleted_successor_brings_its_workers_back() {
+    let (mut doc, item) = role_doc(&["first", "second", "worker"]);
+    let mut worker = doc.chat("worker").unwrap().unwrap();
+    worker.parent_chat_id = Some("first".into());
+    doc.upsert_chat(&worker).unwrap();
+    doc.adopt_standing_role(StandingRoleKind::Manager, &item, "first", &[]).unwrap();
+    doc.reserve_standing_role_hand_off("first", "second", "op-second", Some("space")).unwrap();
+    doc.hand_off_chat_children("first", "second", "first", 1).unwrap();
+    assert_eq!(doc.chat("worker").unwrap().unwrap().parent_chat_id.as_deref(), Some("second"));
+    // The successor's chat is deleted before it took the role.
+    assert!(doc.delete_chat("second").unwrap());
+    assert_eq!(doc.abandon_standing_role_hand_off("first", "second", "op-second").unwrap(), vec!["worker".to_owned()]);
+    assert_eq!(doc.chat("worker").unwrap().unwrap().parent_chat_id.as_deref(), Some("first"));
+    assert!(doc.pending_standing_hand_off(StandingRoleKind::Manager, &item).is_none());
 }
 
 #[test]

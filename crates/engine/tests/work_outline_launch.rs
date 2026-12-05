@@ -3242,6 +3242,170 @@ async fn manual_handoff_refused_during_a_live_automatic_handoff_leaves_no_half_s
     rig.core.shutdown().await;
 }
 
+// C42: an automatic hand-off whose successor was archived (not yet parked)
+// can never finish; a manual hand-off replaces it instead of conflicting.
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_handoff_replaces_an_automatic_handoff_whose_successor_is_dead() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let (source, worker, pending, _permits) =
+        interrupted_automatic_handoff(&rig, "dead-auto", LaunchStep::WorkersTransferred, None).await;
+    let automatic = pending.to_chat_id.clone();
+    rig.core.workspace.set_chat_archived(&automatic, true).unwrap();
+    assert!(saved_intents(&rig).first().is_some_and(|intent| intent["parked"] != json!(true)));
+
+    let manual = hand_off_by_hand(&rig, &source, "dead-auto-manual").await;
+    assert_ne!(manual, automatic);
+    assert!(transcript_has(&rig, &source, &format!("a manual hand-off to chat {manual} replaced it")));
+    assert_eq!(rig.core.workspace.chat(&worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(manual.as_str()));
+    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the source to be retired").await;
+    publish_manager_status(&rig.core, &rig.client, &manual, "dead-auto-status").await;
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
+    rig.core.shutdown().await;
+}
+
+// C42: a manual hand-off that failed, and whose reserved successor was then
+// archived, is retried with a new key: a fresh attempt starts, the old
+// reservation is released and the Workers follow the new successor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_manual_handoff_is_retried_with_a_new_key() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "failed-manual-manager", "Start managing")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let worker = "failed-manual-worker";
+    rig.core.workspace.create_chat_with_parent(worker, Some(SPACE), Some(DEVICE), None, None, Some(source.clone())).unwrap();
+    let failed_op = "failed-manual-first";
+    rig.core.test_inject_work_item_launch_fault(LaunchStep::WorkersTransferred);
+    assert!(rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "First attempt", "operationId": failed_op, "archive": true,
+    })).await.is_err());
+    let failed = derive_id(failed_op, roles::CHAT);
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    // The reserved successor is gone for good (the user archived it).
+    if rig.core.workspace.chat(&failed).unwrap().is_some() {
+        rig.core.workspace.set_chat_archived(&failed, true).unwrap();
+    }
+
+    let fresh = hand_off_by_hand(&rig, &source, "failed-manual-second").await;
+    assert_ne!(fresh, failed);
+    assert_eq!(fresh, derive_id("failed-manual-second", roles::CHAT));
+    assert_eq!(rig.core.workspace.chat(worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(fresh.as_str()));
+    let role = rig.core.workspace.standing_role_of_chat(&fresh).unwrap();
+    assert!(rig.core.workspace.pending_standing_hand_off(role.role, &role.scope_item_id).is_none());
+    wait_for(|| rig.core.workspace.chat(&source).unwrap().unwrap().archived, "the source to be retired").await;
+    rig.core.shutdown().await;
+}
+
+// C42: the Hand Off dialog retries with the same key while its inputs are
+// unchanged. Once the reserved successor of that key is archived, the same
+// key recovers with a fresh attempt instead of reporting the dead one, and a
+// later retry with that key replays the new successor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_manual_handoff_is_retried_with_the_same_key() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "same-key-manager", "Start managing")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let worker = "same-key-worker";
+    rig.core.workspace.create_chat_with_parent(worker, Some(SPACE), Some(DEVICE), None, None, Some(source.clone())).unwrap();
+    let op = "same-key-handoff";
+    rig.core.test_inject_work_item_launch_fault(LaunchStep::WorkersTransferred);
+    assert!(rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Continue managing", "operationId": op, "archive": true,
+    })).await.is_err());
+    let failed = derive_id(op, roles::CHAT);
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    if rig.core.workspace.chat(&failed).unwrap().is_some() {
+        rig.core.workspace.set_chat_archived(&failed, true).unwrap();
+    }
+
+    let fresh = hand_off_by_hand(&rig, &source, op).await;
+    assert_ne!(fresh, failed, "the dead successor is never reported as the result");
+    assert!(!rig.core.workspace.chat(&fresh).unwrap().unwrap().archived);
+    assert_eq!(rig.core.workspace.chat(worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(fresh.as_str()));
+    let role = rig.core.workspace.standing_role_of_chat(&fresh).unwrap();
+    assert!(rig.core.workspace.pending_standing_hand_off(role.role, &role.scope_item_id).is_none());
+
+    // The same key again replays the new successor and starts nothing.
+    let count = chat_count(&rig);
+    let replay = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Continue managing", "operationId": op, "archive": true,
+    })).await.unwrap();
+    assert_eq!(replay["chatId"], fresh.as_str());
+    assert_eq!(chat_count(&rig), count);
+    rig.core.shutdown().await;
+}
+
+// The agent tool path of the test above: once the same key's fresh attempt
+// took the role, the handed-off source may still replay that key, and gets
+// the recovery successor; any other call is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_hand_off_retried_after_its_successor_died_replays_the_recovery_successor() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "agent-same-key-manager", "Start managing")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let key = "agent-same-key";
+    let lease = rig.core.sessions.agent_tokens().mint(&source, key, SPACE, &rig.core.device_id);
+    let args = json!({ "summary": "Continue managing", "idempotencyKey": key });
+    rig.core.test_inject_work_item_launch_fault(LaunchStep::WorkersTransferred);
+    assert!(call_tool(&rig, lease.token(), "hand_off_orchestrator", args.clone()).await.is_err());
+    let failed = derive_id(&mast_proto::agent_tools::operation_id(&source, key), roles::CHAT);
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    if rig.core.workspace.chat(&failed).unwrap().is_some() {
+        rig.core.workspace.set_chat_archived(&failed, true).unwrap();
+    }
+
+    let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator", args.clone()).await.unwrap();
+    let fresh = reply["chatId"].as_str().unwrap().to_owned();
+    assert_ne!(fresh, failed, "a fresh attempt makes the successor");
+    wait_for(|| manager_chat(&rig).as_deref() == Some(fresh.as_str()), "the recovery successor to hold the role").await;
+    settle(&rig, &fresh).await;
+    assert_eq!(rig.core.workspace.superseded_by(&source).as_deref(), Some(fresh.as_str()));
+
+    let count = chat_count(&rig);
+    let replay = call_tool(&rig, lease.token(), "hand_off_orchestrator", args).await.expect("the same key replays");
+    assert_eq!(replay["chatId"], fresh.as_str());
+    assert_eq!(chat_count(&rig), count, "nothing new starts");
+    let refused = call_tool(&rig, lease.token(), "hand_off_orchestrator",
+        json!({ "summary": "Again", "idempotencyKey": "agent-other-key" })).await.unwrap_err();
+    assert!(refused.contains("handed off"), "{refused}");
+    rig.core.shutdown().await;
+}
+
+// C42: a hand-off of a chat another hand-off already replaced returns the
+// chat that holds the work now, with a message, instead of a conflict, and
+// starts nothing. The original key still replays its own result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handoff_of_an_already_replaced_chat_returns_its_successor() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "replaced-source-manager", "Start managing")).await.unwrap().chat_id;
+    settle(&rig, &source).await;
+    let successor = hand_off_by_hand(&rig, &source, "replaced-source-first").await;
+    let count = chat_count(&rig);
+
+    let reply = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Again", "operationId": "replaced-source-second", "archive": true,
+    })).await.unwrap();
+    assert_eq!(reply["chatId"], successor.as_str());
+    let detail = reply["detail"].as_str().unwrap();
+    assert!(detail.contains(&format!("Chat {source} was already handed off: chat {successor}")), "{detail}");
+    assert!(detail.contains("holds the manager role"), "{detail}");
+    assert!(detail.contains("Nothing new was started"), "{detail}");
+    assert!(rig.core.workspace.chat(&derive_id("replaced-source-second", roles::CHAT)).unwrap().is_none());
+    assert_eq!(chat_count(&rig), count);
+
+    let replay = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+        "chatId": source, "summary": "Continue managing", "operationId": "replaced-source-first", "archive": true,
+    })).await.unwrap();
+    assert_eq!(replay["chatId"], successor.as_str());
+    assert_eq!(replay["messageId"], derive_id("replaced-source-first", roles::MESSAGE));
+    assert_eq!(manager_chat(&rig).as_deref(), Some(successor.as_str()));
+    rig.core.shutdown().await;
+}
+
 async fn overflow_encoded_handoff_revision(rig: &Rig) {
     use mast_doc::registry::work_outline::KIND_WORK_ITEM_INSTRUCTIONS;
 
@@ -5140,6 +5304,16 @@ async fn duplicate_manager_starts_and_retries_never_create_a_second_chat() {
     assert_eq!(second.code, WorkOutlineErrorCode::OperationConflict);
     assert!(second.message.contains("already started"), "{}", second.message);
     assert!(second.message.contains("wasn't sent"), "{}", second.message);
+    // C42: it names the chat holding the role, whether it is live, and what
+    // the caller can do instead.
+    assert!(
+        second.message.starts_with(&format!("This project's Manager already started in chat {} (live", reply.chat_id)),
+        "{}",
+        second.message
+    );
+    for hint in ["send_message", "hand_off_orchestrator"] {
+        assert!(second.message.contains(hint), "{hint}: {}", second.message);
+    }
 
     assert_eq!(chat_count(&rig), 1);
     assert!(
@@ -7707,6 +7881,209 @@ async fn dispatched_reviewer_cannot_complete_or_reopen_the_reviewed_item() {
     rig.core.shutdown().await;
 }
 
+/// Whether `chat` has a queued or recorded message containing `needle`.
+fn has_message(rig: &Rig, chat: &str, needle: &str) -> bool {
+    let doc = rig.core.doc_host.open(chat).unwrap();
+    doc.doc().read_queue().unwrap().iter().any(|item| item.text.contains(needle)) || transcript_has(rig, chat, needle)
+}
+
+// C43: after a review, a new commit goes to the same live reviewer with its
+// earlier findings in its chat; a repeat sends nothing twice, and only an
+// archived reviewer is replaced by a fresh one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_commit_goes_to_the_live_reviewer_and_an_archived_one_is_replaced() {
+    use mast_proto::{DispatchKind, DispatchState, dispatch_operation_id};
+    let rig = rig().await;
+    let (_manager, item, worker) = manager_with_worker(&rig, "reuse").await;
+    let reviewer_of = |sha: &str| derive_id(&dispatch_operation_id(DispatchKind::Review, &item, sha), roles::CHAT);
+
+    let first = report_completion(&rig, &worker, "abcdef1").await;
+    assert!(first["reviewDispatch"].as_str().unwrap().contains("Review dispatched"), "{first}");
+    let reviewer = reviewer_of("abcdef1");
+    let before = all_chats(&rig);
+
+    let second = report_completion(&rig, &worker, "abcdef2").await;
+    let line = second["reviewDispatch"].as_str().unwrap();
+    assert!(line.contains("existing reviewer chat") && line.contains(&reviewer), "{line}");
+    assert_eq!(all_chats(&rig), before, "no second reviewer starts");
+    assert!(rig.core.workspace.chat(&reviewer_of("abcdef2")).unwrap().is_none());
+    for _ in 0..100 {
+        if has_message(&rig, &reviewer, "Review commit abcdef2 (you reviewed abcdef1 before)") { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(has_message(&rig, &reviewer, "Review commit abcdef2 (you reviewed abcdef1 before)"));
+    let records = rig.core.review_dispatch.records_for_item(&item);
+    assert!(records.iter().any(|record| record.commit_sha == "abcdef2"
+        && record.state == DispatchState::Started { chat_id: reviewer.clone() }), "{records:?}");
+
+    // A repeat of the same report is the same round, not a second message.
+    let again = report_completion(&rig, &worker, "abcdef2").await;
+    assert!(again["reviewDispatch"].as_str().unwrap().contains(&reviewer), "{again}");
+    assert_eq!(all_chats(&rig), before);
+
+    // The reviewer is archived (or the Manager wants a fresh one): the next
+    // commit starts a new reviewer.
+    rig.core.workspace.set_chat_archived(&reviewer, true).unwrap();
+    let third = report_completion(&rig, &worker, "abcdef3").await;
+    assert!(third["reviewDispatch"].as_str().unwrap().contains("Review dispatched"), "{third}");
+    assert!(rig.core.workspace.chat(&reviewer_of("abcdef3")).unwrap().is_some());
+    rig.core.shutdown().await;
+}
+
+// A round for an existing reviewer that could not be sent is not Started: a
+// retry sends it, and when that reviewer was archived meanwhile the retry
+// starts a fresh one instead of sending to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsent_review_round_is_retried_and_a_new_reviewer_replaces_an_archived_one() {
+    use mast_proto::{DispatchKind, DispatchState, dispatch_operation_id};
+    let rig = rig().await;
+    let (_manager, item, worker) = manager_with_worker(&rig, "unsent").await;
+    let reviewer_of = |sha: &str| derive_id(&dispatch_operation_id(DispatchKind::Review, &item, sha), roles::CHAT);
+    let state = |sha: &str| {
+        rig.core.review_dispatch.records_for_item(&item).into_iter()
+            .find(|record| record.commit_sha == sha).unwrap().state
+    };
+    let dispatch = |reply: serde_json::Value| reply["reviewDispatch"].as_str().unwrap().to_owned();
+    report_completion(&rig, &worker, "abcdef1").await;
+    let reviewer = reviewer_of("abcdef1");
+
+    rig.core.review_dispatch.test_fail_review_round(true);
+    let line = dispatch(report_completion(&rig, &worker, "abcdef2").await);
+    assert!(line.contains("not sent yet"), "{line}");
+    assert_eq!(state("abcdef2"), DispatchState::Sending { chat_id: reviewer.clone() });
+    rig.core.review_dispatch.test_fail_review_round(false);
+    let line = dispatch(report_completion(&rig, &worker, "abcdef2").await);
+    assert!(line.contains("existing reviewer chat") && line.contains(&reviewer), "{line}");
+    assert_eq!(state("abcdef2"), DispatchState::Started { chat_id: reviewer.clone() });
+    // The abcdef2 round waits for the reviewer's first turn. Archiving before
+    // it is delivered and its turn ends would let that delivery un-archive it.
+    wait_for(
+        || transcript_has(&rig, &reviewer, "Review commit abcdef2")
+            && rig.core.sessions.session_status(&reviewer).is_some_and(|session| session.status == mast_proto::SessionStatus::Idle),
+        "the abcdef2 round's turn to end",
+    ).await;
+
+    rig.core.review_dispatch.test_fail_review_round(true);
+    let line = dispatch(report_completion(&rig, &worker, "abcdef3").await);
+    assert!(line.contains("not sent yet"), "{line}");
+    rig.core.review_dispatch.test_fail_review_round(false);
+    rig.core.workspace.set_chat_archived(&reviewer, true).unwrap();
+    let line = dispatch(report_completion(&rig, &worker, "abcdef3").await);
+    assert!(line.contains("Review dispatched"), "{line}");
+    assert_eq!(state("abcdef3"), DispatchState::Started { chat_id: reviewer_of("abcdef3") });
+    assert!(rig.core.workspace.chat(&reviewer_of("abcdef3")).unwrap().is_some());
+    assert!(!has_message(&rig, &reviewer, "Review commit abcdef3"), "nothing goes to the archived reviewer");
+    rig.core.shutdown().await;
+}
+
+// A round becomes Started only once its message is saved with the reviewer's
+// chat: when that save fails the round stays Sending, and the retry sends the
+// same message once and then records Started.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_round_is_started_only_once_its_message_is_saved() {
+    use mast_proto::{DispatchKind, DispatchState, dispatch_operation_id};
+    let rig = rig().await;
+    let (_manager, item, worker) = manager_with_worker(&rig, "unsaved-round").await;
+    let reviewer = derive_id(&dispatch_operation_id(DispatchKind::Review, &item, "abcdef1"), roles::CHAT);
+    let state = |sha: &str| {
+        rig.core.review_dispatch.records_for_item(&item).into_iter()
+            .find(|record| record.commit_sha == sha).unwrap().state
+    };
+    let dispatch = |reply: serde_json::Value| reply["reviewDispatch"].as_str().unwrap().to_owned();
+    report_completion(&rig, &worker, "abcdef1").await;
+    wait_for_first_role_turn(&rig, &reviewer).await;
+
+    let failing = reviewer.clone();
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event: &str, chat: &str| {
+        event == "chat_persist_failure" && chat == failing
+    })));
+    let line = dispatch(report_completion(&rig, &worker, "abcdef2").await);
+    assert!(line.contains("not sent yet") && line.contains("could not be saved"), "{line}");
+    assert_eq!(state("abcdef2"), DispatchState::Sending { chat_id: reviewer.clone() });
+
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
+    let line = dispatch(report_completion(&rig, &worker, "abcdef2").await);
+    assert!(line.contains("existing reviewer chat") && line.contains(&reviewer), "{line}");
+    assert_eq!(state("abcdef2"), DispatchState::Started { chat_id: reviewer.clone() });
+    wait_for(|| has_message(&rig, &reviewer, "Review commit abcdef2"), "the round's message").await;
+    let message = derive_id(&dispatch_operation_id(DispatchKind::Review, &item, "abcdef2"), "review-round");
+    let doc = rig.core.doc_host.open(&reviewer).unwrap();
+    let copies = doc.doc().read_queue().unwrap().iter().filter(|queued| queued.id == message).count()
+        + doc.doc().read_entries().unwrap().iter().filter(|entry| entry.id == message).count();
+    assert_eq!(copies, 1, "the retry sends the same message once");
+    rig.core.shutdown().await;
+}
+
+// An unsent round whose Manager handed off since is taken over by the new
+// Manager with the same message, instead of staying blocked.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsent_review_round_moves_to_the_new_manager_after_a_hand_off() {
+    use mast_proto::{DispatchKind, DispatchState, dispatch_operation_id};
+    let rig = rig().await;
+    let (manager, item, worker) = manager_with_worker(&rig, "unsent-mgr").await;
+    let reviewer = derive_id(&dispatch_operation_id(DispatchKind::Review, &item, "abcdef1"), roles::CHAT);
+    let record = |sha: &str| {
+        rig.core.review_dispatch.records_for_item(&item).into_iter()
+            .find(|record| record.commit_sha == sha).unwrap()
+    };
+    report_completion(&rig, &worker, "abcdef1").await;
+    settle(&rig, &manager).await;
+    rig.core.review_dispatch.test_fail_review_round(true);
+    let line = report_completion(&rig, &worker, "abcdef2").await["reviewDispatch"].as_str().unwrap().to_owned();
+    assert!(line.contains("not sent yet"), "{line}");
+    rig.core.review_dispatch.test_fail_review_round(false);
+
+    let successor = hand_off_by_hand(&rig, &manager, "unsent-mgr-handoff").await;
+    let line = report_completion(&rig, &worker, "abcdef2").await["reviewDispatch"].as_str().unwrap().to_owned();
+    assert!(line.contains("existing reviewer chat") && line.contains(&reviewer), "{line}");
+    let sent = record("abcdef2");
+    assert_eq!(sent.state, DispatchState::Started { chat_id: reviewer.clone() });
+    assert_eq!(sent.manager_chat_id, successor, "the new Manager owns the round");
+    wait_for(|| has_message(&rig, &reviewer, "Review commit abcdef2"), "the round on the reviewer").await;
+    rig.core.shutdown().await;
+}
+
+// C43: the review reports to the orchestrator that owns the item, a Lead on
+// it here, not to the project's Manager.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_review_reports_to_the_lead_that_owns_the_item() {
+    use mast_proto::{DispatchKind, dispatch_operation_id};
+    let rig = rig().await;
+    let (manager, item, worker) = manager_with_worker(&rig, "owner").await;
+    let lead = "owner-lead";
+    rig.core.workspace.create_chat_with_parent(lead, Some(SPACE), Some(DEVICE), None, None, Some(manager.clone())).unwrap();
+    rig.core.workspace.adopt_standing_role(mast_proto::StandingRoleKind::Lead, &item, lead, &[]).unwrap();
+
+    let reply = report_completion(&rig, &worker, "abcdef1").await;
+    assert!(reply["reviewDispatch"].as_str().unwrap().contains("Review dispatched"), "{reply}");
+    let reviewer = derive_id(&dispatch_operation_id(DispatchKind::Review, &item, "abcdef1"), roles::CHAT);
+    let parent = rig.core.workspace.chat(&reviewer).unwrap().unwrap().parent_chat_id;
+    assert_eq!(parent.as_deref(), Some(lead));
+    rig.core.shutdown().await;
+}
+
+// C43: a reviewer started by hand on the item cannot complete it either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_started_reviewer_cannot_complete_the_item() {
+    use mast_proto::agent_tools::{TOOL_CALL_METHOD, tools::SET_STATUS};
+    use mast_proto::work_outline::WorkItemStatus;
+    let rig = rig().await;
+    let (manager, item, _worker) = manager_with_worker(&rig, "hand-review").await;
+    let reviewer = "hand-reviewer";
+    rig.core.workspace.create_chat_with_parent(reviewer, Some(SPACE), Some(DEVICE), None, None, Some(manager)).unwrap();
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({
+        "op": "assignChatToWorkItem", "chatId": reviewer, "workItemId": &item, "operationId": "hand-review-assign",
+    })).await.unwrap();
+    assert!(rig.core.workspace.set_chat_launch_role_if_absent(reviewer, mast_proto::LaunchRole::Reviewer).unwrap());
+    let token = rig.core.sessions.agent_tokens().mint(reviewer, "hand-review", SPACE, &rig.core.device_id);
+    rig.client
+        .call(TOOL_CALL_METHOD, json!({ "token": token.token(), "tool": SET_STATUS, "arguments": { "status": "completed" } }))
+        .await
+        .unwrap_err();
+    assert_ne!(outline(&rig).item(&item).unwrap().status, WorkItemStatus::Completed);
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_stamped_reviewer_is_stopped_by_the_role_catalog() {
     use mast_proto::agent_tools::{TOOL_CALL_METHOD, tools::SET_STATUS};
@@ -7987,6 +8364,10 @@ async fn blocked_fresh_and_replayed_reviews_report_to_the_parent_without_a_land_
     let claimed_sha = "abcdef2";
     let fresh_sha = "abcdef3";
     report_completion(&rig, &worker, started_sha).await;
+    // An archived reviewer is not reused: the next commit launches a new one.
+    // Its first turn ends first, so nothing running revives it after the archive.
+    wait_for_first_role_turn(&rig, &reviewer_of(&item, started_sha)).await;
+    rig.core.workspace.set_chat_archived(&reviewer_of(&item, started_sha), true).unwrap();
     rig.core.test_inject_work_item_launch_fault(LaunchStep::Assigned);
     report_completion(&rig, &worker, claimed_sha).await;
     let started = dispatch_state(&rig, &item, started_sha);
@@ -8107,7 +8488,11 @@ async fn a_claimed_review_with_no_chat_starts_over_on_retry() {
         rig.core.workspace.chat(&reviewer).unwrap().unwrap().parent_chat_id.as_deref(),
         Some(manager.as_str())
     );
-    assert_eq!(dispatch_state(&rig, &item, "abcdef1"), DispatchState::Started { chat_id: reviewer });
+    assert_eq!(dispatch_state(&rig, &item, "abcdef1"), DispatchState::Started { chat_id: reviewer.clone() });
+    // An archived reviewer is not reused: the next commit claims a new one.
+    // Its first turn ends first, so nothing running revives it after the archive.
+    wait_for_first_role_turn(&rig, &reviewer).await;
+    rig.core.workspace.set_chat_archived(&reviewer, true).unwrap();
 
     // A claim with no chat meets a blocker that appeared since: it is recorded
     // as blocked and starts nothing.
@@ -8121,6 +8506,37 @@ async fn a_claimed_review_with_no_chat_starts_over_on_retry() {
     assert!(line.contains("blocked (user)"), "{line}");
     assert!(matches!(dispatch_state(&rig, &item, "1234567"), DispatchState::Blocked { .. }));
     assert_eq!(all_chats(&rig), chats, "nothing starts");
+    rig.core.shutdown().await;
+}
+
+// A commit that was blocked while an earlier commit's reviewer was live goes
+// to that reviewer once the blocker clears, keeping its first report's
+// evidence, instead of starting a second reviewer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_blocked_earlier_goes_to_the_live_reviewer_once_the_blocker_clears() {
+    use mast_proto::DispatchState;
+    let rig = rig().await;
+    let (manager, item, worker) = manager_with_worker(&rig, "bl").await;
+    report_completion(&rig, &worker, "abcdef1").await;
+    let reviewer = reviewer_of(&item, "abcdef1");
+    assert_eq!(dispatch_state(&rig, &item, "abcdef1"), DispatchState::Started { chat_id: reviewer.clone() });
+
+    rig.core.workspace.set_chat_archived(&manager, true).unwrap();
+    let line = rig.core.review_dispatch.dispatch(&worker, &completion("abcdef2")).await.unwrap().unwrap();
+    assert!(line.contains("blocked"), "{line}");
+    assert!(matches!(dispatch_state(&rig, &item, "abcdef2"), DispatchState::Blocked { .. }));
+    rig.core.workspace.set_chat_archived(&manager, false).unwrap();
+
+    let before = all_chats(&rig);
+    let retry = mast_proto::ReportCompletion { evidence: "a later report".into(), ..completion("abcdef2") };
+    let line = rig.core.review_dispatch.dispatch(&worker, &retry).await.unwrap().unwrap();
+    assert!(line.contains("existing reviewer chat") && line.contains(&reviewer), "{line}");
+    assert_eq!(all_chats(&rig), before, "no second reviewer starts");
+    assert!(rig.core.workspace.chat(&reviewer_of(&item, "abcdef2")).unwrap().is_none());
+    let record = rig.core.review_dispatch.records_for_item(&item).into_iter()
+        .find(|record| record.commit_sha == "abcdef2").unwrap();
+    assert_eq!(record.state, DispatchState::Started { chat_id: reviewer });
+    assert_eq!(record.evidence, "nextest: 120 passed", "the first report's evidence is kept");
     rig.core.shutdown().await;
 }
 
@@ -9093,6 +9509,28 @@ async fn leads_hold_disjoint_subtree_leases_and_carved_budgets() {
     assert!(refused.message.contains("Lead subtree lease") && refused.message.contains("overlaps"), "{}", refused.message);
     let fits = lead_item(&rig, "Fits", None, json!({ "ownedPaths": ["crates/ui/**"], "itemBudget": { "maxTokens": 400 } })).await;
     start_lead(&rig, &fits, "fits", Some(&manager)).await.unwrap();
+    rig.core.shutdown().await;
+}
+
+// A dispatched reviewer (launched as a Reviewer, with no standing role) is
+// not admitted against the Lead's Worker slots, so it does not take one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dispatched_reviewer_under_a_lead_takes_no_worker_slot() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    for n in 0..5 {
+        let item = lead_item(&rig, &format!("Leaf {n}"), Some(&slice), json!({})).await;
+        start_worker(&rig, &item, &format!("leaf-{n}"), &lead).await.unwrap();
+    }
+    let reviewer = "dispatched-reviewer";
+    rig.core.workspace.create_chat_with_parent(reviewer, Some(SPACE), Some(DEVICE), None, None, Some(lead.clone())).unwrap();
+    assert!(rig.core.workspace.set_chat_launch_role_if_absent(reviewer, mast_proto::LaunchRole::Reviewer).unwrap());
+    let sixth = lead_item(&rig, "Leaf 5", Some(&slice), json!({})).await;
+    start_worker(&rig, &sixth, "leaf-5", &lead).await.expect("the reviewer leaves the sixth slot free");
+    let seventh = lead_item(&rig, "Leaf 6", Some(&slice), json!({})).await;
+    let refused = start_worker(&rig, &seventh, "leaf-6", &lead).await.unwrap_err();
+    assert!(refused.message.contains("already has 6 Workers"), "{}", refused.message);
     rig.core.shutdown().await;
 }
 

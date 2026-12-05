@@ -1,0 +1,10 @@
+- Hand-offs (friction C42):
+  - a hand-off whose successor was archived or deleted before it took the role can be retried with the same `idempotencyKey` (as the Hand Off dialog does) or a new one. Either releases the old reservation, brings the workers back and starts a fresh attempt. An automatic hand-off whose successor died is replaced like a parked one. A hand-off that fails partway puts the workers, wakes and routing back, so a retry starts clean;
+  - handing off a chat that was already replaced returns its current successor and says whether it is live, instead of a conflict;
+  - "Manager already started" now names the chat holding the role, says whether it is live, archived or on another device, and lists what to do: message it or hand off from it.
+- Automatic review dispatch on `report_to_parent` completion (friction C43):
+  - a new commit of an item goes to the live reviewer of its previous commit, after that reviewer's current turn, which checks its earlier findings in its own chat. A fresh reviewer starts only when that one is archived. A commit blocked earlier goes to that reviewer too once the blocker clears. A round that could not be sent is not reported as started: a retry sends it again, or starts a fresh reviewer if that one was archived or deleted meanwhile. An unsent round whose Manager handed off is sent again under the new Manager, with the same message id. A round counts as started only once its message is saved with the reviewer's chat, so a crash cannot lose a round already reported as started;
+  - the reviewer reports to the orchestrator that owns the item: the deepest live Lead or Coordinator over it, else the Manager. Reviewers no longer count against a Lead's Worker limits;
+  - a chat started by hand as a Reviewer on the item cannot change its status or hand it back either.
+
+  Already covered before this release: 19e805fbf made the landing verdict count only from the item's dispatched reviewer (verdict routing). The (item, commit) dispatch record already kept a second reviewer from starting for a commit under review, and a dispatched reviewer was already refused `set_status` on its item.

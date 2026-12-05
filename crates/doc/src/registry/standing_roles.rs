@@ -836,16 +836,19 @@ impl RegistryDoc {
                 );
             }
             rows.push((KIND_CHATS, to.to_owned(), OpKind::Update, successor));
-            for chat in self.read_chats().map_err(|e| e.to_string())? {
-                if chat.id != from && chat.parent_chat_id.as_deref() == Some(to) {
-                    rows.push((
-                        KIND_CHATS,
-                        chat.id.clone(),
-                        OpKind::Update,
-                        fields([("parentChatId", json!(from))]),
-                    ));
-                    moved.push(chat.id);
-                }
+        }
+        // Even when the successor's row is gone (its chat was deleted), its
+        // children still name it: they come back, or a retry under a new key
+        // would not find them under `from`.
+        for chat in self.read_chats().map_err(|e| e.to_string())? {
+            if chat.id != from && chat.parent_chat_id.as_deref() == Some(to) {
+                rows.push((
+                    KIND_CHATS,
+                    chat.id.clone(),
+                    OpKind::Update,
+                    fields([("parentChatId", json!(from))]),
+                ));
+                moved.push(chat.id);
             }
         }
         self.commit_rows(rows)?;

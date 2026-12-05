@@ -2077,14 +2077,15 @@ impl AgentToolsService {
         if call.tool != mast_proto::agent_tools::tools::HAND_OFF_ORCHESTRATOR {
             return false;
         }
-        let delegated = call.arguments.get("sourceChat").and_then(Value::as_str).is_some_and(|source| !source.trim().is_empty());
         let key = call.arguments.get("idempotencyKey").and_then(Value::as_str);
         let Ok(key) = agent_tools::validate_idempotency_key(key) else {
             return false;
         };
         let operation = agent_tools::operation_id(chat_id, key);
-        !delegated
-            && mast_proto::work_outline::derive_id(&operation, mast_proto::work_outline::roles::CHAT) == recorded
+        let delegated = call.arguments.get("sourceChat").and_then(Value::as_str).is_some_and(|source| !source.trim().is_empty());
+        // The successor is the operation's own chat, or the chat of a fresh
+        // attempt the same key ran after an earlier successor died.
+        !delegated && hand_off_successors(&operation).any(|chat| chat == recorded)
     }
 
     /// The project a manager chat manages right now: its role's scope item,
@@ -3374,6 +3375,23 @@ impl AgentToolsService {
         Ok(json!({ "workItemId": target, "applied": true }))
     }
 
+    /// Whether the calling chat reviews `item`: a reviewer dispatched for it,
+    /// or a chat launched as a Reviewer on it or on an item above it (C43: a
+    /// reviewer started by hand must not complete the item either).
+    fn reviews_item(&self, context: &CallContext, item: &str) -> bool {
+        let chat = &context.grant.chat_id;
+        if lock(&self.review_dispatch).as_ref().is_some_and(|dispatch| dispatch.is_reviewer_for(item, chat)) {
+            return true;
+        }
+        if self.workspace.chat_launch_role(chat).as_deref() != Some("reviewer") {
+            return false;
+        }
+        let space = &context.grant.space_id;
+        self.workspace.chat_assigned_work_item(chat, space).is_some_and(|reviewed| {
+            reviewed == item || in_subtree(&self.work_outline.snapshot(space), &reviewed, item)
+        })
+    }
+
     fn set_status(
         &self,
         context: &CallContext,
@@ -3394,9 +3412,7 @@ impl AgentToolsService {
             Some(id) => self.resolve_work_item_id(context, &id)?,
             None => context.require_item("changing status")?,
         };
-        if lock(&self.review_dispatch).as_ref()
-            .is_some_and(|dispatch| dispatch.is_reviewer_for(&target, &context.grant.chat_id))
-        {
+        if self.reviews_item(context, &target) {
             return Err(WorkOutlineError::unauthorized(
                 "A dispatched reviewer cannot change the status of the item it reviews. \
                  Report your findings to the parent chat with report_to_parent.",
@@ -4877,8 +4893,7 @@ impl AgentToolsService {
     ) -> Result<mast_doc::registry::final_handback::FinalHandbackIntent, AgentToolError> {
         let context = self.call_context(params)?;
         if let Some(item) = context.current_item_id()
-            && lock(&self.review_dispatch).as_ref()
-                .is_some_and(|dispatch| dispatch.is_reviewer_for(&item, &context.grant.chat_id))
+            && self.reviews_item(&context, &item)
         {
             return Err(WorkOutlineError::unauthorized(
                 "A dispatched reviewer cannot hand back the item it reviews. Report your findings without finalHandback.",
@@ -5471,6 +5486,13 @@ pub struct OrchestratorSuccessor {
     pub model: Option<String>,
     pub reasoning: Option<mast_proto::ReasoningLevel>,
     pub model_options: serde_json::Map<String, Value>,
+}
+
+/// Every chat a hand-off with `operation` can make: its own successor and
+/// the successor of each fresh attempt a same-key retry may run (see
+/// `WorkOutlineLaunch::live_hand_off_attempt`).
+pub(crate) fn hand_off_successors(operation: &str) -> impl Iterator<Item = String> + '_ {
+    crate::work_outline_launch::hand_off_attempts(operation).map(|attempt| derive_id(&attempt, roles::CHAT))
 }
 
 /// An authorized `swap_worker` call.
