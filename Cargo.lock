@@ -5156,6 +5156,7 @@ dependencies = [
  "loro",
  "mast-doc",
  "mast-harness",
+ "mast-mcp",
  "mast-preview",
  "mast-proto",
  "mast-rpc",
