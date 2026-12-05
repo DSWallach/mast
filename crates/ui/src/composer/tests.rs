@@ -3607,6 +3607,70 @@ fn a_late_archive_frame_appends_the_parked_draft_to_the_open_successor(
     });
 }
 
+/// Delta review: when the old chat is archived while the user edits a queued
+/// message in the open successor, the parked draft, attachments and captures
+/// join the saved composer draft, not the queued message being edited.
+#[gpui::test]
+fn a_late_archive_frame_during_a_queue_edit_joins_the_saved_draft(
+    cx: &mut gpui::TestAppContext,
+) {
+    let state = cx.new(|_| AppState::new());
+    state.update(cx, |state, _| {
+        state.apply_chats(vec![hand_off_chat("old", None)]);
+        state.selected_chat = Some("old".into());
+    });
+    let composer = cx.new(|cx| Composer::new(state, cx));
+    composer.update(cx, |composer, cx| {
+        composer.input.update(cx, |input, cx| input.set_text("parked text", cx));
+        composer.attachments.insert(
+            "old".into(),
+            vec![attachments::stage_png_bytes("image.png".into(), vec![1, 2, 3])],
+        );
+        composer
+            .appshots
+            .insert("old".into(), vec![crate::appshots::tests::shot()]);
+        composer.state.update(cx, |state, cx| {
+            state.apply_chats(vec![hand_off_chat("old", None), hand_off_chat("new", Some("old"))]);
+            state.select_chat(Some("new".into()), cx);
+        });
+        composer.on_state_changed(cx);
+        assert_eq!(composer.current_key, "new");
+        // The user starts editing a queued message in the successor.
+        composer.state.update(cx, |state, _| {
+            state.queue = vec![serde_json::from_value(serde_json::json!({
+                "id": "row",
+                "text": "queued text",
+                "issuedBy": "device",
+                "issuedAt": 0,
+            }))
+            .unwrap()];
+        });
+        composer.editing_queued = Some("row".into());
+        composer.queue_edit_draft = Some(("saved".into(), vec![], vec![]));
+        composer.input.update(cx, |input, cx| input.set_text("queued text", cx));
+        composer.state.update(cx, |state, cx| {
+            state.apply_chats_frame(archived_hand_off("old", "new"), cx);
+        });
+        composer.on_state_changed(cx);
+        assert_eq!(composer.editing_queued.as_deref(), Some("row"));
+        assert_eq!(composer.input.read(cx).text(), "queued text");
+        assert!(composer.staged().is_empty());
+        assert!(composer.staged_appshots().is_empty());
+        let (draft, attachments, appshots) = composer.queue_edit_draft.as_ref().unwrap();
+        assert_eq!(draft, "saved\n\nparked text");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(appshots.len(), 1);
+        assert!(!composer.drafts.contains_key("old"));
+        assert!(!composer.attachments.contains_key("old"));
+        assert!(!composer.appshots.contains_key("old"));
+        // A repeat of the same frame moves nothing twice.
+        composer.on_state_changed(cx);
+        let (draft, _, appshots) = composer.queue_edit_draft.as_ref().unwrap();
+        assert_eq!(draft, "saved\n\nparked text");
+        assert_eq!(appshots.len(), 1);
+    });
+}
+
 /// Review nit 4b: undoing the user's typing after landing on a successor
 /// with a waiting draft keeps that draft.
 #[gpui::test]

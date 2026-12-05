@@ -1377,6 +1377,20 @@ impl Composer {
                 continue;
             }
             let stashed = self.drafts.remove(&from).unwrap_or_default();
+            if let Some((draft, attachments, appshots)) = self
+                .queue_edit_draft
+                .as_mut()
+                .filter(|_| self.editing_queued.is_some())
+            {
+                // A queued message is being edited: the open chat's draft is
+                // saved aside, so the parked material joins that saved draft
+                // and the queued message keeps only its own text and files.
+                *draft = join_drafts(std::mem::take(draft), stashed);
+                attachments.extend(self.attachments.remove(&from).unwrap_or_default());
+                appshots.extend(self.appshots.remove(&from).unwrap_or_default());
+                self.carry_hand_off_material(&from, &to);
+                continue;
+            }
             self.carry_hand_off_material(&from, &to);
             if stashed.is_empty() {
                 continue;
