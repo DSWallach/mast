@@ -2357,7 +2357,8 @@ impl WorkItemLaunchService {
     }
 
     /// Put back what an interrupted, now refused, role move recorded: the
-    /// source's workers and route, and the target's parent and item.
+    /// source's workers, the wake events, settings and route its wake transfer
+    /// saved (the target keeps its own reports), and the target's parent and item.
     async fn undo_interrupted_role_move(
         &self,
         wakes: &crate::orchestrator_wakes::OrchestratorWakes,

@@ -855,6 +855,55 @@ async fn a_hand_off_whose_wake_save_fails_leaves_nothing_moved() {
     rig.core.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hand_off_reverted_after_a_restart_gives_back_only_what_it_moved() {
+    let rig = Rig::new().await;
+    rig.core.workspace.create_space("revert-space", &rig.core.device_id, "/tmp", None, false).unwrap();
+    for (id, parent) in [
+        ("revert-source", None),
+        ("revert-successor", None),
+        ("revert-worker", Some("revert-source")),
+        ("revert-own", Some("revert-successor")),
+    ] {
+        rig.core.workspace.create_chat_with_parent(id, Some("revert-space"), Some(&rig.core.device_id), None, None, parent.map(str::to_owned)).unwrap();
+    }
+    let (source_settings, own_settings) = (
+        WakeSettings { auto_continue: true, ..WakeSettings::default() },
+        WakeSettings { turn_finished: false, ..WakeSettings::default() },
+    );
+    rig.wakes.set_settings("revert-source", source_settings).await;
+    rig.wakes.set_settings("revert-successor", own_settings).await;
+    rig.wakes.report_to_parent("revert-worker", "the source's report").await.unwrap();
+    rig.wakes.report_to_parent("revert-own", "the successor's own report").await.unwrap();
+    assert_eq!(rig.wakes.test_hand_off_unfinished("revert-source", "revert-successor").await.unwrap(), vec!["revert-worker"]);
+    assert_eq!(rig.wakes.status("revert-successor").held.len(), 2);
+    assert_eq!(rig.wakes.settings("revert-successor"), source_settings);
+
+    // The process stops; at startup the move is refused and undone from what
+    // the registry and the wake store recorded.
+    let tick = rig.clock.clone();
+    let restarted = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(),
+        rig.core.workspace.clone(), Some(rig.store.clone()), Arc::new(move || tick.load(Ordering::SeqCst)));
+    let workers = rig.core.workspace.hand_off_workers("revert-source", "revert-successor").expect("the registry recorded the hand-off");
+    rig.core.workspace.undo_chat_hand_off("revert-source", "revert-successor", &workers).unwrap();
+    restarted.test_revert_recorded_hand_off("revert-source", "revert-successor", workers).unwrap();
+
+    let held = |id: &str| restarted.status(id).held.iter().map(|e| e.worker_chat_id.clone()).collect::<Vec<_>>();
+    assert_eq!(held("revert-source"), vec!["revert-worker"], "the moved report came back");
+    assert_eq!(held("revert-successor"), vec!["revert-own"], "the successor keeps its own report");
+    assert_eq!(restarted.settings("revert-successor"), own_settings, "the successor's settings came back");
+    let routed = restarted.report_to_parent("revert-worker", "after the undo").await.unwrap();
+    assert_eq!(routed.parent_chat_id, "revert-source", "no route to the successor stays");
+
+    // The undo record went with the revert: a second restart finds nothing to put back.
+    let tick = rig.clock.clone();
+    let again = OrchestratorWakes::new(rig.core.sessions.clone(), rig.core.doc_host.clone(),
+        rig.core.workspace.clone(), Some(rig.store.clone()), Arc::new(move || tick.load(Ordering::SeqCst)));
+    again.test_revert_recorded_hand_off("revert-source", "revert-successor", Vec::new()).unwrap();
+    assert_eq!(again.status("revert-successor").held.iter().filter(|e| e.worker_chat_id == "revert-own").count(), 1);
+    rig.core.shutdown().await;
+}
+
 /// Ends held turns. A `send` that arrives before the run has subscribed is kept
 /// for the next run, so a test that finishes a turn the moment it is in flight
 /// does not lose the signal.
