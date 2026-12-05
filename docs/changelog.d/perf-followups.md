@@ -1,0 +1,14 @@
+- Polling and sync follow-ups:
+  - **Linked worktrees inside a main worktree** (for example `.worktrees/<name>`): closing one no longer leaves the main worktree deaf to that folder's changes. A failed recursive watch also cleans up the watches it had set.
+  - **Watch subscriptions** are released off the async runtime.
+  - **`dismiss_friction`:**
+    - Another Space's report id is answered as "not found".
+    - A retry with the same `idempotencyKey` replays the first dismissal.
+    - A report that can't be read is refused before anything is written.
+  - **GitHub:**
+    - The rate-limit back-off is kept per `gh` account rather than per host.
+    - A failed or partly failed PR refresh keeps the last known PR details instead of clearing them.
+    - A fork's PR is found even when more than 20 PRs from other forks share its branch name.
+    - Lookups waiting on a rate limit log the wait once.
+  - **Plan-question sync:** it hashes chats only when chats change and reads each Space's requests once per pass.
+  - **Work queue:** it no longer rebuilds on friction-report writes.
