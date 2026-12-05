@@ -126,19 +126,22 @@ impl Harness for ApprovalHarness {
                 }))
                 .await;
             let asked = (controls.request_input)(vec![approval("rm -rf build")]);
-            tokio::select! {
-                answer = asked => {
-                    let label = answer
-                        .ok()
-                        .and_then(|answers| answers.first().and_then(|a| a.labels.first().cloned()))
-                        .unwrap_or_else(|| "none".into());
+            // An interrupt drops the question's sender too; like a real
+            // harness, a dropped answer ends the turn as interrupted.
+            let answered = tokio::select! {
+                answer = asked => answer.ok().and_then(|answers| answers.first().and_then(|a| a.labels.first().cloned())),
+                _ = controls.interrupt.cancelled() => None,
+            };
+            match answered {
+                Some(label) => {
                     answers.lock().unwrap().push(label.clone());
                     let _ = tx.send(Ok(AgentEvent::TextDelta { text: format!("answer {label}") })).await;
                     let _ = tx
                         .send(Ok(AgentEvent::Done { status: DoneStatus::Completed, result: None, error: None, session_id: Some("hs-approval".into()) }))
                         .await;
                 }
-                _ = controls.interrupt.cancelled() => {
+                None => {
+                    controls.interrupt.cancelled().await;
                     let _ = tx
                         .send(Ok(AgentEvent::Done { status: DoneStatus::Interrupted, result: None, error: None, session_id: None }))
                         .await;
@@ -371,6 +374,7 @@ async fn a_user_stop_closes_the_question_for_good() {
     wait_for(|| status(&rig.core) == Some(SessionStatus::Idle), "the stop to settle").await;
     assert!(journal(&dir).pending_approvals(CHAT).is_empty());
     rig.core.shutdown().await;
+    drop(rig);
 
     let rig = assemble(&dir);
     assert!(open_inputs(&rig.core).is_empty());
@@ -454,6 +458,8 @@ async fn a_crash_shows_the_approval_again_instead_of_resending_the_turn() {
     let request_id = seed_crash_with_open_approval(&dir);
 
     let rig = assemble(&dir);
+    // The chat's row carries the run settings the answered turn uses.
+    pre_title(&rig.core);
     assert_eq!(open_inputs(&rig.core), vec![request_id.clone()]);
     assert_eq!(status(&rig.core), Some(SessionStatus::AwaitingInput));
     tokio::time::sleep(Duration::from_millis(200)).await;
