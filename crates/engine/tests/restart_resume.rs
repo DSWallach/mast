@@ -24,7 +24,7 @@ use mast_doc::{
     MessagePart, MessageRole, MessageStatus, SessionCommandPayload, SessionDoc, SessionMessageEntry,
 };
 use mast_engine::{EngineCore, HarnessRegistry, RunJournal};
-use mast_harness::{Harness, HarnessError, RunControls};
+use mast_harness::{AgentToolsInjection, Harness, HarnessError, RunControls};
 use mast_proto::{
     AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SandboxLevel,
     SteeringMode,
@@ -1626,4 +1626,148 @@ async fn steer_after_restart_dispatches_new_turn_with_resume() {
         );
     }
     core.shutdown().await;
+}
+
+/// Each Run's prompt and the agent tools it was launched with (`None`: a
+/// plain `run`, i.e. the harness got no `--mcp-config` / MCP server at all).
+type ToolsLog = Arc<Mutex<Vec<(String, Option<AgentToolsInjection>)>>>;
+
+/// A harness that takes agent tools (as Claude, Codex and ACP do) and
+/// records whether each Run got them.
+struct ToolsRecordingHarness {
+    runs: ToolsLog,
+}
+
+impl ToolsRecordingHarness {
+    fn completed(request: &RunRequest) -> BoxStream<'static, Result<AgentEvent, HarnessError>> {
+        futures::stream::iter(vec![
+            Ok(AgentEvent::SessionStarted {
+                harness: HarnessId::Mock,
+                model: "mock-1".into(),
+                tools: vec![],
+                cwd: request.cwd.clone(),
+                session_id: "hs-after-restart".into(),
+                assistant_message_id: "a-revived".into(),
+                chat_id: None,
+                space_id: None,
+            }),
+            Ok(AgentEvent::TextDelta { text: "resumed".into() }),
+            Ok(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                result: None,
+                error: None,
+                session_id: Some("hs-after-restart".into()),
+            }),
+        ])
+        .boxed()
+    }
+}
+
+#[async_trait]
+impl Harness for ToolsRecordingHarness {
+    fn id(&self) -> HarnessId {
+        HarnessId::Mock
+    }
+    fn display_name(&self) -> &str {
+        "Tools recording"
+    }
+    fn supports_steering(&self) -> bool {
+        false
+    }
+    fn steering_mode(&self) -> SteeringMode {
+        SteeringMode::TurnBoundary
+    }
+    fn reasoning_levels(&self) -> &[ReasoningLevel] {
+        &[ReasoningLevel::Medium]
+    }
+    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+        Ok(vec![])
+    }
+    fn supports_agent_tools(&self) -> bool {
+        true
+    }
+    async fn run(
+        &self,
+        request: RunRequest,
+        _controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        self.runs.lock().unwrap().push((request.prompt.clone(), None));
+        Ok(Self::completed(&request))
+    }
+    async fn run_with_agent_tools(
+        &self,
+        request: RunRequest,
+        _controls: RunControls,
+        tools: AgentToolsInjection,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        self.runs.lock().unwrap().push((request.prompt.clone(), Some(tools)));
+        Ok(Self::completed(&request))
+    }
+}
+
+/// Bug 67202af1: a Space chat whose turn an engine restart interrupted is
+/// revived during assembly. The revived Run must relaunch WITH the agent
+/// tools (the `mast mcp` server dialing this engine's IPC port), not bare.
+/// The daemon binds its IPC port before assembling (`Engine::run`), which is
+/// what this drives: `bind_ipc`, then assembly with the default launch.
+#[tokio::test]
+async fn turn_revived_after_restart_keeps_agent_tools() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("device-id"), "dev-crash").unwrap();
+    let space_path = tmp.path().join("project");
+    std::fs::create_dir_all(&space_path).unwrap();
+    let runs: ToolsLog = Arc::default();
+
+    // Before the restart: the chat lives in a Space (agent tools are only
+    // injected for Space chats), pre-titled so no title Run is recorded.
+    {
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(ToolsRecordingHarness { runs: runs.clone() }));
+        let core = EngineCore::assemble(&dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
+        core.workspace
+            .create_space("space-restart", &core.device_id, &space_path.to_string_lossy(), None, false)
+            .unwrap();
+        core.workspace
+            .create_chat(CHAT, Some("space-restart"), Some(&core.device_id), None, None)
+            .unwrap();
+        core.workspace.rename_chat(CHAT, "Pre-titled").unwrap();
+        core.shutdown().await;
+    }
+    // The engine dies mid-turn: a streaming entry and an open journal.
+    seed_fresh_crash(&dir, 0);
+
+    // Restart, in the daemon's order: bind the IPC port, then assemble.
+    let ipc = mast_engine::bind_ipc(0).await.expect("bind IPC port");
+    let port = ipc.port().expect("bound port");
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(ToolsRecordingHarness { runs: runs.clone() }));
+    let core = EngineCore::assemble(&dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
+
+    wait_for(
+        || runs.lock().unwrap().iter().any(|(prompt, _)| prompt == "long task"),
+        "the interrupted turn to be revived",
+    )
+    .await;
+    let revived = runs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(prompt, _)| prompt == "long task")
+        .cloned()
+        .unwrap();
+    let tools = revived
+        .1
+        .expect("the revived Run must relaunch with agent tools (--mcp-config), not without");
+    assert_eq!(tools.server_name, "mast-agent");
+    assert_eq!(tools.args, ["mcp"]);
+    assert_eq!(
+        tools.env.get(mast_proto::agent_tools::IPC_PORT_ENV).map(String::as_str),
+        Some(port.to_string().as_str()),
+        "the injected server must dial the port this engine bound"
+    );
+    assert!(tools.env.contains_key(mast_proto::agent_tools::TOKEN_ENV));
+    core.shutdown().await;
+    drop(ipc);
 }

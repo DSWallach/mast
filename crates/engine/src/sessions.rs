@@ -674,11 +674,20 @@ impl SessionsEngine {
             .inner
             .agent_tokens
             .mint(chat_id, run_id, &space_id, &self.inner.device_id);
-        let mut injection = launch.injection_for_harness(
+        let Some(mut injection) = launch.injection_for_harness(
             lease.token(),
             harness.id(),
             chat.parent_chat_id.is_some(),
-        )?;
+        ) else {
+            // Only when this engine has no bound IPC port: the Run would start
+            // with no mast-agent tools, which the agent cannot see or fix.
+            tracing::warn!(
+                chat = %chat_id,
+                harness = ?harness.id(),
+                "starting a Run without agent tools: this engine has no bound IPC port"
+            );
+            return None;
+        };
         // The harness scrubs a sandboxed worker's child environment (P12) only
         // on this flag; it cannot see roles itself.
         stamp_worker_flag(&mut injection, self.is_task_worker_chat(&chat, &space_id));
