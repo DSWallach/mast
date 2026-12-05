@@ -6804,8 +6804,10 @@ async fn friction_all_spaces_requires_grant_and_filters_foreign_reports() {
     assert_eq!(rpc_foreign["whatHappened"], "Legacy report [REDACTED]");
     for key in ["approval", "links", "provenance", "chatId", "workItemId", "branch"] { assert!(found.get(key).is_none(), "{key} leaked"); }
     rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":"scope-child", "spaceId":SPACE, "deviceId":rig.core.device_id, "parentChatId":CHAT})).await.unwrap();
+    // Another Space's report reads as "not found", like an unknown id, so a
+    // chat cannot learn that the id exists elsewhere.
     let error = tool(&rig, token, "dismiss_friction", json!({"id":included.id,"reason":"Test"})).await.unwrap_err();
-    assert!(error.contains("another Space"), "{error}");
+    assert!(error.contains("not found") && !error.contains("another Space"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -8198,9 +8200,10 @@ async fn friction_dismissal_requires_orchestrator_and_records_reason() {
 }
 
 /// Bug 7e06ebc6: on a registry shaped like the live one (thousands of
-/// friction reports and chats), `dismiss_friction` answers well under a
-/// second, refuses another Space's id, an unknown id and a repeat at once,
-/// writes one single-op batch, and `list_friction` shows the dismissal.
+/// friction reports and chats), `dismiss_friction` refuses another Space's
+/// id and an unknown id alike ("not found"), and a repeat at once, writes one
+/// single-op batch, and `list_friction` shows the dismissal. The rows are
+/// seeded in one registry mutation: one write each took about 67 s.
 #[tokio::test(flavor = "multi_thread")]
 async fn dismiss_friction_is_cheap_on_a_large_registry() {
     const REPORTS: usize = 3000;
@@ -8212,7 +8215,9 @@ async fn dismiss_friction_is_cheap_on_a_large_registry() {
     let first = tool(&rig, token, "report_friction", json!({"kind":"bug", "summary":"large registry 0", "whatHappened":"seed"})).await.unwrap();
     let template: mast_proto::FrictionReport = serde_json::from_value(first["report"].clone()).unwrap();
     let workspace = &rig.core.workspace;
-    let seed = |space: &str, i: usize| {
+    workspace.create_chat("large-chat-0", Some(SPACE), None, None, None).unwrap();
+    let chat_template = workspace.chat("large-chat-0").unwrap().unwrap();
+    let report = |space: &str, i: usize| {
         let mut report = template.clone();
         report.id.clear();
         report.fingerprint.clear();
@@ -8220,22 +8225,25 @@ async fn dismiss_friction_is_cheap_on_a_large_registry() {
         report.summary = format!("large registry {space} {i}");
         report.what_happened = "w".repeat(600);
         report.suggestion = Some("s".repeat(300));
-        workspace.record_friction(report).unwrap()
+        report
     };
-    let mut target = None;
-    for i in 1..REPORTS {
-        let row = seed(SPACE, i);
-        if i == REPORTS / 2 { target = Some(row.id); }
-    }
-    let target = target.unwrap();
-    let mut foreign = None;
-    for i in 0..200 {
-        foreign = Some(seed(OTHER_SPACE, i));
-    }
-    let foreign = foreign.unwrap();
-    for i in 0..CHATS {
-        workspace.create_chat(&format!("large-chat-{i}"), Some(SPACE), None, None, None).unwrap();
-    }
+    let (target, foreign) = workspace.mutate_registry_for_test(|doc| {
+        let mut target = None;
+        for i in 1..REPORTS {
+            let row = doc.record_friction(report(SPACE, i)).unwrap();
+            if i == REPORTS / 2 { target = Some(row.id); }
+        }
+        let mut foreign = None;
+        for i in 0..200 {
+            foreign = Some(doc.record_friction(report(OTHER_SPACE, i)).unwrap());
+        }
+        for i in 1..CHATS {
+            let mut chat = chat_template.clone();
+            chat.id = format!("large-chat-{i}");
+            doc.upsert_chat(&chat).unwrap();
+        }
+        (target.unwrap(), foreign.unwrap())
+    });
     workspace.create_chat_with_parent("large-child", Some(SPACE), None, None, None, Some(CHAT.into())).unwrap();
     let timed = |args: Value| {
         let rig = &rig;
@@ -8258,7 +8266,8 @@ async fn dismiss_friction_is_cheap_on_a_large_registry() {
         "DISMISS-COST reports={REPORTS} chats={CHATS} dismiss={dismiss_took:?} batches={dismiss_batches} repeat={repeat_took:?} repeat_batches={repeat_batches} unknown={unknown_took:?} foreign={foreign_took:?}"
     );
 
-    assert!(foreign_result.unwrap_err().contains("another Space"));
+    let foreign_error = foreign_result.unwrap_err();
+    assert!(foreign_error.contains("not found") && !foreign_error.contains("another Space"), "{foreign_error}");
     assert!(unknown_result.unwrap_err().contains("not found"));
     let dismissed = dismissed.unwrap();
     assert_eq!(dismissed["report"]["id"], target);
@@ -8274,6 +8283,50 @@ async fn dismiss_friction_is_cheap_on_a_large_registry() {
     assert_eq!(rows[0]["dismissalReason"], "Fixed in v0.3.x");
     // Timings are printed above for profiling only: a wall-clock budget flakes under a loaded
     // full-workspace run, so the batch counts are the regression guard.
+}
+
+/// A retry of a dismissal with the same `idempotencyKey` (its reply was
+/// lost) gets the first call's success back and writes nothing; another key
+/// is still refused as a repeat.
+#[tokio::test(flavor = "multi_thread")]
+async fn dismiss_friction_replays_its_idempotency_key() {
+    let rig = rig().await;
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "dismiss-replay", SPACE, &rig.core.device_id);
+    let token = lease.token();
+    rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":"replay-child", "spaceId":SPACE, "deviceId":rig.core.device_id, "parentChatId":CHAT})).await.unwrap();
+    let report = tool(&rig, token, "report_friction", json!({"kind":"bug","summary":"replay test","whatHappened":"failed"})).await.unwrap();
+    let id = report["report"]["id"].as_str().unwrap();
+    let first = tool(&rig, token, "dismiss_friction", json!({"id":id, "reason":"Fixed", "idempotencyKey":"dismiss-1"})).await.unwrap();
+    assert_eq!(first["report"]["status"], "dismissed");
+    let batches = rig.core.workspace.registry_batches_written();
+    let again = tool(&rig, token, "dismiss_friction", json!({"id":id, "reason":"Fixed", "idempotencyKey":"dismiss-1"})).await.unwrap();
+    assert_eq!(again["report"]["status"], "dismissed");
+    assert_eq!(again["dismissalReason"], "Fixed");
+    assert_eq!(rig.core.workspace.registry_batches_written(), batches, "a replay writes nothing");
+    let other = tool(&rig, token, "dismiss_friction", json!({"id":id, "reason":"Fixed", "idempotencyKey":"dismiss-2"})).await.unwrap_err();
+    assert!(other.contains("already dismissed"), "{other}");
+}
+
+/// Two dismissals of one report racing (different keys): one write, one
+/// "already dismissed".
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_dismissals_write_once() {
+    let rig = rig().await;
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "dismiss-race", SPACE, &rig.core.device_id);
+    let token = lease.token();
+    rig.client.call(methods::MUTATE, json!({"op":"createChat", "chatId":"race-child", "spaceId":SPACE, "deviceId":rig.core.device_id, "parentChatId":CHAT})).await.unwrap();
+    let report = tool(&rig, token, "report_friction", json!({"kind":"bug","summary":"race test","whatHappened":"failed"})).await.unwrap();
+    let id = report["report"]["id"].as_str().unwrap();
+    let batches = rig.core.workspace.registry_batches_written();
+    let (a, b) = tokio::join!(
+        tool(&rig, token, "dismiss_friction", json!({"id":id, "reason":"First", "idempotencyKey":"race-a"})),
+        tool(&rig, token, "dismiss_friction", json!({"id":id, "reason":"Second", "idempotencyKey":"race-b"})),
+    );
+    let (won, lost): (Vec<_>, Vec<_>) = [a, b].into_iter().partition(Result::is_ok);
+    assert_eq!((won.len(), lost.len()), (1, 1), "exactly one dismissal wins");
+    let refusal = lost.into_iter().next().unwrap().unwrap_err();
+    assert!(refusal.contains("already dismissed"), "{refusal}");
+    assert_eq!(rig.core.workspace.registry_batches_written() - batches, 1, "one write between them");
 }
 
 #[tokio::test(flavor = "multi_thread")]

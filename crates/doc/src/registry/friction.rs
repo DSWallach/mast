@@ -3,6 +3,9 @@ use super::*;
 use mast_proto::{FrictionOccurrence, FrictionReport, FrictionStatus, derive_id};
 
 pub const KIND_FRICTION_REPORTS: &str = "frictionReports";
+/// Row field naming the operation that dismissed a report, so a retry of
+/// that call replays instead of being refused as a repeat.
+pub const DISMISSAL_OPERATION_FIELD: &str = "dismissalOperationId";
 
 /// Fingerprint independent of the originating chat and Space.
 pub fn friction_fingerprint(report: &FrictionReport) -> String {
@@ -149,14 +152,22 @@ impl RegistryDoc {
     }
 
     /// Dismiss one report by id with its reason: one row read and one
-    /// single-op batch (status, cleared promotion, reason). Refuses a report
-    /// of another Space and one that is already dismissed without writing.
-    pub fn dismiss_friction(&mut self, space_id: &str, id: &str, reason: &str) -> Result<FrictionReport, DocError> {
+    /// single-op batch (status, cleared promotion, reason, operation id).
+    /// Refuses a report of another Space, one that does not decode and one
+    /// that is already dismissed without writing; a repeat of the dismissing
+    /// `operation_id` returns the dismissed report instead.
+    pub fn dismiss_friction(&mut self, space_id: &str, id: &str, reason: &str, operation_id: &str) -> Result<FrictionReport, DocError> {
         let row = self
             .overlay_row(KIND_FRICTION_REPORTS, id)
             .filter(|row| row_space_id(row) == Some(space_id))
             .ok_or_else(|| DocError::Schema("friction report not found".into()))?;
+        // Validate before writing: a row that does not decode would take the
+        // dismissal and then fail to read back.
+        let current = decode(&row).ok_or_else(|| DocError::Schema("friction report could not be read".into()))?;
         if row.fields.get("status").and_then(Value::as_str) == Some("dismissed") {
+            if row.fields.get(DISMISSAL_OPERATION_FIELD).and_then(Value::as_str) == Some(operation_id) {
+                return Ok(current);
+            }
             return Err(DocError::Schema("friction report is already dismissed".into()));
         }
         let mut fields = BTreeMap::new();
@@ -164,6 +175,7 @@ impl RegistryDoc {
         fields.insert("promotedItemId".into(), Value::Null);
         fields.insert("promotedAt".into(), Value::Null);
         fields.insert("dismissalReason".into(), Value::String(reason.into()));
+        fields.insert(DISMISSAL_OPERATION_FIELD.into(), Value::String(operation_id.into()));
         self.observe_row(KIND_FRICTION_REPORTS, id);
         let op = RowOp {
             kind: KIND_FRICTION_REPORTS.into(),
@@ -438,6 +450,33 @@ mod tests {
         let restored = RegistryDoc::from_bytes(&doc.to_bytes().unwrap(), "device").unwrap();
         assert_eq!(restored.friction_reports("space"), vec![second]);
     }
+    /// A row that no longer decodes is refused before the dismissal is
+    /// written; a repeat of the dismissing operation replays, another is
+    /// refused.
+    #[test]
+    fn dismiss_validates_before_writing_and_replays_its_operation() {
+        let mut doc = RegistryDoc::new("device");
+        let broken = doc.record_friction(report("space", "chat", "Broken", 1)).unwrap();
+        let mut fields = BTreeMap::new();
+        fields.insert("kind".to_owned(), Value::String("not-a-kind".into()));
+        let hlc = doc.next_hlc();
+        doc.write_ops(vec![RowOp { kind: KIND_FRICTION_REPORTS.into(), id: broken.id.clone(), op: OpKind::Update, set: Some(fields), hlc, clocks: None }]).unwrap();
+        let error = doc.dismiss_friction("space", &broken.id, "Fixed", "op-1").unwrap_err();
+        assert!(error.to_string().contains("could not be read"), "{error}");
+        let row = doc.overlay_row(KIND_FRICTION_REPORTS, &broken.id).unwrap();
+        assert_eq!(row.fields.get("status").and_then(Value::as_str), Some("open"), "nothing was written");
+        assert!(!row.fields.contains_key(DISMISSAL_OPERATION_FIELD));
+
+        let good = doc.record_friction(report("space", "chat", "Good", 2)).unwrap();
+        assert!(doc.dismiss_friction("other", &good.id, "Fixed", "op-1").unwrap_err().to_string().contains("not found"));
+        let first = doc.dismiss_friction("space", &good.id, "Fixed", "op-1").unwrap();
+        assert_eq!(first.status, FrictionStatus::Dismissed);
+        let clocks = doc.overlay_row(KIND_FRICTION_REPORTS, &good.id).unwrap().clocks;
+        assert_eq!(doc.dismiss_friction("space", &good.id, "Fixed", "op-1").unwrap(), first);
+        assert_eq!(doc.overlay_row(KIND_FRICTION_REPORTS, &good.id).unwrap().clocks, clocks, "a replay writes nothing");
+        assert!(doc.dismiss_friction("space", &good.id, "Again", "op-2").unwrap_err().to_string().contains("already dismissed"));
+    }
+
     #[test]
     fn friction_history_keeps_the_latest_fifty_occurrences() {
         let mut doc = RegistryDoc::new("device");

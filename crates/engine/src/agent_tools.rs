@@ -2833,21 +2833,19 @@ impl AgentToolsService {
         if id.is_empty() || reason.is_empty() || reason.chars().count() > 1000 {
             return Err(AgentToolError::invalid("id and reason (at most 1000 characters) are required"));
         }
-        // Cheap refusals first, from single rows and stored fields: another
-        // Space's id, an unknown id and a repeat dismissal never reach the
-        // chat and outline reads below. Each call used to decode every chat,
-        // build the whole outline and decode every report twice, once under
-        // the registry write lock.
+        // Cheap refusals first, from single rows and stored fields: an
+        // unknown id and a repeat dismissal never reach the chat and outline
+        // reads below. Each call used to decode every chat, build the whole
+        // outline and decode every report twice, once under the registry
+        // write lock. Only this Space's ids resolve, so another Space's id is
+        // "not found" like any unknown one and its existence does not leak.
         const KIND: &str = mast_doc::registry::friction::KIND_FRICTION_REPORTS;
-        let space_of = |row: &mast_doc::RegistryRow| row.fields.get("provenance").and_then(|value| value.get("spaceId")).and_then(Value::as_str).map(str::to_owned);
-        if self.workspace.registry_row(KIND, id).filter(|row| !row.deleted).and_then(|row| space_of(&row))
-            .is_some_and(|space_id| space_id != context.grant.space_id) {
-            return Err(WorkOutlineError::unauthorized("Reports from another Space cannot be dismissed").into());
-        }
+        let operation_id = context.operation_id(arguments)?;
         let ids = self.workspace.friction_report_ids(&context.grant.space_id);
         let id = resolve_id(id, ids.iter().map(String::as_str), "friction report")?;
         let row = self.workspace.registry_row(KIND, &id).ok_or_else(|| AgentToolError::invalid("friction report not found"))?;
-        if row.fields.get("status").and_then(Value::as_str) == Some("dismissed") {
+        let replay = row.fields.get(mast_doc::registry::friction::DISMISSAL_OPERATION_FIELD).and_then(Value::as_str) == Some(operation_id.as_str());
+        if row.fields.get("status").and_then(Value::as_str) == Some("dismissed") && !replay {
             let previous = row.fields.get("dismissalReason").and_then(Value::as_str).unwrap_or("none recorded");
             return Err(AgentToolError::invalid(format!("friction report {id} is already dismissed (reason: {previous})")));
         }
@@ -2866,7 +2864,9 @@ impl AgentToolsService {
         if !orchestrator {
             return Err(WorkOutlineError::unauthorized("Only orchestrator or admin chats may dismiss friction").into());
         }
-        let report = self.workspace.dismiss_friction(&context.grant.space_id, &id, reason).map_err(|error| AgentToolError::invalid(error.to_string()))?;
+        let report = self.workspace.dismiss_friction(&context.grant.space_id, &id, reason, &operation_id).map_err(|error| AgentToolError::invalid(error.to_string()))?;
+        // A replay answers with the first call's reason.
+        let reason = replay.then(|| row.fields.get("dismissalReason").and_then(Value::as_str)).flatten().unwrap_or(reason);
         Ok(json!({"report": report, "dismissalReason": reason}))
     }
 

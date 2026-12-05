@@ -857,7 +857,7 @@ pub(super) fn friction_catalog() -> Vec<ToolDef> {
         ToolDef {
             name: agent_tool_names::DISMISS_FRICTION,
             description: "Dismiss a Space friction report with a reason, for orchestrator and admin chats.",
-            input_schema: json!({"type":"object", "properties": {"id":{"type":"string"}, "reason":{"type":"string","maxLength":1000}}, "required":["id","reason"]}),
+            input_schema: json!({"type":"object", "properties": {"id":{"type":"string"}, "reason":{"type":"string","maxLength":1000}, "idempotencyKey": turn_idempotency_key_schema()}, "required":["id","reason"]}),
         },
         ToolDef {
             name: "build_enqueue",

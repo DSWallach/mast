@@ -1051,6 +1051,14 @@ impl WorkspaceHost {
         f(&lock(&self.inner.reg))
     }
 
+    /// Test seam: run `f` as one registry mutation, so a test can seed
+    /// thousands of rows with one change notification instead of one each.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn mutate_registry_for_test<R>(&self, f: impl FnOnce(&mut RegistryDoc) -> R) -> R {
+        self.mutate(f)
+    }
+
     /// A Space's directive ledger resolved at `now_ms`.
     pub fn directive_views(
         &self,
@@ -2471,8 +2479,8 @@ impl WorkspaceHost {
 
     /// Dismiss report `id` of `space_id`: one row lookup and one single-op
     /// batch under the registry lock (no scan of the Space's reports).
-    pub fn dismiss_friction(&self, space_id: &str, id: &str, reason: &str) -> Result<mast_proto::FrictionReport, EngineError> {
-        Ok(self.mutate(|doc| doc.dismiss_friction(space_id, id, reason))?)
+    pub fn dismiss_friction(&self, space_id: &str, id: &str, reason: &str, operation_id: &str) -> Result<mast_proto::FrictionReport, EngineError> {
+        Ok(self.mutate(|doc| doc.dismiss_friction(space_id, id, reason, operation_id))?)
     }
 
     /// Ids of a Space's live friction reports, without decoding them.
@@ -2662,6 +2670,7 @@ impl WorkspaceHost {
 
     /// The earlier trigger that watched the whole chats kind generation
     /// (every message preview moved it); only the load bench compares it.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn artifact_question_generation_by_chat_kind(&self) -> u64 {
         self.read(|doc| doc.kinds_generation(&[
@@ -2674,6 +2683,7 @@ impl WorkspaceHost {
     }
 
     /// Test seam: re-home a chat into another Space (the Space-repair write).
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn set_chat_space_for_test(&self, chat_id: &str, space_id: &str) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_space(chat_id, space_id))?)

@@ -405,7 +405,7 @@ impl ExternalRuns {
         let Ok(gathered) = tokio::task::spawn_blocking(move || this.gather(now)).await else {
             return;
         };
-        if crate::artifact_questions::BENCH_DIAGNOSTICS.load(std::sync::atomic::Ordering::Relaxed) {
+        if crate::artifact_questions::bench_diagnostics() {
             eprintln!("artifact-sync-bench listener=external_runs elapsed_ms={}", started.elapsed().as_millis());
         }
         *lock(&self.inner.meta) = gathered.meta;

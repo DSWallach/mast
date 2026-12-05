@@ -433,7 +433,7 @@ impl WorkQueueDispatcher {
                     else {
                         continue;
                     };
-                    if crate::artifact_questions::BENCH_DIAGNOSTICS.load(std::sync::atomic::Ordering::Relaxed) {
+                    if crate::artifact_questions::bench_diagnostics() {
                         eprintln!("artifact-sync-bench listener=work_queue elapsed_ms={}", started.elapsed().as_millis());
                     }
                     markers.insert(space.id.clone(), marker);

@@ -45,20 +45,45 @@ pub const SAFETY_SWEEP: Duration = Duration::from_secs(300);
 /// tests all call `reconcile`, and two concurrent passes would both create a
 /// request for the same question.
 static PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Test and bench hooks. They exist only in test builds (the `test-hooks`
+// feature, which this crate's own tests enable), never in a release binary.
 /// Enable pass diagnostics for the ignored load benchmark.
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub static BENCH_DIAGNOSTICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub static BENCH_BROAD_TRIGGER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Bench only: trigger on the whole chats kind generation (the ae0fd4a69 trigger).
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub static BENCH_CHAT_KIND_TRIGGER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub static BENCH_PASS_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub static BENCH_PAUSE_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub static BENCH_PASS_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the bench diagnostics hook is on (always off in release builds).
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn bench_diagnostics() -> bool {
+    BENCH_DIAGNOSTICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(not(any(test, feature = "test-hooks")))]
+pub(crate) const fn bench_diagnostics() -> bool {
+    false
+}
+#[cfg(any(test, feature = "test-hooks"))]
+fn bench_broad_trigger() -> bool {
+    BENCH_BROAD_TRIGGER.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(not(any(test, feature = "test-hooks")))]
+const fn bench_broad_trigger() -> bool {
+    false
+}
 const KEY_PREFIX: &str = "artq:";
 /// Dedupe key of a Required Action about an options artifact's choice
 /// (`artopt:<artifactId>`); an agent raises it, a pick resolves it.
@@ -175,7 +200,7 @@ impl ArtifactQuestionSync {
         let ws = self.artifacts.workspace().clone();
         let mut changes = ws.watch_changes();
         tokio::spawn(async move {
-            let diagnose = BENCH_DIAGNOSTICS.load(std::sync::atomic::Ordering::Relaxed)
+            let diagnose = bench_diagnostics()
                 || std::env::var_os("MAST_ARTIFACT_SYNC_BENCH").is_some();
             let mut previous_kinds: Vec<(&'static str, u64)> = Vec::new();
             let mut sweep = tokio::time::interval(SAFETY_SWEEP);
@@ -185,19 +210,24 @@ impl ArtifactQuestionSync {
             loop {
                 // Read before the pass: our own writes move the marker, so one
                 // more pass runs (writing nothing) and the marker then settles.
-                let generation = if BENCH_BROAD_TRIGGER.load(std::sync::atomic::Ordering::Relaxed) {
+                #[cfg(any(test, feature = "test-hooks"))]
+                let generation = if bench_broad_trigger() {
                     (ws.work_outline_kinds_generation(), 0)
                 } else if BENCH_CHAT_KIND_TRIGGER.load(std::sync::atomic::Ordering::Relaxed) {
                     (ws.artifact_question_generation_by_chat_kind(), 0)
                 } else {
                     ws.artifact_question_generation()
                 };
+                #[cfg(not(any(test, feature = "test-hooks")))]
+                let generation = ws.artifact_question_generation();
                 if seen != Some(generation) {
+                    #[cfg(any(test, feature = "test-hooks"))]
                     if diagnose { BENCH_PASS_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
                     let started = std::time::Instant::now();
                     let kinds = if diagnose { ws.outline_kind_generations() } else { Vec::new() };
                     let changed: Vec<_> = kinds.iter().filter(|entry| !previous_kinds.contains(*entry)).map(|entry| entry.0).collect();
                     seen = Some(generation);
+                    #[cfg(any(test, feature = "test-hooks"))]
                     if BENCH_PAUSE_PASS.load(std::sync::atomic::Ordering::Acquire) {
                         BENCH_PASS_PAUSED.store(true, std::sync::atomic::Ordering::Release);
                         while BENCH_PAUSE_PASS.load(std::sync::atomic::Ordering::Acquire) {
@@ -565,7 +595,7 @@ impl ArtifactQuestionSync {
     }
 
     fn question_requests(&self, space: &str) -> Vec<UserActionRequestView> {
-        if BENCH_BROAD_TRIGGER.load(std::sync::atomic::Ordering::Relaxed) {
+        if bench_broad_trigger() {
             self.outline.snapshot(space).user_action_requests
         } else {
             self.artifacts.workspace().artifact_question_requests(space)

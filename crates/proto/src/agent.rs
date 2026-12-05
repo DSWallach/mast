@@ -1764,6 +1764,7 @@ pub mod agent_tools {
         tools::DIRECTIVE_RECORD_COPY,
         tools::LIVING_DOC_REGISTER,
         tools::SWAP_WORKER,
+        tools::DISMISS_FRICTION,
         "create_chat",
         "send_message",
     ];
@@ -2312,7 +2313,7 @@ pub mod agent_tools {
         ToolUsage {
             tool: tools::DISMISS_FRICTION,
             required: &[p("id", "friction report id"), p("reason", "reason for dismissal")],
-            optional: &[],
+            optional: &[p("idempotencyKey", "repeat it to replay the first dismissal")],
             example: r#"{"id":"report-id","reason":"Fixed in branch example"}"#,
         },
         ToolUsage {
