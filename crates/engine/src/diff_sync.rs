@@ -4468,9 +4468,29 @@ mod shared_watcher_tests {
         assert!(!fully_watched);
     }
 
+    #[cfg(target_os = "linux")]
+    fn native_counts() -> (usize, usize, usize) {
+        let threads = std::fs::read_dir("/proc/self/task").unwrap().flatten()
+            .filter(|entry| std::fs::read_to_string(entry.path().join("comm"))
+                .is_ok_and(|name| name.starts_with("notify-rs"))).count();
+        let mut instances = 0;
+        let mut watches = 0;
+        for fd in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+            if std::fs::read_link(fd.path()).is_ok_and(|path| path == Path::new("anon_inode:inotify")) {
+                instances += 1;
+                if let Ok(info) = std::fs::read_to_string(Path::new("/proc/self/fdinfo").join(fd.file_name())) {
+                    watches += info.lines().filter(|line| line.starts_with("inotify wd:")).count();
+                }
+            }
+        }
+        (threads, instances, watches)
+    }
+
     #[test]
     fn subscriptions_scale_and_release_paths() {
         for count in [1, 10, 200] {
+            #[cfg(target_os = "linux")]
+            let before = native_counts();
             let temp = tempfile::tempdir().unwrap();
             let common = temp.path().join("common");
             std::fs::create_dir_all(common.join("refs")).unwrap();
@@ -4487,6 +4507,14 @@ mod shared_watcher_tests {
                 let (mut added, covered) = build_watchers(&identity, &kicker);
                 assert!(covered);
                 subscriptions.push(added.pop().unwrap());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let after = native_counts();
+                let delta = (after.0.saturating_sub(before.0), after.1.saturating_sub(before.1), after.2.saturating_sub(before.2));
+                eprintln!("worktrees={count} notify_threads={} inotify_instances={} watches={}", delta.0, delta.1, delta.2);
+                assert_eq!(delta.0, 1);
+                assert_eq!(delta.1, 1);
             }
             let shared = subscriptions[0].shared.clone();
             assert!(subscriptions.iter().all(|s| Arc::ptr_eq(&shared, &s.shared)));

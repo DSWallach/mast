@@ -1,0 +1,1 @@
+Share one native watcher per repository across linked worktrees instead of creating one per worktree. When inotify limits are near, diff refresh falls back to polling. At 1, 10 and 200 linked worktrees the watcher uses one thread and one inotify instance per repository; registered paths scale as 4, 22 and 402 respectively.
