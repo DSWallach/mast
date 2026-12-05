@@ -1263,7 +1263,10 @@ impl ToolCatalogProfile {
                 tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions.";
             }
             agent_tool_names::ARTIFACT_READ => {
-                tool.description = "Read one artifact of your Space by artifactId: metadata and paged text (offset=nextOffset while truncated). metadataOnly skips content.";
+                tool.description = "Read an artifact of your Space by artifactId: metadata and paged text (offset=nextOffset). metadataOnly skips content.";
+            }
+            agent_tool_names::QUOTA_STATUS => {
+                tool.description = "Cached account quota windows and your chat's token totals. Managers, Leads and Coordinators get the full view; others get usage with an opaque accountRef.";
             }
             agent_tool_names::BRIEFING_READ => {
                 tool.description = "Scheduled-task briefings, needYou count; kind=manager-status|edition. task: one; index:true: run times.";

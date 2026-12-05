@@ -747,6 +747,11 @@ impl Tools {
         if matches!(name, "peer_push_branch" | "peer_fetch_branch") && self.mast.has_token() && !self.mast.is_peer() {
             return Err(format!("{name} needs `peer`: the saved name of the paired device"));
         }
+        // `mast_manage` is listed only for the personal assistant (C11), so
+        // other chats are refused here before the call reaches the engine.
+        if name == mast_proto::mast_management::TOOL && !self.catalog_identity().await.map_err(|e| e.to_string())?.personal_assistant {
+            return Err("tool is not available to this role".into());
+        }
         // `AgentToolCall` authenticates the token itself: one round trip.
         if is_engine_agent_tool(name) {
             return self

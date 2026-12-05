@@ -4223,7 +4223,9 @@ async fn artifact_read_pages_kept_revisions_within_the_callers_space() {
     assert_eq!(current["currentRevision"], 2);
     assert_eq!(current["revision"], 2);
     assert_eq!(current["revisions"].as_array().unwrap().len(), 2);
-    assert_eq!(current["revisions"][0]["note"], "first");
+    let note = |n: u64| current["revisions"].as_array().unwrap().iter().find(|r| r["revision"] == n).unwrap()["note"].clone();
+    assert_eq!(note(1), "first");
+    assert_eq!(note(2), "second");
     assert_eq!(current["contentAvailable"], true);
     assert_eq!(current["content"], second);
     assert_eq!(current["truncated"], false);
