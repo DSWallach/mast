@@ -28,6 +28,28 @@ pub enum JournalError {
     Json(#[from] serde_json::Error),
 }
 
+/// One question a run showed the user and had not had answered. Written when
+/// the question is shown, removed when it is answered or settled, and kept
+/// through an engine restart so boot recovery can show it again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApprovalRecord {
+    pub request_id: String,
+    /// Epoch milliseconds when the question was shown.
+    pub asked_at_ms: i64,
+    pub questions: Vec<mast_proto::UserInputQuestion>,
+    /// Set once the user answers a question boot recovery showed again,
+    /// while other restored questions of the same chat are still open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Vec<mast_proto::UserInputAnswer>>,
+    /// Boot recovery showed it again: the run that asked it is gone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restored: bool,
+    /// The harness whose run asked, for the approval history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<mast_proto::HarnessId>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JournalLine {
     pub seq: u64,
@@ -430,6 +452,100 @@ impl RunJournal {
         Ok(marked)
     }
 
+    fn pending_approvals_path(&self, chat_id: &str) -> PathBuf {
+        self.dir.join(format!("{}.approvals", sanitize_id(chat_id)))
+    }
+
+    /// The questions a chat's run left waiting for an answer, oldest first.
+    /// The doc closes a question when its turn ends, so only this record
+    /// shows that one was still open when the engine stopped.
+    pub fn pending_approvals(&self, chat_id: &str) -> Vec<PendingApprovalRecord> {
+        std::fs::read(self.pending_approvals_path(chat_id))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Change a chat's open-question record in one locked, atomic write. An
+    /// empty record removes the file.
+    pub fn update_pending_approvals<T>(
+        &self,
+        chat_id: &str,
+        update: impl FnOnce(&mut Vec<PendingApprovalRecord>) -> T,
+    ) -> T {
+        let _guard = self
+            .instruction_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut records = self.pending_approvals(chat_id);
+        let before = records.clone();
+        let out = update(&mut records);
+        if records == before {
+            return out;
+        }
+        let path = self.pending_approvals_path(chat_id);
+        let written = if records.is_empty() {
+            match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+                _ => Ok(()),
+            }
+        } else {
+            (|| -> Result<(), JournalError> {
+                let tmp = path.with_extension(format!("approvals.{}.tmp", std::process::id()));
+                {
+                    let mut file = File::create(&tmp)?;
+                    file.write_all(&serde_json::to_vec(&records)?)?;
+                    file.sync_all()?;
+                }
+                std::fs::rename(&tmp, &path).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                })?;
+                Ok(())
+            })()
+        };
+        if let Err(error) = written {
+            tracing::warn!(chat = %chat_id, %error, "open-question record write failed");
+        }
+        out
+    }
+
+    /// Remember a question the user has been shown and not yet answered.
+    pub fn note_pending_approval(&self, chat_id: &str, record: PendingApprovalRecord) {
+        self.update_pending_approvals(chat_id, |records| {
+            records.retain(|existing| existing.request_id != record.request_id);
+            records.push(record);
+        });
+    }
+
+    /// Forget one answered or settled question.
+    pub fn forget_pending_approval(&self, chat_id: &str, request_id: &str) -> Option<PendingApprovalRecord> {
+        self.update_pending_approvals(chat_id, |records| {
+            let index = records.iter().position(|record| record.request_id == request_id)?;
+            Some(records.remove(index))
+        })
+    }
+
+    pub fn clear_pending_approvals(&self, chat_id: &str) {
+        self.update_pending_approvals(chat_id, std::mem::take);
+    }
+
+    /// Chats with an open-question record, so boot recovery can reach a chat
+    /// whose journal and restart marker were already settled.
+    pub fn pending_approval_sessions(&self) -> Result<Vec<String>, JournalError> {
+        let mut chats = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("approvals") {
+                continue;
+            }
+            if let Some(chat_id) = path.file_stem().and_then(|s| s.to_str()) {
+                chats.push(chat_id.to_string());
+            }
+        }
+        chats.sort();
+        Ok(chats)
+    }
+
     /// Record that boot recovery found `chat_id`'s turn interrupted and what
     /// it did about it (see [`InterruptedOutcome`]). Replaces any earlier entry.
     pub fn note_interrupted(&self, chat_id: &str, outcome: InterruptedOutcome, at_ms: i64) {
@@ -759,6 +875,7 @@ impl RunJournal {
             self.model_checked_path(chat_id),
             self.graceful_restart_path(chat_id),
             self.instructions_path(chat_id),
+            self.pending_approvals_path(chat_id),
         ] {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
@@ -973,6 +1090,55 @@ mod tests {
             event: AgentEvent::TextDelta { text: text.into() },
         })
         .unwrap()
+    }
+
+    fn open_approval(request_id: &str) -> PendingApprovalRecord {
+        PendingApprovalRecord {
+            request_id: request_id.into(),
+            asked_at_ms: 1_000,
+            questions: Vec::new(),
+            answers: None,
+            restored: false,
+            harness: Some(mast_proto::HarnessId::Mock),
+        }
+    }
+
+    #[test]
+    fn open_approvals_round_trip_and_are_purged_with_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::open(dir.path()).unwrap();
+        assert!(journal.pending_approvals("chat").is_empty());
+        journal.note_pending_approval("chat", open_approval("req-1"));
+        journal.note_pending_approval("chat", open_approval("req-2"));
+        let mut again = open_approval("req-1");
+        again.restored = true;
+        journal.note_pending_approval("chat", again.clone());
+        let records = journal.pending_approvals("chat");
+        assert_eq!(records.len(), 2, "a repeat note replaces the record");
+        assert!(records.contains(&again));
+        // A fresh handle reads the same file.
+        let reopened = RunJournal::open(dir.path()).unwrap();
+        assert_eq!(reopened.pending_approvals("chat").len(), 2);
+        assert_eq!(reopened.pending_approval_sessions().unwrap(), vec!["chat".to_string()]);
+
+        assert_eq!(journal.forget_pending_approval("chat", "req-2").map(|r| r.request_id), Some("req-2".into()));
+        assert_eq!(journal.forget_pending_approval("chat", "req-2"), None);
+        journal.purge("chat").unwrap();
+        assert!(journal.pending_approvals("chat").is_empty());
+        assert!(journal.pending_approval_sessions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_last_forgotten_approval_removes_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::open(dir.path()).unwrap();
+        journal.note_pending_approval("chat", open_approval("req-1"));
+        assert!(journal.pending_approvals_path("chat").exists());
+        journal.forget_pending_approval("chat", "req-1");
+        assert!(!journal.pending_approvals_path("chat").exists());
+        journal.note_pending_approval("chat", open_approval("req-1"));
+        journal.clear_pending_approvals("chat");
+        assert!(!journal.pending_approvals_path("chat").exists());
     }
 
     #[test]

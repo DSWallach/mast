@@ -961,6 +961,18 @@ impl SessionDoc {
     /// question whose run already died — no fold owns the entry anymore.
     /// Returns `false` when no such part exists.
     pub fn resolve_input(&self, request_id: &str) -> Result<bool, DocError> {
+        self.set_input_resolved(request_id, true)
+    }
+
+    /// Show a closed input part as open again. Boot recovery uses it for a
+    /// question the user never answered: the turn that asked it ended when
+    /// the engine stopped, which closed the part. Returns `false` when no
+    /// such part exists.
+    pub fn reopen_input(&self, request_id: &str) -> Result<bool, DocError> {
+        self.set_input_resolved(request_id, false)
+    }
+
+    fn set_input_resolved(&self, request_id: &str, resolved: bool) -> Result<bool, DocError> {
         let messages = self.doc.get_list("messages");
         for i in 0..messages.len() {
             let Some(loro::ValueOrContainer::Container(loro::Container::Map(entry))) =
@@ -988,7 +1000,7 @@ impl SessionDoc {
                     Some(loro::ValueOrContainer::Value(LoroValue::String(s))) if s.as_str() == request_id
                 );
                 if is_input && id_matches {
-                    part.insert("resolved", true)?;
+                    part.insert("resolved", resolved)?;
                     self.doc.commit();
                     return Ok(true);
                 }
@@ -1986,6 +1998,37 @@ mod tests {
         let entries = doc.read_entries().unwrap();
         assert!(matches!(
             &entries[0].parts[0],
+            MessagePart::Input { resolved: true, .. }
+        ));
+    }
+
+    #[test]
+    fn reopen_input_shows_a_closed_question_again() {
+        let doc = SessionDoc::init("chat-1").unwrap();
+        doc.push_message(&SessionMessageEntry {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            parts: vec![MessagePart::Input {
+                id: "r1".into(),
+                request_id: "r1".into(),
+                questions: vec![],
+                resolved: true,
+            }],
+            created_at: 1,
+            device_id: "dev-a".into(),
+            status: Some(MessageStatus::Aborted),
+            continuation_of: None,
+        })
+        .unwrap();
+        assert!(!doc.reopen_input("nope").unwrap());
+        assert!(doc.reopen_input("r1").unwrap());
+        assert!(matches!(
+            &doc.read_entries().unwrap()[0].parts[0],
+            MessagePart::Input { resolved: false, .. }
+        ));
+        assert!(doc.resolve_input("r1").unwrap());
+        assert!(matches!(
+            &doc.read_entries().unwrap()[0].parts[0],
             MessagePart::Input { resolved: true, .. }
         ));
     }
