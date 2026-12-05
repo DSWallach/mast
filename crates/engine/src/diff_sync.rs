@@ -914,11 +914,7 @@ async fn resolve_chat_targets(inner: &Arc<DiffSyncInner>, chat_id: &str) -> Vec<
     let Some(targets) = lock(&inner.diff_targets).clone() else {
         return Vec::new();
     };
-    let Some(row) = targets
-        .rows()
-        .into_iter()
-        .find(|row| row.chat_id == chat_id)
-    else {
+    let Some(row) = targets.row(chat_id) else {
         return Vec::new();
     };
     resolve_row_targets(inner, &row, &mut HashMap::new(), false).await
