@@ -644,6 +644,25 @@ impl RegistryDoc {
         hasher.finish()
     }
 
+    /// Fingerprint of the chat fields artifact question sync reads: which
+    /// chats exist, their Space and whether they are archived. Message
+    /// previews, seen markers, titles and heartbeats leave it unchanged.
+    pub fn artifact_question_chat_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut chats: Vec<(String, bool, Option<String>)> = Vec::new();
+        self.visit_rows(KIND_CHATS, |row| {
+            chats.push((
+                row.id.clone(),
+                row.fields.get("archived").and_then(Value::as_bool).unwrap_or(false),
+                row.fields.get("spaceId").and_then(Value::as_str).map(str::to_owned),
+            ));
+        });
+        chats.sort();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        chats.hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Change marker of the outline kinds alone (work items, Required Actions,
     /// planning artifacts; no chat or session churn).
     pub fn work_outline_kinds_generation(&self) -> u64 {
