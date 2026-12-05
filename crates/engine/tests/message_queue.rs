@@ -3009,3 +3009,29 @@ async fn a_cancel_racing_a_fold_resolves_once_and_an_empty_fold_delivers_the_not
     let _ = harness.finish.send(());
     core.shutdown().await;
 }
+
+/// A fresh harness session clears the chat's context usage before the run
+/// shows as in flight, so a usage report written once the turn is in flight
+/// belongs to the new run and is kept. On the current-thread runtime the
+/// spawned driver has not run when `dispatch` returns, so this is
+/// deterministic: a clear left in the driver wipes the report every time.
+#[tokio::test]
+async fn usage_reported_once_a_fresh_turn_is_in_flight_survives_the_driver_start() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    let handle = core.doc_host.open(CHAT).unwrap();
+    // Usage left by an earlier harness session.
+    handle.doc().update_context_usage(Some(5), Some(100)).unwrap();
+    let request: RunRequest = serde_json::from_value(serde_json::json!({
+        "prompt": "fresh turn", "model": null, "reasoning": null, "cwd": "/tmp",
+        "sandbox": "workspace-write", "resume": null
+    })).unwrap();
+    core.sessions.dispatch(CHAT, HarnessId::Mock, request, Some("fresh-turn-message".into())).await.unwrap();
+    assert!(core.sessions.turn_in_flight(CHAT));
+    assert_eq!(handle.doc().context_usage(), None, "the fresh session starts with no usage");
+    // No await between the dispatch and this write.
+    handle.doc().update_context_usage(Some(92), Some(100)).unwrap();
+    wait_for(|| prompts.lock().unwrap().len() == 1, "the fresh turn").await;
+    assert_eq!(handle.doc().context_usage().and_then(|usage| usage.tokens), Some(92));
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}

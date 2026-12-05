@@ -123,6 +123,7 @@ async fn boot(root: &std::path::Path, gated: bool, first_boot: bool) -> Rig {
 /// `turn_gate` keeps the per-turn provider admission, which reads the offline
 /// quota fixture; the launch-time check stays off either way.
 async fn boot_with(root: &std::path::Path, gated: bool, first_boot: bool, turn_gate: bool) -> Rig {
+    crate::test_log();
     let (repo, data) = (root.join("repo"), root.join("data"));
     let runs: Runs = Arc::default();
     let gate = Arc::new(Notify::new());
@@ -582,6 +583,9 @@ async fn a_dispatch_reservation_holds_the_swap_start_until_its_turn_has_run() {
     let (queued, swapped) = (run_position(&rig, "queued during the race"), run_position(&rig, "was swapped to this chat"));
     assert!(queued.is_some_and(|queued| queued < swapped.unwrap()), "{queued:?} {swapped:?}");
     assert_eq!(swapped_runs(&rig).len(), 1);
+    // The source already took the row, so the swap's queue forward leaves it alone.
+    let copies = rig.runs.lock().unwrap().iter().filter(|(_, _, prompt)| prompt.contains("queued during the race")).count();
+    assert_eq!(copies, 1, "a row the source drain claimed is not forwarded as well");
     assert_eq!(replayed_swap(&rig, args).await["successorChatId"], rig.core.workspace.handed_off_to(&chat).unwrap().as_str());
 }
 
@@ -604,9 +608,119 @@ async fn a_queued_message_and_a_swap_racing_for_the_turn_boundary_never_both_sta
     }
     settle().await;
     assert_eq!(swapped_runs(&rig).len(), 1);
-    let (queued, swapped) = (run_position(&rig, "queued at the boundary"), run_position(&rig, "was swapped to this chat").unwrap());
-    assert!(queued.is_none_or(|queued| queued < swapped), "the source never starts a turn after the swap started: {queued:?} {swapped}");
+    // A queued row the swap forwarded runs on the successor afterwards; only a
+    // run on the source harness counts as the source starting a turn.
+    let queued = rig.runs.lock().unwrap().iter()
+        .position(|(harness, _, prompt)| *harness == HarnessId::ClaudeCode && prompt.contains("queued at the boundary"));
+    let swapped = run_position(&rig, "was swapped to this chat").unwrap();
+    assert!(queued.is_none_or(|queued| queued < swapped), "the source never starts a turn after the swap started: {queued:?} {swapped}; runs {:?}",
+        rig.runs.lock().unwrap().iter().map(|(h, _, p)| (*h, p.chars().take(60).collect::<String>())).collect::<Vec<_>>());
     assert_eq!(replayed_swap(&rig, args).await["successorChatId"], rig.core.workspace.handed_off_to(&chat).unwrap().as_str());
+}
+
+/// Holds a swap of `chat` at its durable start (where the source can no longer
+/// start a turn) until the returned flag is cleared.
+fn hold_swap_at_start(rig: &Rig, chat: &str) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
+    let (reached, hold) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+    let (seen, held, source) = (reached.clone(), hold.clone(), chat.to_owned());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if event != "worker_swap_started" || chat != source.as_str() { return false; }
+        seen.store(true, Relaxed);
+        held.load(Relaxed)
+    })));
+    (reached, hold)
+}
+
+fn runs_with(rig: &Rig, harness: HarnessId, needle: &str) -> usize {
+    rig.runs.lock().unwrap().iter().filter(|(ran, _, prompt)| *ran == harness && prompt.contains(needle)).count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_queued_on_a_worker_during_its_swap_follows_the_work_to_the_successor() {
+    let (rig, _tmp) = host(false).await;
+    let chat = worker(&rig, MANAGED_ITEM_OP, "launch-forward", Some("manager"), HarnessId::ClaudeCode).await;
+    until("the source turn", || rig.runs.lock().unwrap().len() == 1).await;
+    settle().await;
+    let (reached, hold) = hold_swap_at_start(&rig, &chat);
+    let args = json!({"chat": chat, "harness": "codex", "idempotencyKey": "forward"});
+    assert_eq!(swap(&rig, args.clone()).await.unwrap()["status"], "scheduled");
+    until("the durable start", || reached.load(Relaxed)).await;
+
+    // Started: the source's drain keeps both rows queued until the swap is terminal.
+    let queued = rig.core.doc_host.queue_message(&chat, "queued during the swap", Vec::new()).unwrap();
+    rig.core.doc_host.hold_message(&chat, "held-during-swap", "Held note during the swap", "manager").await.unwrap();
+    let source_doc = rig.core.doc_host.open(&chat).unwrap();
+    rig.core.doc_host.drain_queue(&source_doc).await;
+    let ids: Vec<String> = source_doc.doc().read_queue().unwrap().into_iter().map(|row| row.id).collect();
+    assert!(ids.contains(&queued) && ids.contains(&"held-during-swap".to_owned()), "{ids:?}");
+
+    hold.store(false, Relaxed);
+    let successor = replayed_swap(&rig, args).await["successorChatId"].as_str().unwrap().to_owned();
+    until("the forwarded row's run", || runs_with(&rig, HarnessId::Codex, "queued during the swap") > 0).await;
+    settle().await;
+    assert_eq!(runs_with(&rig, HarnessId::Codex, "queued during the swap"), 1, "forwarded once");
+    assert_eq!(runs_with(&rig, HarnessId::ClaudeCode, "queued during the swap"), 0, "the swapped-out worker never runs it");
+    let (forwarded, swapped) = (run_position(&rig, "queued during the swap").unwrap(), run_position(&rig, "was swapped to this chat").unwrap());
+    assert!(swapped < forwarded, "behind the successor's first turn");
+    assert!(source_doc.doc().read_queue().unwrap().is_empty(), "nothing is left on the swapped-out worker");
+
+    // The held note moved still held: it started no turn of its own and the
+    // source never saw it. It waits on the successor, or rode along its next turn.
+    assert_eq!(runs_with(&rig, HarnessId::ClaudeCode, "Held note during the swap"), 0);
+    let alone = rig.runs.lock().unwrap().iter()
+        .filter(|(_, _, prompt)| prompt.contains("Held note during the swap") && !prompt.contains("queued during the swap"))
+        .count();
+    assert_eq!(alone, 0, "a held note starts no turn");
+    let successor_doc = rig.core.doc_host.open(&successor).unwrap();
+    let still_held = successor_doc.doc().read_queue().unwrap().into_iter().find(|row| row.id == "held-during-swap");
+    match still_held {
+        Some(row) => assert!(matches!(row.delivery_gate, Some(mast_doc::QueueDeliveryGate::HeldUntilWork { .. }))),
+        None => assert!(successor_doc.doc().read_entries().unwrap().iter().any(|entry| entry.id == "held-during-swap"),
+            "the held note reached the successor"),
+    }
+
+    // A later send to the swapped-out worker goes to its successor too.
+    rig.core.doc_host.queue_message_from(&chat, Some("sent-after-swap"), "sent after the swap", Vec::new(), false, None,
+        mast_proto::TurnOrigin::User).await.unwrap();
+    until("the redirected send", || runs_with(&rig, HarnessId::Codex, "sent after the swap") > 0).await;
+    assert_eq!(runs_with(&rig, HarnessId::ClaudeCode, "sent after the swap"), 0);
+    let steer = mast_doc::SessionCommandPayload::Steer { prompt: "steer the old worker".into(), message_id: None };
+    let refused = rig.core.doc_host.queue_user_command(&chat, None, steer, Vec::new(), None).await.unwrap_err();
+    assert!(refused.to_string().contains(&format!("This worker was replaced by chat {successor}")), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_swap_leaves_the_queue_on_the_worker_and_runs_it_there() {
+    let (rig, _tmp) = host(false).await;
+    let chat = worker(&rig, MANAGED_ITEM_OP, "launch-failed", Some("manager"), HarnessId::ClaudeCode).await;
+    until("the source turn", || rig.runs.lock().unwrap().len() == 1).await;
+    settle().await;
+    let (reached, hold) = hold_swap_at_start(&rig, &chat);
+    let args = json!({"chat": chat, "harness": "codex", "idempotencyKey": "failed"});
+    assert_eq!(swap(&rig, args.clone()).await.unwrap()["status"], "scheduled");
+    until("the durable start", || reached.load(Relaxed)).await;
+    rig.core.doc_host.queue_message(&chat, "queued before a failed swap", Vec::new()).unwrap();
+
+    // The worker loses eligibility after the start: the swap fails before any successor exists.
+    rig.core.workspace.set_chat_archived(&chat, true).unwrap();
+    hold.store(false, Relaxed);
+    let mut failed = None;
+    for _ in 0..300 {
+        if let Err(error) = swap(&rig, args.clone()).await { failed = Some(error); break; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(failed.is_some(), "the swap failed");
+    assert_eq!(children_of_manager(&rig), vec![chat.clone()], "no successor");
+    // The failed swap drains the worker's queue itself, and that may revive the
+    // archived worker for its row; if not, it runs once the worker is back.
+    rig.core.workspace.set_chat_archived(&chat, false).unwrap();
+    let source_doc = rig.core.doc_host.open(&chat).unwrap();
+    rig.core.doc_host.drain_queue(&source_doc).await;
+    until("the row on the worker", || runs_with(&rig, HarnessId::ClaudeCode, "queued before a failed swap") > 0).await;
+    settle().await;
+    assert_eq!(runs_with(&rig, HarnessId::ClaudeCode, "queued before a failed swap"), 1);
+    assert_eq!(runs_with(&rig, HarnessId::Codex, "queued before a failed swap"), 0);
+    assert!(swapped_runs(&rig).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

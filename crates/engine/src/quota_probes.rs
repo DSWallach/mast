@@ -1339,6 +1339,13 @@ impl crate::credit_fallback::Headroom for QuotaView {
 
 impl crate::worker_swap::DrainQuota for QuotaView {
     fn used_and_cap(&self, harness: HarnessId) -> Option<(Option<f64>, Option<f64>)> {
+        // Pinned work never fails over (it freezes until its provider has
+        // room), so under that policy the hard-cap drain has no cap to act on.
+        let pinned = lock(&self.0.0.broker).as_ref()
+            .is_some_and(|(_, broker)| broker.config().policy == mast_proto::ProviderQuotaPolicy::PinnedFreeze);
+        if pinned {
+            return None;
+        }
         self.reading(harness, None)
             .map(|(used, cap)| (used, Some(cap)))
     }
