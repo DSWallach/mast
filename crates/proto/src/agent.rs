@@ -562,13 +562,33 @@ pub enum PermissionRequest {
     /// file-system permission requests. Decided by `Read(...)`, `Edit(...)`
     /// and `Write(...)` rules.
     File {
+        /// The strongest access over all paths, for prompts and summaries.
         access: FileAccess,
         paths: Vec<String>,
-        /// The harness found every path inside the run's workspace roots.
-        /// `false` when unknown; the engine then checks the paths itself.
-        #[serde(default, rename = "insideWorkspace")]
-        inside_workspace: bool,
+        /// Each path's own access, in the order of `paths`, when they differ
+        /// (a profile that reads some paths and writes others). Empty means
+        /// every path has `access`. Rules are checked per path with its own
+        /// access, so a `Read(...)` deny still applies to a path that is only
+        /// read next to one that is written. Whether a path is inside the
+        /// workspace is decided by the engine from canonical paths.
+        #[serde(default, rename = "pathAccess", skip_serializing_if = "Vec::is_empty")]
+        path_access: Vec<FileAccess>,
     },
+}
+
+impl PermissionRequest {
+    /// A file request's paths, each with its own access. `None` for other
+    /// kinds, or when `path_access` doesn't name one access per path.
+    pub fn file_entries(&self) -> Option<Vec<(&str, FileAccess)>> {
+        let Self::File { access, paths, path_access } = self else {
+            return None;
+        };
+        if path_access.is_empty() {
+            return Some(paths.iter().map(|p| (p.as_str(), *access)).collect());
+        }
+        (path_access.len() == paths.len())
+            .then(|| paths.iter().map(String::as_str).zip(path_access.iter().copied()).collect())
+    }
 }
 
 /// What a [`PermissionRequest::File`] does to its paths, weakest first (the

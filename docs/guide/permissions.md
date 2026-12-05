@@ -80,9 +80,14 @@ Claude: `//abs/path/**` is absolute, `~/dir/**` is under your home, and any
 other path is relative to the chat's working directory (`*.md` matches at any
 depth). A bare `Read`, `Edit` or `Write` covers every path. `Read` covers
 reads, `Edit` covers edits, writes and deletes, and `Write` covers writes.
-Every path in a request needs a rule. Reads inside the chat's workspace are a
+Every path in a request needs a rule for what the request does to that path:
+when a Codex request reads one path and writes another, the read path needs a
+`Read` rule and the written path an `Edit` or `Write` rule, and a deny for
+either path refuses the whole request. Reads inside the chat's workspace are a
 [default](#masts-default-rules); writes outside it always ask unless a rule
-allows them.
+allows them. For that default Mast resolves symlinks and `..` first, so a link
+inside the workspace that points outside it asks, and so does a path Mast
+can't resolve (a dangling link, or `..` after a directory that doesn't exist).
 
 Other rules with arguments, such as `WebFetch(domain:…)`, aren't checked by
 Mast. The settings page lists them. If one is a deny or ask rule, every
@@ -221,6 +226,8 @@ neither does a compound that could never be allowed (see
 [Compound commands](#compound-commands)). A file request suggests a rule for
 its directory, such as `Edit(//home/me/project/src/**)`, but never for `/`
 or your home directory. To allow something wider or narrower, edit the file.
+Mast checks the rule you save in the directory the request was decided in, so
+a relative rule such as `Write(notes/**)` is accepted when it covers the request.
 Remove rules from **Settings → Agents → Permission rules** or from the file.
 
 ## Read-only chats
@@ -233,7 +240,8 @@ the read-only git commands and the other read-only defaults, joined with `|`, `&
 redirect that writes a file, `git fetch` (the repository's config chooses
 the programs a fetch runs: the remote's upload-pack, credential helper,
 askpass and hooks) and `cargo metadata` (the repository's cargo config and
-toolchain file choose the rustc it runs), is refused with a message naming the command and the
+toolchain file choose the rustc it runs) and the network-backed defaults `gh`
+and `aws` (they run outside the provider's sandbox), is refused with a message naming the command and the
 read-only sandbox, whatever the approval mode. This applies to Claude's Bash,
 Codex's command approvals and `run_command`. A deny rule still wins for
 Claude and `run_command`, and a Claude chat in Rules mode still asks about a
@@ -251,7 +259,7 @@ cluster such as `git grep -nO'cmd'`.
 | Agent | What Rules mode checks |
 |---|---|
 | Claude | Every tool call Claude's own settings don't already allow: commands, MCP tools, other tools. Claude's own allow list still applies inside Claude. |
-| Codex | MCP tool calls, commands that ask to leave the sandbox (network access, for example), file changes and file permission requests, which Mast checks against `Read`/`Edit`/`Write` rules (a new file is a write, a change an edit, a move writes both paths, a removal a delete). Commands inside the workspace sandbox run without asking, as in Ask mode. |
+| Codex | MCP tool calls, commands that ask to leave the sandbox (network access, for example), file changes and file permission requests, which Mast checks against `Read`/`Edit`/`Write` rules (a new file is a write, a change an edit, a move deletes its source and writes its target, a removal a delete). Commands inside the workspace sandbox run without asking, as in Ask mode. |
 | ACP agents | Commands sent with their full text in `rawInput.command`, and MCP tools named in Gemini CLI's `_meta["gemini-cli"].mcp`. Mast answers with the agent's allow-once option, so no grant is stored in the agent; if the agent offers no allow-once option, the request is cancelled. Mast also stops choosing the agent's no-prompt mode. |
 | OpenCode | Shell commands (OpenCode 1.x, which sends the full command), and MCP tools with an exact `mcp__server__tool` rule. OpenCode 2.x shell requests always ask, because they don't include the full command. |
 | Cursor | Not supported: Cursor doesn't send permission requests to Mast. |

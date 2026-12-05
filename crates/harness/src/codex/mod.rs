@@ -2145,7 +2145,7 @@ async fn handle_server_request(
     let mut question = approval_question(method, params, &paths, from_subagent);
     if question.permission.is_none() {
         let cwd = params.get("cwd").and_then(Value::as_str).or(ctx.cwd);
-        question.permission = file_permission(method, params, changes, cwd, ctx.cwd);
+        question.permission = file_permission(method, params, changes, cwd);
     }
     let client = client.clone();
     let request_input = Arc::clone(request_input);
@@ -2309,8 +2309,8 @@ struct FileChange {
 }
 
 /// The paths of a `fileChange` item's `changes` (empty when absent): `add`
-/// writes a new file, `update` edits one (a move writes both the old and the
-/// new path), `delete` deletes; an unknown kind counts as a write.
+/// writes a new file, `update` edits one (a move deletes the old path and
+/// writes the new one), `delete` deletes; an unknown kind counts as a write.
 fn file_changes(changes: Option<&Value>) -> Vec<FileChange> {
     use mast_proto::FileAccess;
     let mut out = Vec::new();
@@ -2329,7 +2329,7 @@ fn file_changes(changes: Option<&Value>) -> Vec<FileChange> {
             .filter(|p| !p.is_empty());
         let access = match (kind_name, moved_to) {
             ("update", None) => FileAccess::Edit,
-            ("delete", _) => FileAccess::Delete,
+            ("delete", _) | ("update", Some(_)) => FileAccess::Delete,
             _ => FileAccess::Write,
         };
         out.push(FileChange { path: path.to_owned(), access });
@@ -2367,17 +2367,18 @@ fn absolute_path(path: &str, cwd: Option<&str>) -> Option<std::path::PathBuf> {
 
 /// The structured permission a file approval carries, so Mast rules and
 /// suggestions treat it like Claude's Read/Edit/Write: a `fileChange`'s
-/// strongest access over its paths, or a permissions request that only asks
-/// for plain filesystem paths (`write` when any path is written). Paths are
-/// made absolute against `cwd`; `insideWorkspace` holds when every path sits
-/// under the run's `workspace` directory. `None` when nothing is structured
-/// (no paths, a glob or special path, a deny entry, network access).
+/// paths, or a permissions request that only asks for plain filesystem
+/// paths, each path with its own access (a profile that reads one path and
+/// writes another is checked per path, so a `Read` deny still applies).
+/// Paths are made absolute against `cwd`; the engine decides from canonical
+/// paths whether they sit in the workspace. `None` when nothing is
+/// structured (no paths, a glob or special path, a deny entry, network
+/// access).
 fn file_permission(
     method: &str,
     params: &Value,
     item_changes: &[FileChange],
     cwd: Option<&str>,
-    workspace: Option<&str>,
 ) -> Option<mast_proto::PermissionRequest> {
     use mast_proto::FileAccess;
     let entries: Vec<(String, FileAccess)> = if method.contains("fileChange") {
@@ -2390,18 +2391,20 @@ fn file_permission(
         return None;
     };
     let access = entries.iter().map(|(_, access)| *access).max()?;
-    let mut paths: Vec<String> = Vec::new();
-    for (path, _) in &entries {
-        let path = absolute_path(path, cwd)?.to_string_lossy().into_owned();
-        if !paths.contains(&path) {
-            paths.push(path);
+    let mut resolved: Vec<(String, FileAccess)> = Vec::new();
+    for (path, path_access) in &entries {
+        let entry = (absolute_path(path, cwd)?.to_string_lossy().into_owned(), *path_access);
+        if !resolved.contains(&entry) {
+            resolved.push(entry);
         }
     }
-    let root = workspace.and_then(|w| absolute_path(w, None));
-    let inside_workspace = root.is_some_and(|root| {
-        paths.iter().all(|p| std::path::Path::new(p).starts_with(&root))
-    });
-    Some(mast_proto::PermissionRequest::File { access, paths, inside_workspace })
+    let path_access = if resolved.iter().all(|(_, a)| *a == access) {
+        Vec::new()
+    } else {
+        resolved.iter().map(|(_, a)| *a).collect()
+    };
+    let paths = resolved.into_iter().map(|(p, _)| p).collect();
+    Some(mast_proto::PermissionRequest::File { access, paths, path_access })
 }
 
 /// The plain paths an `item/permissions/requestApproval` profile asks for:
@@ -3037,7 +3040,8 @@ mod tests {
         let entries = file_changes(Some(&changes));
         assert_eq!(entries[0], FileChange { path: "src/a.rs".into(), access: FileAccess::Edit });
         assert_eq!(entries[1].access, FileAccess::Write);
-        // Moves write both paths; deletes delete; an unknown kind writes.
+        // A move deletes its source and writes its target; deletes delete;
+        // an unknown kind writes.
         let moved = file_changes(Some(&json!([
             {"path": "/w/a", "kind": {"type": "update", "move_path": "/w/b"}},
             {"path": "/w/c", "kind": {"type": "delete"}},
@@ -3046,39 +3050,39 @@ mod tests {
         let access: Vec<_> = moved.iter().map(|c| (c.path.as_str(), c.access)).collect();
         assert_eq!(
             access,
-            [("/w/a", FileAccess::Write), ("/w/b", FileAccess::Write), ("/w/c", FileAccess::Delete), ("/w/d", FileAccess::Write)],
+            [("/w/a", FileAccess::Delete), ("/w/b", FileAccess::Write), ("/w/c", FileAccess::Delete), ("/w/d", FileAccess::Write)],
         );
 
-        // The strongest access wins; relative paths resolve against the
-        // request cwd; inside the workspace only when every path is.
+        // Each path keeps its own access (the strongest heads the request);
+        // relative paths resolve against the request cwd.
         let item = file_changes(Some(&changes));
-        let permission = file_permission("item/fileChange/requestApproval", &json!({"itemId": "f1"}), &item, Some("/w"), Some("/w"));
+        let permission = file_permission("item/fileChange/requestApproval", &json!({"itemId": "f1"}), &item, Some("/w"));
         assert_eq!(
             permission,
             Some(PermissionRequest::File {
                 access: FileAccess::Write,
                 paths: vec!["/w/src/a.rs".into(), "/w/new.rs".into()],
-                inside_workspace: true,
+                path_access: vec![FileAccess::Edit, FileAccess::Write],
             }),
         );
         let edit_only = [FileChange { path: "../other/x.rs".into(), access: FileAccess::Edit }];
         assert_eq!(
-            file_permission("item/fileChange/requestApproval", &json!({}), &edit_only, Some("/w/sub"), Some("/w/sub")),
+            file_permission("item/fileChange/requestApproval", &json!({}), &edit_only, Some("/w/sub")),
             Some(PermissionRequest::File {
                 access: FileAccess::Edit,
                 paths: vec!["/w/other/x.rs".into()],
-                inside_workspace: false,
+                path_access: vec![],
             }),
         );
         // Inline changes (older builds) win over the item's; a relative path
         // with no cwd, or no paths at all, has no structured permission.
         let inline = json!({"changes": [{"path": "/w/z", "kind": {"type": "delete"}}]});
         assert!(matches!(
-            file_permission("item/fileChange/requestApproval", &inline, &item, None, Some("/w")),
+            file_permission("item/fileChange/requestApproval", &inline, &item, None),
             Some(PermissionRequest::File { access: FileAccess::Delete, .. }),
         ));
-        assert_eq!(file_permission("item/fileChange/requestApproval", &json!({}), &item, None, None), None);
-        assert_eq!(file_permission("item/fileChange/requestApproval", &json!({}), &[], Some("/w"), None), None);
+        assert_eq!(file_permission("item/fileChange/requestApproval", &json!({}), &item, None), None);
+        assert_eq!(file_permission("item/fileChange/requestApproval", &json!({}), &[], Some("/w")), None);
         assert_eq!(absolute_path("/a/../..", None), None);
         assert_eq!(absolute_path("./x/./y", Some("/w")), Some("/w/x/y".into()));
     }
@@ -3092,7 +3096,6 @@ mod tests {
                 &json!({"permissions": permissions}),
                 &[],
                 Some("/w"),
-                Some("/w"),
             )
         };
         assert_eq!(
@@ -3100,7 +3103,7 @@ mod tests {
             Some(PermissionRequest::File {
                 access: FileAccess::Read,
                 paths: vec!["/w/docs".into(), "/etc/hosts".into()],
-                inside_workspace: false,
+                path_access: vec![],
             }),
         );
         assert_eq!(
@@ -3111,7 +3114,17 @@ mod tests {
             Some(PermissionRequest::File {
                 access: FileAccess::Write,
                 paths: vec!["/w/a".into(), "/w/b".into()],
-                inside_workspace: true,
+                path_access: vec![FileAccess::Read, FileAccess::Write],
+            }),
+        );
+        // The same path read and written keeps both entries, so a Read rule
+        // and a Write rule are each checked.
+        assert_eq!(
+            ask(json!({"fileSystem": {"read": ["/w/a"], "write": ["/w/a"]}})),
+            Some(PermissionRequest::File {
+                access: FileAccess::Write,
+                paths: vec!["/w/a".into(), "/w/a".into()],
+                path_access: vec![FileAccess::Read, FileAccess::Write],
             }),
         );
         // Network, globs, special paths and deny entries stay unstructured.

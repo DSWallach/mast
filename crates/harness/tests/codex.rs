@@ -773,7 +773,7 @@ async fn file_change_approval_lists_paths_from_the_item_and_carries_reason() {
         Some(mast_proto::PermissionRequest::File {
             access: mast_proto::FileAccess::Edit,
             paths: vec!["/tmp/a.rs".into()],
-            inside_workspace: false,
+            path_access: vec![],
         }),
     );
 }

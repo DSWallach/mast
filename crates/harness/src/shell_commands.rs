@@ -660,8 +660,15 @@ fn git_subcommand(args: &[String]) -> Option<&str> {
     None
 }
 
+/// Programs among the Rules defaults that send requests over the network.
+/// Rules mode may allow their reads, but a read-only run inspects only local
+/// state: `run_command` starts commands outside the provider's sandbox, so
+/// nothing else would keep them off the network.
+const NETWORK_PROGRAMS: &[&str] = &["gh", "aws"];
+
 /// What a read-only sandbox lets a shell command do: every segment must be in
-/// the read-only class ([`default_command_rule`]) or a bare
+/// the local part of the read-only class ([`default_command_rule`] without
+/// [`NETWORK_PROGRAMS`]) or a bare
 /// `env`/`printenv` listing, with only formatting
 /// variables set in front. Git commands also need `git_safe` (the
 /// repository's config runs no programs, see [`git_config_runs_programs`])
@@ -702,6 +709,9 @@ pub fn read_only_check(command: &Value, git_safe: &mut dyn FnMut() -> bool) -> R
         }
         let program = argv[0].as_str();
         let args = &argv[1..];
+        if NETWORK_PROGRAMS.contains(&program) {
+            return Err(read_only_refusal(&shown, "it reaches the network"));
+        }
         let allowed = default_command_rule(&argv).is_some()
             || plain_read_only_rule(program, args).is_some()
             // `git fetch` is left out: the remote's upload-pack, transport,
@@ -1161,7 +1171,27 @@ mod tests {
             assert!(read_only_check(&Value::String(command.into()), &mut || true).is_err(), "{command}");
         }
         for command in ["aws ec2 describe-instances --region us-east-1 --output json", "aws iam get-user --user-name u"] {
-            assert!(read_only_check(&Value::String(command.into()), &mut || true).is_ok(), "{command}");
+            assert!(default_command_rule(&argv(command)).is_some(), "{command}");
+        }
+    }
+
+    #[test]
+    fn read_only_runs_refuse_network_backed_defaults() {
+        // Rules mode allows these reads, but they go over the network.
+        for command in [
+            "aws ec2 describe-instances --region us-east-1",
+            "gh run list",
+            "gh run view 123",
+            "git status && gh run list",
+            "ls | aws iam get-user --user-name u",
+        ] {
+            let message = read_only_check(&Value::String(command.into()), &mut || true).unwrap_err();
+            assert!(message.contains("reaches the network"), "{command}: {message}");
+        }
+        assert!(default_command_rule(&argv("gh run list")).is_some());
+        // Local inspection still runs.
+        for command in ["git status", "ls -la | wc -l", "ps aux | grep cargo", "jq . a.json"] {
+            assert_eq!(read_only_check(&Value::String(command.into()), &mut || true), Ok(()), "{command}");
         }
     }
 }

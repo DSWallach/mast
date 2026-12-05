@@ -175,6 +175,9 @@ impl RuntimeConfig {
 
 struct RunHandle {
     run_id: String,
+    /// The directory the run's approvals were decided in (`None` when its
+    /// commands' cwd isn't known), so Always allow checks a rule there too.
+    rules_cwd: Option<std::path::PathBuf>,
     quota_account: Option<crate::quota_broker::ProbeAccount>,
     steerable: bool,
     runtime_config: RuntimeConfig,
@@ -2244,6 +2247,12 @@ impl SessionsEngine {
                     quota_account: None,
                     steerable: quota_start.is_none() && harness.supports_steering(),
                     runtime_config: RuntimeConfig::from_request(harness_id, &request),
+                    rules_cwd: run_knows_command_cwd(
+                        harness_id,
+                        &request,
+                        std::env::var_os(mast_harness::claude::BASH_CWD_ENV).as_deref(),
+                    )
+                    .then(|| std::path::PathBuf::from(&request.cwd)),
                     approval_tx,
                     approval_requests,
                     steer_tx,
@@ -2686,8 +2695,8 @@ impl SessionsEngine {
         let _fence = lock(&transition);
         let target = lock(&self.inner.runs)
             .get(chat_id)
-            .map(|h| (h.pending_inputs.clone(), h.engine_tx.clone(), h.runtime_config.harness_id));
-        let Some((pending, engine_tx, harness_id)) = target else {
+            .map(|h| (h.pending_inputs.clone(), h.engine_tx.clone(), h.runtime_config.harness_id, h.rules_cwd.clone()));
+        let Some((pending, engine_tx, harness_id, run_cwd)) = target else {
             return Ok(false);
         };
         let mut always_allowed = Vec::new();
@@ -2712,10 +2721,17 @@ impl SessionsEngine {
             // request pending and returns the error to the user.
             for answer in answers.iter_mut().filter(|_| resolution != InputResolution::LiveOnly) {
                 let Some(rule) = answer.labels.first().and_then(|l| l.strip_prefix(mast_proto::ALWAYS_ALLOW_PREFIX)).map(str::to_owned) else { continue };
-                let Some(permission) = questions.iter().find(|q| q.id == answer.question_id).and_then(|q| q.permission.as_ref()) else {
+                let Some((question, permission)) = questions
+                    .iter()
+                    .find(|q| q.id == answer.question_id)
+                    .and_then(|q| Some((q, q.permission.as_ref()?)))
+                else {
                     return Err(EngineError::Other("This request can't be saved as a rule".into()));
                 };
-                if crate::permission_rules::rule_covers(&rule, permission) != Ok(true) {
+                // Check in the cwd the request was decided in, so a relative
+                // file rule resolves as it will when it next applies.
+                let rule_cwd = run_cwd.as_deref().map(|run_cwd| command_rules_cwd(run_cwd, question));
+                if crate::permission_rules::rule_covers(&rule, permission, rule_cwd.as_deref()) != Ok(true) {
                     return Err(EngineError::Other(format!("{rule} doesn't cover this request")));
                 }
                 lock(&self.inner.permission_rules).clone().add_allow(&rule)?;
@@ -7023,7 +7039,7 @@ mod tests {
         let (cancel, _) = watch::channel(false);
         let (engine_tx, _) = mpsc::unbounded_channel();
         lock(&sessions.inner.runs).insert("chat".into(), RunHandle {
-            run_id: "run".into(), quota_account: None, steerable: true,
+            run_id: "run".into(), rules_cwd: None, quota_account: None, steerable: true,
             runtime_config: RuntimeConfig::from_request(HarnessId::Mock, &request()),
             approval_tx: watch::channel(Default::default()).0,
             approval_requests: Arc::default(),
@@ -7064,7 +7080,7 @@ mod tests {
             (vec![question], reply_tx),
         )])));
         lock(&sessions.inner.runs).insert("chat".into(), RunHandle {
-            run_id: "run".into(),
+            run_id: "run".into(), rules_cwd: None,
             quota_account: None,
             steerable: true,
             runtime_config: RuntimeConfig::from_request(HarnessId::Mock, &request()),

@@ -264,14 +264,27 @@ impl RuleSet {
             return RuleDecision::Ask;
         }
         let tool_name;
+        let file_tools: Vec<&str>;
         let tools: &[&str] = match request {
             PermissionRequest::Command { .. } => &["Bash"],
             PermissionRequest::Tool { name } => {
                 tool_name = name.as_str();
                 std::slice::from_ref(&tool_name)
             }
-            PermissionRequest::File { access: FileAccess::Read, .. } => &["Read"],
-            PermissionRequest::File { .. } => &["Edit", "Write"],
+            PermissionRequest::File { .. } => {
+                let Some(entries) = request.file_entries() else {
+                    return RuleDecision::Ask;
+                };
+                let mut names = Vec::new();
+                if entries.iter().any(|(_, access)| *access == FileAccess::Read) {
+                    names.push("Read");
+                }
+                if entries.iter().any(|(_, access)| *access != FileAccess::Read) {
+                    names.extend(["Edit", "Write"]);
+                }
+                file_tools = names;
+                &file_tools
+            }
             _ => &[],
         };
         if tools.iter().any(|t| self.guarded_tools.iter().any(|g| g == t)) {
@@ -296,9 +309,10 @@ impl RuleSet {
         }
         match request {
             PermissionRequest::Command { command } => self.decide_command(command, git_safe),
-            PermissionRequest::File { access, paths, inside_workspace } => {
-                self.decide_file(*access, paths, *inside_workspace, cwd)
-            }
+            PermissionRequest::File { .. } => match request.file_entries() {
+                Some(entries) => self.decide_file(&entries, cwd),
+                None => RuleDecision::Ask,
+            },
             PermissionRequest::McpTool { server, tool } => {
                 let hit = |rules: &[Rule]| {
                     rules
@@ -413,62 +427,59 @@ impl RuleSet {
         RuleDecision::Allow(allowed)
     }
 
-    /// Deny beats ask beats allow; every path needs an allow. Reads inside
-    /// the workspace (the harness says so, or the paths sit in the working
-    /// directory or a worktree of its repository) are a built-in allow.
-    fn decide_file(
-        &self,
-        access: FileAccess,
-        paths: &[String],
-        inside_workspace: bool,
-        cwd: Option<&Path>,
-    ) -> RuleDecision {
-        let Some(resolved) = paths
+    /// Deny beats ask beats allow; every path needs an allow for its own
+    /// access, so a `Read(...)` deny applies to a path that is only read even
+    /// when another path in the same request is written. Reads of paths that
+    /// resolve (symlinks followed) into the working directory or a worktree
+    /// of its repository are a built-in allow; a path that can't be resolved
+    /// asks.
+    fn decide_file(&self, entries: &[(&str, FileAccess)], cwd: Option<&Path>) -> RuleDecision {
+        let Some(resolved) = entries
             .iter()
-            .map(|p| resolve_path(p, cwd))
+            .map(|(p, access)| resolve_path(p, cwd).map(|p| (p, *access)))
             .collect::<Option<Vec<_>>>()
             .filter(|p| !p.is_empty())
         else {
             return RuleDecision::Ask;
         };
-        if resolved.iter().any(|p| touches_rules_file(&p.to_string_lossy())) {
+        if resolved.iter().any(|(p, _)| touches_rules_file(&p.to_string_lossy())) {
             return RuleDecision::Ask;
         }
-        let hit = |rules: &[Rule], path: &Path, unknown: bool| {
+        let hit = |rules: &[Rule], path: &Path, access: FileAccess, unknown: bool| {
             rules
                 .iter()
                 .find(|r| file_rule_matches(&r.pattern, access, path, cwd, unknown))
                 .map(|r| r.text.clone())
         };
-        for path in &resolved {
-            if let Some(rule) = hit(&self.deny, path, true) {
+        for (path, access) in &resolved {
+            if let Some(rule) = hit(&self.deny, path, *access, true) {
                 return RuleDecision::Deny(rule);
             }
         }
-        if resolved.iter().any(|path| hit(&self.ask, path, true).is_some()) {
+        if resolved.iter().any(|(path, access)| hit(&self.ask, path, *access, true).is_some()) {
             return RuleDecision::Ask;
         }
         let mut allowed = Vec::new();
         let mut uncovered = Vec::new();
-        for path in &resolved {
-            match hit(&self.allow, path, false) {
+        for (path, access) in &resolved {
+            match hit(&self.allow, path, *access, false) {
                 Some(rule) => allowed.push(rule),
-                None => uncovered.push(path),
+                None => uncovered.push((path, *access)),
             }
         }
         if !uncovered.is_empty() {
-            let default_read = access == FileAccess::Read
-                && !self.defaults_off
-                && (inside_workspace
-                    || cwd.is_some_and(|cwd| {
-                        let roots = workspace_roots(cwd);
-                        uncovered.iter().all(|p| roots.iter().any(|root| p.starts_with(root)))
-                    }));
+            let default_read = !self.defaults_off
+                && uncovered.iter().all(|(_, access)| *access == FileAccess::Read)
+                && cwd.is_some_and(|cwd| {
+                    let roots = workspace_roots(cwd);
+                    uncovered.iter().all(|(p, _)| roots.iter().any(|root| p.starts_with(root)))
+                });
             if !default_read {
                 return RuleDecision::Ask;
             }
             allowed.push(format!("Read(<workspace>/**){DEFAULT_RULE_MARK}"));
         }
+        allowed.sort();
         allowed.dedup();
         RuleDecision::Allow(allowed)
     }
@@ -585,44 +596,59 @@ fn parse_rule(text: &str) -> Option<Pattern> {
         .then(|| Pattern::Tool(text.to_owned()))
 }
 
-/// An absolute, normalized form of a request path: `..` and `.` removed,
-/// symlinks resolved as far as the path exists. `None` for a relative path
-/// with no working directory.
+/// The canonical form of a request path: symlinks resolved as far as the
+/// path exists and `.`/`..` applied where the operating system would apply
+/// them. `None` (the request asks) for a relative path with no working
+/// directory, a dangling symlink, `..` after a missing part, or a path that
+/// can't be inspected.
 fn resolve_path(path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    use std::path::Component;
     let path = Path::new(path);
     let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {
         cwd?.join(path)
     };
-    let mut clean = PathBuf::new();
+    if !joined.is_absolute() {
+        return None;
+    }
+    // Walk the path one part at a time, resolving symlinks while the path
+    // exists, so `..` steps out of where a symlink really points, as the
+    // operating system does. Past the first missing part, nothing can be a
+    // symlink, so the rest is appended as is (a new file under a symlinked
+    // directory lands where the write would).
+    let mut out = PathBuf::new();
+    let mut exists = true;
     for part in joined.components() {
         match part {
-            std::path::Component::ParentDir => {
-                clean.pop();
+            Component::RootDir | Component::Prefix(_) => out.push(part.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // `missing/..` fails on disk; don't guess where it lands.
+                if !exists || !out.pop() {
+                    return None;
+                }
             }
-            std::path::Component::CurDir => {}
-            other => clean.push(other),
+            Component::Normal(name) => {
+                out.push(name);
+                if exists {
+                    match std::fs::canonicalize(&out) {
+                        Ok(real) => out = real,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            // A dangling symlink: a write follows it somewhere
+                            // this can't see.
+                            if std::fs::symlink_metadata(&out).is_ok() {
+                                return None;
+                            }
+                            exists = false;
+                        }
+                        Err(_) => return None,
+                    }
+                }
+            }
         }
     }
-    // Resolve the longest existing ancestor, so a new file under a symlinked
-    // directory still lands where the write would.
-    let mut existing = clean.as_path();
-    let mut rest = Vec::new();
-    loop {
-        if let Ok(real) = std::fs::canonicalize(existing) {
-            let mut out = real;
-            for part in rest.iter().rev() {
-                out.push(part);
-            }
-            return Some(out);
-        }
-        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
-            return Some(clean);
-        };
-        rest.push(name.to_owned());
-        existing = parent;
-    }
+    Some(out)
 }
 
 /// The working directory, its repository's top level and every worktree of
@@ -793,7 +819,15 @@ pub fn suggest_rule(request: &PermissionRequest) -> Option<String> {
         PermissionRequest::Tool { name } => Some(name.clone()),
         // The joined name can't be split into server and tool safely.
         PermissionRequest::McpToolJoined { .. } => None,
-        PermissionRequest::File { access, paths, .. } => suggest_file_rule(*access, paths),
+        // One rule can't cover a request that reads some paths and changes
+        // others (`Edit` doesn't cover reads), so a mixed one gets none.
+        PermissionRequest::File { access, paths, path_access } => {
+            if path_access.iter().any(|a| *a == FileAccess::Read) && path_access.iter().any(|a| *a != FileAccess::Read) {
+                None
+            } else {
+                suggest_file_rule(*access, paths)
+            }
+        }
         PermissionRequest::Command { command } => {
             let segments = parse_command(command)?;
             let mut words = Vec::new();
@@ -884,8 +918,9 @@ fn suggest_file_rule(access: FileAccess, paths: &[String]) -> Option<String> {
 }
 
 /// Validate a rule typed in the Always allow editor and say whether it covers
-/// the request.
-pub fn rule_covers(rule: &str, request: &PermissionRequest) -> Result<bool, String> {
+/// the request, decided in `cwd` as the original request was (relative path
+/// rules and the git defaults depend on it).
+pub fn rule_covers(rule: &str, request: &PermissionRequest, cwd: Option<&Path>) -> Result<bool, String> {
     if parse_rule(rule).is_none() {
         return Err(
             "Mast can't check this kind of rule. Use Bash(...), Read(//path/**), Edit(//path/**), mcp__server__tool or a tool name."
@@ -902,7 +937,7 @@ pub fn rule_covers(rule: &str, request: &PermissionRequest) -> Result<bool, Stri
         }],
         ..RuleSet::default()
     };
-    let allowed = |set: &RuleSet| matches!(set.decide(request), RuleDecision::Allow(_));
+    let allowed = |set: &RuleSet| matches!(set.decide_in(request, cwd), RuleDecision::Allow(_));
     Ok(allowed(&with_rule) && !allowed(&RuleSet::default()))
 }
 
@@ -1286,15 +1321,15 @@ mod tests {
             mcp("notion", "notion-update-page"),
         ] {
             let rule = suggest_rule(&request).unwrap();
-            assert_eq!(rule_covers(&rule, &request), Ok(true), "{rule}");
+            assert_eq!(rule_covers(&rule, &request, None), Ok(true), "{rule}");
         }
         assert_eq!(
             suggest_rule(&cmd("git log --oneline")).unwrap(),
             "Bash(git log:*)"
         );
         assert_eq!(suggest_rule(&cmd("sudo ls")), None);
-        assert!(rule_covers("WebFetch(domain:x)", &cmd("ls")).is_err());
-        assert_eq!(rule_covers("Edit(x)", &cmd("ls")), Ok(false));
+        assert!(rule_covers("WebFetch(domain:x)", &cmd("ls"), None).is_err());
+        assert_eq!(rule_covers("Edit(x)", &cmd("ls"), None), Ok(false));
     }
 
     #[test]
@@ -1824,10 +1859,10 @@ mod tests {
         let rules = suggest_rules(&request);
         assert_eq!(rules, ["mcp__claude_ai_Notion__notion-fetch", "mcp__claude_ai_Notion"]);
         for rule in &rules {
-            assert_eq!(rule_covers(rule, &request), Ok(true), "{rule}");
+            assert_eq!(rule_covers(rule, &request, None), Ok(true), "{rule}");
         }
         // The server rule covers the same server under another provider's name.
-        assert_eq!(rule_covers("mcp__claude_ai_Notion", &mcp("notion", "notion-create-pages")), Ok(true));
+        assert_eq!(rule_covers("mcp__claude_ai_Notion", &mcp("notion", "notion-create-pages"), None), Ok(true));
         assert_eq!(suggest_rules(&cmd("git log --oneline")), ["Bash(git log:*)"]);
         assert!(suggest_rules(&cmd("python3 x.py")).is_empty());
     }
@@ -1902,7 +1937,7 @@ mod tests {
         ] {
             let request = cmd(script);
             assert_eq!(suggest_rule(&request).as_deref(), Some(rule), "{script}");
-            assert_eq!(rule_covers(rule, &request), Ok(true), "{script}");
+            assert_eq!(rule_covers(rule, &request, None), Ok(true), "{script}");
         }
         for script in [
             // Two different rules would be needed.
@@ -1921,7 +1956,15 @@ mod tests {
         PermissionRequest::File {
             access,
             paths: paths.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
-            inside_workspace: false,
+            path_access: vec![],
+        }
+    }
+
+    fn mixed(entries: &[(&Path, FileAccess)]) -> PermissionRequest {
+        PermissionRequest::File {
+            access: entries.iter().map(|(_, a)| *a).max().unwrap(),
+            paths: entries.iter().map(|(p, _)| p.to_string_lossy().into_owned()).collect(),
+            path_access: entries.iter().map(|(_, a)| *a).collect(),
         }
     }
 
@@ -1980,6 +2023,53 @@ mod tests {
     }
 
     #[test]
+    fn mixed_file_requests_are_decided_per_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("secret")).unwrap();
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        let abs = |rel: &str| format!("/{}", root.join(rel).display());
+        let at = |rel: &str| root.join(rel);
+        // A Read deny on the read path wins even though the strongest access
+        // in the request is Write.
+        let rules = set(&["Edit", "Read"], &[&format!("Read({})", abs("secret/**"))], &[]);
+        let request = mixed(&[(&at("secret/key"), FileAccess::Read), (&at("out/x"), FileAccess::Write)]);
+        assert_eq!(
+            rules.decide_in(&request, Some(&root)),
+            RuleDecision::Deny(format!("Read({})", abs("secret/**")))
+        );
+        // An Edit rule alone doesn't cover the read half; a Read rule alone
+        // doesn't cover the write half.
+        let both = mixed(&[(&at("a"), FileAccess::Read), (&at("out/x"), FileAccess::Write)]);
+        assert_eq!(set(&["Edit"], &[], &[]).decide_in(&both, Some(&root)), RuleDecision::Ask);
+        assert_eq!(set(&["Read"], &[], &[]).decide_in(&both, Some(&root)), RuleDecision::Ask);
+        assert!(matches!(set(&["Read", "Edit"], &[], &[]).decide_in(&both, Some(&root)), RuleDecision::Allow(_)));
+        // The workspace read default covers the read half only.
+        let defaults = with_defaults(&[], &[], &[]);
+        assert_eq!(defaults.decide_in(&both, Some(&root)), RuleDecision::Ask);
+        // A malformed request (lengths differ) fails closed.
+        let broken = PermissionRequest::File {
+            access: FileAccess::Write,
+            paths: vec![at("a").to_string_lossy().into_owned()],
+            path_access: vec![FileAccess::Read, FileAccess::Write],
+        };
+        assert_eq!(set(&["Read", "Edit"], &[], &[]).decide_in(&broken, Some(&root)), RuleDecision::Ask);
+        // No one-click rule for a request that mixes reads and writes.
+        assert_eq!(suggest_rule(&both), None);
+    }
+
+    #[test]
+    fn always_allow_checks_relative_rules_in_the_request_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        let request = file(FileAccess::Write, &[&root.join("notes/today.md")]);
+        assert_eq!(rule_covers("Write(notes/**)", &request, Some(&root)), Ok(true));
+        assert_eq!(rule_covers("Write(notes/**)", &request, None), Ok(false));
+        assert_eq!(rule_covers("Write(other/**)", &request, Some(&root)), Ok(false));
+    }
+
+    #[test]
     fn workspace_reads_are_a_default_and_writes_still_ask() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
@@ -2013,14 +2103,25 @@ mod tests {
             assert_eq!(decide(&file(access, &[&main.join("src/lib.rs")])), RuleDecision::Ask, "{access:?}");
             assert_eq!(decide(&file(access, &[&root.join("elsewhere/x")])), RuleDecision::Ask, "{access:?}");
         }
-        // The harness vouching for its own roots is enough for reads only.
-        let inside = |access| PermissionRequest::File {
-            access,
-            paths: vec![root.join("elsewhere/x").to_string_lossy().into_owned()],
-            inside_workspace: true,
-        };
-        assert!(matches!(decide(&inside(FileAccess::Read)), RuleDecision::Allow(_)));
-        assert_eq!(decide(&inside(FileAccess::Write)), RuleDecision::Ask);
+        // A symlink inside the workspace that points out of it is outside:
+        // the default follows it, so neither the link nor `..` past it reads
+        // the target's surroundings.
+        std::fs::create_dir_all(root.join("elsewhere/dir")).unwrap();
+        std::fs::write(root.join("elsewhere/x"), "secret").unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere/dir"), main.join("escape")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere/x"), main.join("link")).unwrap();
+        assert_eq!(decide(&file(FileAccess::Read, &[&main.join("link")])), RuleDecision::Ask);
+        assert_eq!(decide(&file(FileAccess::Read, &[&main.join("escape/../x")])), RuleDecision::Ask);
+        assert_eq!(decide(&file(FileAccess::Read, &[&main.join("escape/new")])), RuleDecision::Ask);
+        // A dangling symlink, or `..` after a missing directory, can't be
+        // placed: it asks.
+        std::os::unix::fs::symlink(root.join("nowhere/y"), main.join("dangling")).unwrap();
+        assert_eq!(decide(&file(FileAccess::Read, &[&main.join("dangling")])), RuleDecision::Ask);
+        assert_eq!(decide(&file(FileAccess::Read, &[&main.join("missing/../a")])), RuleDecision::Ask);
+        // A link that stays inside is still a workspace read.
+        std::os::unix::fs::symlink(main.join("src"), main.join("inner")).unwrap();
+        std::fs::create_dir_all(main.join("src")).unwrap();
+        assert!(matches!(decide(&file(FileAccess::Read, &[&main.join("inner/lib.rs")])), RuleDecision::Allow(_)));
         // Off with the other defaults, and never without a working directory.
         let off = set(&[], &[], &[]);
         assert_eq!(off.decide_in(&file(FileAccess::Read, &[&main.join("a")]), Some(&main)), RuleDecision::Ask);
@@ -2031,14 +2132,14 @@ mod tests {
     fn file_suggestions_cover_the_directory() {
         let request = file(FileAccess::Edit, &[Path::new("/w/repo/src/a.rs"), Path::new("/w/repo/src/deep/b.rs")]);
         assert_eq!(suggest_rule(&request).as_deref(), Some("Edit(//w/repo/src/**)"));
-        assert_eq!(rule_covers("Edit(//w/repo/src/**)", &request), Ok(true));
+        assert_eq!(rule_covers("Edit(//w/repo/src/**)", &request, None), Ok(true));
         let write = file(FileAccess::Write, &[Path::new("/w/repo/new.md")]);
         assert_eq!(suggest_rule(&write).as_deref(), Some("Edit(//w/repo/**)"));
-        assert_eq!(rule_covers("Edit(//w/repo/**)", &write), Ok(true));
+        assert_eq!(rule_covers("Edit(//w/repo/**)", &write, None), Ok(true));
         let read = file(FileAccess::Read, &[Path::new("/w/other/x.rs")]);
         assert_eq!(suggest_rule(&read).as_deref(), Some("Read(//w/other/**)"));
-        assert_eq!(rule_covers("Read(//w/other/**)", &read), Ok(true));
-        assert_eq!(rule_covers("Read(//w/other/**)", &write), Ok(false));
+        assert_eq!(rule_covers("Read(//w/other/**)", &read, None), Ok(true));
+        assert_eq!(rule_covers("Read(//w/other/**)", &write, None), Ok(false));
         // Never the root, never a relative path, never `..`.
         assert_eq!(suggest_rule(&file(FileAccess::Edit, &[Path::new("/x")])), None);
         assert_eq!(suggest_rule(&file(FileAccess::Edit, &[Path::new("/a/x"), Path::new("/b/y")])), None);
