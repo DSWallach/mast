@@ -195,6 +195,16 @@ not (
 )
 '''
 
+# Wall-clock budgets, one test at a time and with no default filter (the release
+# profile quarantines some of them). Tests enforce their budgets only under this
+# profile (NEXTEST_PROFILE=budget) or with MAST_LATENCY_BUDGETS set; elsewhere they
+# print their times. scripts/run_release_tests.sh runs it in its budget step.
+[profile.budget]
+test-threads = 1
+slow-timeout = { period = "60s", terminate-after = 3 }
+fail-fast = false
+failure-output = "immediate-final"
+
 [profile.quarantine]
 test-threads = 2
 slow-timeout = { period = "60s", terminate-after = 3 }
