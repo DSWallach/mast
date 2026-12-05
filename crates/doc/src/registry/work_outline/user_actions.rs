@@ -1679,6 +1679,15 @@ impl RegistryDoc {
 
     // ── agent policy (contract section 8) ──────────────────────────────────
 
+    /// Whether an assignment row names a work item for `chat_id`, in any
+    /// Space (one row read). `false` ⇒ no Work Outline lists the Chat among
+    /// an item's Chats, so a caller can skip materializing one.
+    pub fn chat_has_item_assignment(&self, chat_id: &str) -> bool {
+        self.overlay_row(KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id)
+            .and_then(|row| row.fields.get("workItemId").and_then(Value::as_str).map(|id| !id.is_empty()))
+            .unwrap_or(false)
+    }
+
     /// The live work item Chat `chat_id` is associated with in `space_id`.
     pub fn chat_assigned_work_item(&self, chat_id: &str, space_id: &str) -> Option<String> {
         let row = self.overlay_row(KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id)?;
