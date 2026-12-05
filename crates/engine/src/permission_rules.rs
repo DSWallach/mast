@@ -144,7 +144,6 @@ pub const DEFAULT_ALLOW_RULES: &[&str] = &[
     "Bash(aws * describe-*)",
     "Bash(aws * get-*)",
     "Bash(sort:*)",
-    "Bash(uniq:*)",
     "Bash(cut:*)",
     "Bash(tr:*)",
     "Bash(nl:*)",
@@ -798,22 +797,30 @@ fn command_text(command: &Value) -> Option<String> {
 
 /// Every Always allow option for a request: the narrow suggestion first and,
 /// for an MCP tool, the whole server (`mcp__notion`) as well.
-pub fn suggest_rules(request: &PermissionRequest) -> Vec<String> {
-    let mut rules: Vec<String> = suggest_rule(request).into_iter().collect();
+/// Suggestions are made against `rules`, the effective rules, in `cwd`, the
+/// directory the request was decided in, as [`rule_covers`] later checks them.
+pub fn suggest_rules(request: &PermissionRequest, rules: &RuleSet, cwd: Option<&Path>) -> Vec<String> {
+    let mut suggestions: Vec<String> = suggest_rule_in(request, rules, cwd).into_iter().collect();
     if let PermissionRequest::McpTool { server, .. } = request
         && !server.contains("__")
     {
-        rules.push(format!("mcp__{server}"));
+        suggestions.push(format!("mcp__{server}"));
     }
-    rules
+    suggestions
+}
+
+/// [`suggest_rule_in`] with no rules of the user's and no working directory.
+#[cfg(test)]
+fn suggest_rule(request: &PermissionRequest) -> Option<String> {
+    suggest_rule_in(request, &RuleSet::default(), None)
 }
 
 /// Suggest an allow rule for Always allow. Commands get the program plus its
 /// first subcommand word; MCP tools get the exact tool; file requests get
 /// their directory. A compound command gets the one rule its segments still
-/// need beyond the read-only defaults, when that is a single rule and no
-/// segment is one a compound never runs.
-pub fn suggest_rule(request: &PermissionRequest) -> Option<String> {
+/// need beyond the user's `rules` and the read-only defaults in `cwd`, when
+/// one rule is enough and no segment is one a compound never runs.
+pub fn suggest_rule_in(request: &PermissionRequest, rules: &RuleSet, cwd: Option<&Path>) -> Option<String> {
     match request {
         PermissionRequest::McpTool { server, tool } => Some(format!("mcp__{server}__{tool}")),
         PermissionRequest::Tool { name } => Some(name.clone()),
@@ -844,23 +851,26 @@ pub fn suggest_rule(request: &PermissionRequest) -> Option<String> {
             if let [argv] = words.as_slice() {
                 return segment_rule(argv);
             }
-            // `rule_covers` decides with no repository probed, so the git
-            // defaults don't count as covered there either.
-            let mut needed: Vec<String> = Vec::new();
+            // A segment the user's allows or a non-git default cover needs
+            // nothing; a git default depends on the repository, so its rule
+            // is a candidate too. The first candidate that alone makes the
+            // whole command allowed, decided exactly as Always allow will
+            // check it, is the suggestion.
+            let mut candidates: Vec<String> = Vec::new();
             for argv in &words {
-                let covered = default_command_rule(argv).is_some_and(|rule| !rule.starts_with("Bash(git "));
-                if covered {
+                let user_allowed = rules.allow.iter().any(|r| argv_matches(&r.pattern, argv));
+                let default = default_command_rule(argv).filter(|_| !rules.defaults_off);
+                if user_allowed || default.is_some_and(|rule| !rule.starts_with("Bash(git ")) {
                     continue;
                 }
                 let rule = segment_rule(argv)?;
-                if !needed.contains(&rule) {
-                    needed.push(rule);
+                if !candidates.contains(&rule) {
+                    candidates.push(rule);
                 }
             }
-            match needed.as_slice() {
-                [rule] => Some(rule.clone()),
-                _ => None,
-            }
+            candidates
+                .into_iter()
+                .find(|rule| rule_covers(rule, request, rules, cwd) == Ok(true))
         }
     }
 }
@@ -918,27 +928,29 @@ fn suggest_file_rule(access: FileAccess, paths: &[String]) -> Option<String> {
 }
 
 /// Validate a rule typed in the Always allow editor and say whether it covers
-/// the request, decided in `cwd` as the original request was (relative path
-/// rules and the git defaults depend on it).
-pub fn rule_covers(rule: &str, request: &PermissionRequest, cwd: Option<&Path>) -> Result<bool, String> {
-    if parse_rule(rule).is_none() {
+/// the request: added to `rules`, the effective rules, it allows the request
+/// in `cwd`, where the original request was decided (relative path rules and
+/// the git defaults depend on it), and those rules alone do not.
+pub fn rule_covers(
+    rule: &str,
+    request: &PermissionRequest,
+    rules: &RuleSet,
+    cwd: Option<&Path>,
+) -> Result<bool, String> {
+    let Some(pattern) = parse_rule(rule) else {
         return Err(
             "Mast can't check this kind of rule. Use Bash(...), Read(//path/**), Edit(//path/**), mcp__server__tool or a tool name."
                 .into(),
         );
-    }
-    // The rule must be what allows the request: with Mast's defaults it
-    // allows (a compound like `cargo test | tail` leans on the defaults for
-    // `tail`), and the defaults alone do not.
-    let with_rule = RuleSet {
-        allow: vec![Rule {
-            text: rule.to_owned(),
-            pattern: parse_rule(rule).expect("checked above"),
-        }],
-        ..RuleSet::default()
     };
+    // The rule must be what allows the request: with the user's rules and
+    // Mast's defaults it allows (a compound like `cargo test | tail` leans on
+    // the defaults for `tail`, or on an allow already saved), and they alone
+    // do not.
+    let mut with_rule = rules.clone();
+    with_rule.allow.push(Rule { text: rule.to_owned(), pattern });
     let allowed = |set: &RuleSet| matches!(set.decide_in(request, cwd), RuleDecision::Allow(_));
-    Ok(allowed(&with_rule) && !allowed(&RuleSet::default()))
+    Ok(allowed(&with_rule) && !allowed(rules))
 }
 
 /// The settings file, re-read whenever it changes on disk.
@@ -1321,15 +1333,15 @@ mod tests {
             mcp("notion", "notion-update-page"),
         ] {
             let rule = suggest_rule(&request).unwrap();
-            assert_eq!(rule_covers(&rule, &request, None), Ok(true), "{rule}");
+            assert_eq!(rule_covers(&rule, &request, &RuleSet::default(), None), Ok(true), "{rule}");
         }
         assert_eq!(
             suggest_rule(&cmd("git log --oneline")).unwrap(),
             "Bash(git log:*)"
         );
         assert_eq!(suggest_rule(&cmd("sudo ls")), None);
-        assert!(rule_covers("WebFetch(domain:x)", &cmd("ls"), None).is_err());
-        assert_eq!(rule_covers("Edit(x)", &cmd("ls"), None), Ok(false));
+        assert!(rule_covers("WebFetch(domain:x)", &cmd("ls"), &RuleSet::default(), None).is_err());
+        assert_eq!(rule_covers("Edit(x)", &cmd("ls"), &RuleSet::default(), None), Ok(false));
     }
 
     #[test]
@@ -1859,10 +1871,10 @@ mod tests {
         let rules = suggest_rules(&request);
         assert_eq!(rules, ["mcp__claude_ai_Notion__notion-fetch", "mcp__claude_ai_Notion"]);
         for rule in &rules {
-            assert_eq!(rule_covers(rule, &request, None), Ok(true), "{rule}");
+            assert_eq!(rule_covers(rule, &request, &RuleSet::default(), None), Ok(true), "{rule}");
         }
         // The server rule covers the same server under another provider's name.
-        assert_eq!(rule_covers("mcp__claude_ai_Notion", &mcp("notion", "notion-create-pages"), None), Ok(true));
+        assert_eq!(rule_covers("mcp__claude_ai_Notion", &mcp("notion", "notion-create-pages"), &RuleSet::default(), None), Ok(true));
         assert_eq!(suggest_rules(&cmd("git log --oneline")), ["Bash(git log:*)"]);
         assert!(suggest_rules(&cmd("python3 x.py")).is_empty());
     }
@@ -1876,7 +1888,7 @@ mod tests {
             "cargo test -p mast-engine 2>&1 | tail -20",
             "ls missing 2>/dev/null || echo none",
             "ps aux | grep cargo | grep -v grep",
-            "rg -n 'fn (decide|suggest)' crates | sort | uniq -c",
+            "rg -n 'fn (decide|suggest)' crates | sort | wc -l",
             "bash -lc 'git log | head'",
             "/usr/bin/zsh -c 'ls; pwd'",
             "sh -c 'cat a.txt >/dev/null 2>&1 && wc -l a.txt'",
@@ -1937,7 +1949,7 @@ mod tests {
         ] {
             let request = cmd(script);
             assert_eq!(suggest_rule(&request).as_deref(), Some(rule), "{script}");
-            assert_eq!(rule_covers(rule, &request, None), Ok(true), "{script}");
+            assert_eq!(rule_covers(rule, &request, &RuleSet::default(), None), Ok(true), "{script}");
         }
         for script in [
             // Two different rules would be needed.
@@ -2059,14 +2071,77 @@ mod tests {
     }
 
     #[test]
+    fn suggestions_and_checks_use_the_effective_rules_and_cwd() {
+        // A compound whose custom first part is already allowed gets the
+        // rule for the part that isn't, and that rule validates.
+        let rules = set(&["Bash(mytool:*)"], &[], &[]);
+        let request = cmd("mytool build && othertool run --fast");
+        assert_eq!(rules.decide(&request), RuleDecision::Ask);
+        let suggested = suggest_rules(&request, &rules, None);
+        assert_eq!(suggested, vec!["Bash(othertool run:*)".to_owned()]);
+        assert_eq!(rule_covers(&suggested[0], &request, &rules, None), Ok(true));
+        let with_rule = set(&["Bash(mytool:*)", &suggested[0]], &[], &[]);
+        assert!(matches!(with_rule.decide(&request), RuleDecision::Allow(_)));
+        // Without the user's allow, one rule isn't enough.
+        assert_eq!(suggest_rules(&request, &RuleSet::default(), None), Vec::<String>::new());
+        assert_eq!(rule_covers("Bash(othertool run:*)", &request, &RuleSet::default(), None), Ok(false));
+        // A user ask rule on the other part means no rule can help.
+        let asks = set(&["Bash(mytool:*)"], &[], &["Bash(othertool:*)"]);
+        assert_eq!(suggest_rules(&request, &asks, None), Vec::<String>::new());
+        assert_eq!(rule_covers("Bash(othertool run:*)", &request, &asks, None), Ok(false));
+    }
+
+    #[test]
     fn always_allow_checks_relative_rules_in_the_request_cwd() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(root.join("notes")).unwrap();
         let request = file(FileAccess::Write, &[&root.join("notes/today.md")]);
-        assert_eq!(rule_covers("Write(notes/**)", &request, Some(&root)), Ok(true));
-        assert_eq!(rule_covers("Write(notes/**)", &request, None), Ok(false));
-        assert_eq!(rule_covers("Write(other/**)", &request, Some(&root)), Ok(false));
+        assert_eq!(rule_covers("Write(notes/**)", &request, &RuleSet::default(), Some(&root)), Ok(true));
+        assert_eq!(rule_covers("Write(notes/**)", &request, &RuleSet::default(), None), Ok(false));
+        assert_eq!(rule_covers("Write(other/**)", &request, &RuleSet::default(), Some(&root)), Ok(false));
+    }
+
+    #[test]
+    fn codex_paths_through_a_symlink_and_dot_dot_are_resolved_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let main = root.join("main");
+        std::fs::create_dir_all(main.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere/dir")).unwrap();
+        std::fs::write(root.join("elsewhere/secret"), "x").unwrap();
+        std::fs::write(main.join("secret"), "x").unwrap();
+        // `main/link/..` is `elsewhere` on disk, not `main`.
+        std::os::unix::fs::symlink(root.join("elsewhere/dir"), main.join("link")).unwrap();
+        let cwd = main.to_str().unwrap();
+        let read = mast_harness::codex::approval_file_permission(
+            "item/permissions/requestApproval",
+            &json!({"permissions": {"fileSystem": {"read": ["link/../secret"]}}}),
+            Some(cwd),
+        )
+        .unwrap();
+        let edit = mast_harness::codex::approval_file_permission(
+            "item/fileChange/requestApproval",
+            &json!({"changes": [{"path": "link/../secret", "kind": {"type": "update"}}]}),
+            Some(cwd),
+        )
+        .unwrap();
+        // The workspace read default doesn't cover it, nor does a rule for
+        // the workspace; a rule for where it really lands does.
+        let defaults = with_defaults(&[], &[], &[]);
+        assert_eq!(defaults.decide_in(&read, Some(&main)), RuleDecision::Ask);
+        let workspace_edit = set(&[&format!("Edit(/{}/**)", main.display())], &[], &[]);
+        assert_eq!(workspace_edit.decide_in(&edit, Some(&main)), RuleDecision::Ask);
+        let deny = set(&["Read"], &[&format!("Read(/{}/**)", root.join("elsewhere").display())], &[]);
+        assert!(matches!(deny.decide_in(&read, Some(&main)), RuleDecision::Deny(_)));
+        // Without the link the same spelling stays inside.
+        let plain = mast_harness::codex::approval_file_permission(
+            "item/permissions/requestApproval",
+            &json!({"permissions": {"fileSystem": {"read": ["src/../secret"]}}}),
+            Some(cwd),
+        )
+        .unwrap();
+        assert!(matches!(defaults.decide_in(&plain, Some(&main)), RuleDecision::Allow(_)));
     }
 
     #[test]
@@ -2132,14 +2207,14 @@ mod tests {
     fn file_suggestions_cover_the_directory() {
         let request = file(FileAccess::Edit, &[Path::new("/w/repo/src/a.rs"), Path::new("/w/repo/src/deep/b.rs")]);
         assert_eq!(suggest_rule(&request).as_deref(), Some("Edit(//w/repo/src/**)"));
-        assert_eq!(rule_covers("Edit(//w/repo/src/**)", &request, None), Ok(true));
+        assert_eq!(rule_covers("Edit(//w/repo/src/**)", &request, &RuleSet::default(), None), Ok(true));
         let write = file(FileAccess::Write, &[Path::new("/w/repo/new.md")]);
         assert_eq!(suggest_rule(&write).as_deref(), Some("Edit(//w/repo/**)"));
-        assert_eq!(rule_covers("Edit(//w/repo/**)", &write, None), Ok(true));
+        assert_eq!(rule_covers("Edit(//w/repo/**)", &write, &RuleSet::default(), None), Ok(true));
         let read = file(FileAccess::Read, &[Path::new("/w/other/x.rs")]);
         assert_eq!(suggest_rule(&read).as_deref(), Some("Read(//w/other/**)"));
-        assert_eq!(rule_covers("Read(//w/other/**)", &read, None), Ok(true));
-        assert_eq!(rule_covers("Read(//w/other/**)", &write, None), Ok(false));
+        assert_eq!(rule_covers("Read(//w/other/**)", &read, &RuleSet::default(), None), Ok(true));
+        assert_eq!(rule_covers("Read(//w/other/**)", &write, &RuleSet::default(), None), Ok(false));
         // Never the root, never a relative path, never `..`.
         assert_eq!(suggest_rule(&file(FileAccess::Edit, &[Path::new("/x")])), None);
         assert_eq!(suggest_rule(&file(FileAccess::Edit, &[Path::new("/a/x"), Path::new("/b/y")])), None);

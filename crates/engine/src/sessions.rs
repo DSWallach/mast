@@ -2134,7 +2134,7 @@ impl SessionsEngine {
                                 ruled = Some((false, format!("Denied by rule {rule} in {}", rules.path().display())));
                             }
                             crate::permission_rules::RuleDecision::Ask => {
-                                for rule in crate::permission_rules::suggest_rules(&permission) {
+                                for rule in crate::permission_rules::suggest_rules(&permission, &rules.current(), command_cwd.as_deref()) {
                                     questions[0].options.push(format!("{}{rule}", mast_proto::ALWAYS_ALLOW_PREFIX));
                                 }
                             }
@@ -2731,7 +2731,8 @@ impl SessionsEngine {
                 // Check in the cwd the request was decided in, so a relative
                 // file rule resolves as it will when it next applies.
                 let rule_cwd = run_cwd.as_deref().map(|run_cwd| command_rules_cwd(run_cwd, question));
-                if crate::permission_rules::rule_covers(&rule, permission, rule_cwd.as_deref()) != Ok(true) {
+                let rules = lock(&self.inner.permission_rules).current();
+                if crate::permission_rules::rule_covers(&rule, permission, &rules, rule_cwd.as_deref()) != Ok(true) {
                     return Err(EngineError::Other(format!("{rule} doesn't cover this request")));
                 }
                 lock(&self.inner.permission_rules).clone().add_allow(&rule)?;

@@ -498,13 +498,16 @@ fn plain_read_only_rule(program: &str, args: &[String]) -> Option<&'static str> 
             .any(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains(letter))
     };
     let has_long = |names: &[&str]| has_option(args, names);
-    let positional = || args.iter().filter(|a| !a.starts_with('-')).count();
+    // Only programs whose operands are all inputs are here: `uniq`'s second
+    // operand is an output file, and after `--` (or as `-`) it can't be told
+    // apart from an option by looking at the words, so `uniq` asks.
     match program {
-        // `-o`/`--output` writes the result; `--compress-program` runs one.
-        "sort" => (!has_short('o') && !has_long(&["--output", "--compress-program"]))
-            .then_some("Bash(sort:*)"),
-        // A second file name is the output file.
-        "uniq" => (positional() <= 1).then_some("Bash(uniq:*)"),
+        // `-o`/`--output` writes the result; `--compress-program` runs one;
+        // `-T`/`--temporary-directory` writes its spill files where it says.
+        "sort" => (!has_short('o')
+            && !has_short('T')
+            && !has_long(&["--output", "--compress-program", "--temporary-directory"]))
+        .then_some("Bash(sort:*)"),
         "cut" => Some("Bash(cut:*)"),
         "tr" => Some("Bash(tr:*)"),
         "nl" => Some("Bash(nl:*)"),
@@ -1192,6 +1195,34 @@ mod tests {
         // Local inspection still runs.
         for command in ["git status", "ls -la | wc -l", "ps aux | grep cargo", "jq . a.json"] {
             assert_eq!(read_only_check(&Value::String(command.into()), &mut || true), Ok(()), "{command}");
+        }
+    }
+
+    #[test]
+    fn output_file_operands_keep_a_command_asking() {
+        // `uniq in out` writes `out`; after `--` an output operand can look
+        // like an option, so no `uniq` form is a default.
+        for command in ["uniq", "uniq a.txt", "uniq -c a.txt", "uniq -- -x out", "uniq - out", "uniq a b"] {
+            assert_eq!(default_command_rule(&argv(command)), None, "{command}");
+            assert!(read_only_check(&Value::String(command.into()), &mut || true).is_err(), "{command}");
+        }
+        assert!(read_only_check(&Value::String("sort a | uniq -c".into()), &mut || true).is_err());
+        // `sort` spills to the directory `-T` names; `-o` in any spelling writes.
+        for command in [
+            "sort -T /tmp/x a",
+            "sort -nT/tmp/x a",
+            "sort --temporary-directory=/tmp/x a",
+            "sort --temp=/tmp/x a",
+            "sort -o out a",
+            "sort -- -o",
+            "sort --out=f a",
+        ] {
+            assert_eq!(default_command_rule(&argv(command)), None, "{command}");
+        }
+        assert_eq!(default_command_rule(&argv("sort -n a")), Some("Bash(sort:*)"));
+        // `sed -n` refuses a dash file operand, so `--` and `-` ask too.
+        for command in ["sed -n 1p -- a", "sed -n 1p -", "sed -n 1p -i a"] {
+            assert_eq!(default_command_rule(&argv(command)), None, "{command}");
         }
     }
 }

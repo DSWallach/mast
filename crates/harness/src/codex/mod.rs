@@ -2340,29 +2340,16 @@ fn file_changes(changes: Option<&Value>) -> Vec<FileChange> {
     out
 }
 
-/// A lexically absolute, `.`/`..`-free form of `path` (relative paths join
-/// `cwd`); `None` when relative with no cwd or when `..` climbs past `/`.
+/// `path` made absolute (relative paths join `cwd`); `None` when relative
+/// with no absolute cwd. `.` and `..` stay as they are: collapsing `a/link/..`
+/// here would name a different file from the one the OS reaches when `link`
+/// is a symlink, so the engine resolves them part by part on disk.
 fn absolute_path(path: &str, cwd: Option<&str>) -> Option<std::path::PathBuf> {
-    use std::path::{Component, Path, PathBuf};
-    let joined = if Path::new(path).is_absolute() {
-        PathBuf::from(path)
-    } else {
-        Path::new(cwd.filter(|c| Path::new(c).is_absolute())?).join(path)
-    };
-    let mut out = PathBuf::new();
-    for part in joined.components() {
-        match part {
-            Component::RootDir | Component::Prefix(_) => out.push(part.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() || out.as_os_str().is_empty() {
-                    return None;
-                }
-            }
-            Component::Normal(name) => out.push(name),
-        }
+    use std::path::{Path, PathBuf};
+    if Path::new(path).is_absolute() {
+        return Some(PathBuf::from(path));
     }
-    Some(out)
+    Some(Path::new(cwd.filter(|c| Path::new(c).is_absolute())?).join(path))
 }
 
 /// The structured permission a file approval carries, so Mast rules and
@@ -2405,6 +2392,14 @@ fn file_permission(
     };
     let paths = resolved.into_iter().map(|(p, _)| p).collect();
     Some(mast_proto::PermissionRequest::File { access, paths, path_access })
+}
+
+/// The structured permission Mast checks for a Codex approval request whose
+/// paths are in its params (a permissions profile, or a file change with
+/// inline `changes`), as the run builds it. Exposed so the engine's tests can
+/// check what the provider hands over end to end.
+pub fn approval_file_permission(method: &str, params: &Value, cwd: Option<&str>) -> Option<mast_proto::PermissionRequest> {
+    file_permission(method, params, &[], cwd)
 }
 
 /// The plain paths an `item/permissions/requestApproval` profile asks for:
@@ -3070,7 +3065,7 @@ mod tests {
             file_permission("item/fileChange/requestApproval", &json!({}), &edit_only, Some("/w/sub")),
             Some(PermissionRequest::File {
                 access: FileAccess::Edit,
-                paths: vec!["/w/other/x.rs".into()],
+                paths: vec!["/w/sub/../other/x.rs".into()],
                 path_access: vec![],
             }),
         );
@@ -3083,8 +3078,10 @@ mod tests {
         ));
         assert_eq!(file_permission("item/fileChange/requestApproval", &json!({}), &item, None), None);
         assert_eq!(file_permission("item/fileChange/requestApproval", &json!({}), &[], Some("/w")), None);
-        assert_eq!(absolute_path("/a/../..", None), None);
-        assert_eq!(absolute_path("./x/./y", Some("/w")), Some("/w/x/y".into()));
+        // `..` reaches the engine intact, which resolves it on disk.
+        assert_eq!(absolute_path("/a/../..", None), Some("/a/../..".into()));
+        assert_eq!(absolute_path("link/../x", Some("/w")), Some("/w/link/../x".into()));
+        assert_eq!(absolute_path("x", Some("rel")), None);
     }
 
     #[test]

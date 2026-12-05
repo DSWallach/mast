@@ -138,7 +138,7 @@ so `rg foo | wc -l` and `ps aux | grep cargo` run without asking but
 | `Bash(git cat-file:*)`, `Bash(git grep:*)` | Reading objects and searching tracked files | `--textconv` and `--filters`; `git grep -O` / `--open-files-in-pager` |
 | `Bash(git remote:*)`, `Bash(git tag -l:*)` | Listing remotes (`-v`) and tags | Any argument that adds, removes or renames a remote or creates or deletes a tag |
 | `Bash(git branch:*)` | Listing branches: no arguments, or `-a`, `-r`, `-l`, `-v`, `-vv`, `--all`, `--remotes`, `--list`, `--verbose`, `--show-current`, `--color`, `--no-color`, `--sort=`, `--format=`, `--contains=`, `--no-contains=`, `--merged=`, `--no-merged=`, `--points-at=` | A branch name (creates a branch), `-d`, `-D`, `-m`, `-c` and every other option; a `%(signature…)` atom in `--format` |
-| `Bash(sort:*)`, `Bash(uniq:*)`, `Bash(cut:*)`, `Bash(tr:*)`, `Bash(nl:*)`, `Bash(jq:*)`, `Bash(date:*)`, `Bash(echo:*)`, `Bash(printf:*)`, `Bash(pwd:*)`, `Bash(which:*)`, `Bash(basename:*)`, `Bash(dirname:*)`, `Bash(realpath:*)`, `Bash(readlink:*)`, `Bash(stat:*)`, `Bash(file:*)`, `Bash(du:*)`, `Bash(df:*)`, `Bash(diff:*)` | These text and file-information programs | `sort -o`/`--output`/`--compress-program`; `uniq` with an output file; `date -s`/`--set`; `file -C`/`--compile` |
+| `Bash(sort:*)`, `Bash(cut:*)`, `Bash(tr:*)`, `Bash(nl:*)`, `Bash(jq:*)`, `Bash(date:*)`, `Bash(echo:*)`, `Bash(printf:*)`, `Bash(pwd:*)`, `Bash(which:*)`, `Bash(basename:*)`, `Bash(dirname:*)`, `Bash(realpath:*)`, `Bash(readlink:*)`, `Bash(stat:*)`, `Bash(file:*)`, `Bash(du:*)`, `Bash(df:*)`, `Bash(diff:*)` | These text and file-information programs | `sort -o`/`--output`/`--compress-program`/`-T`/`--temporary-directory`; `uniq`, whose second file is its output; `date -s`/`--set`; `file -C`/`--compile` |
 | `Bash(cd:*)` | Changing directory inside a compound command | Git defaults after it (see below) |
 | `Read(<workspace>/**)` | File reads inside the chat's working directory and the other worktrees of the same repository | Reads elsewhere; every edit, write and delete |
 | `Bash(gh run view:*)`, `Bash(gh run list:*)` | Reading GitHub Actions runs, on the default host or another repository given as `-R owner/repo` | `-R`/`--repo` naming another host (`host/owner/repo` or a URL), `GH_HOST=…`, `gh run view --web`, and every other `gh` command |
@@ -217,8 +217,9 @@ agents answering through `respond_to_input` can't.
 
 The suggested rule covers the program and its first subcommand, for example
 `Bash(git log:*)`. When the second word is an option, it covers only that exact
-command. For a compound command Mast suggests a rule only when exactly one
-kind of part still needs one: `cargo metadata | jq .packages` offers
+command. For a compound command Mast suggests a rule only when one rule is
+enough, counting the rules you already have and the defaults in the
+command's directory: `cargo metadata | jq .packages` offers
 `Bash(cargo metadata:*)`, since `jq` is already a default. A command inside a
 `bash -c '…'` wrapper gets the rule for the command itself. Shells,
 interpreters and wrappers like `env` or `xargs` get no suggestion, and
@@ -226,8 +227,9 @@ neither does a compound that could never be allowed (see
 [Compound commands](#compound-commands)). A file request suggests a rule for
 its directory, such as `Edit(//home/me/project/src/**)`, but never for `/`
 or your home directory. To allow something wider or narrower, edit the file.
-Mast checks the rule you save in the directory the request was decided in, so
-a relative rule such as `Write(notes/**)` is accepted when it covers the request.
+Mast checks the rule you save together with your other rules, in the
+directory the request was decided in, so a relative rule such as
+`Write(notes/**)` is accepted when it covers the request.
 Remove rules from **Settings → Agents → Permission rules** or from the file.
 
 ## Read-only chats
