@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.36]
+
+- Engine: agent tool calls no longer read the whole registry to find the calling chat's role. The role of every chat comes from one index, rebuilt only when a role changes, and each call reads it once.
+- Engine: when a worker's turn ends, the engine reads only that worker's chat, its parent and its project's Managers instead of every chat, and a chat-list change touching a few chats reads only those.
+- Engine: reading a chat's diff targets no longer rewrites the registry or checks every chat's paths. Only a chat whose worktree is gone is pruned.
+- Agent tools: naming a chat by its full id reads only that chat (and the caller's own) instead of the full chat list, and one-off chat and session reads end their stream after the first snapshot, so they no longer leave a subscriber that serializes every later change.
+
 ## [0.3.35]
 
 - Quota behaviour change, pinned policy: under the pinned (freeze) quota policy, the hard-cap drain no longer moves a worker to another provider at a turn boundary. Pinned work now stays on its provider and waits for room, as the policy says. Before, a worker was moved whenever another provider happened to have a reading with room. The balanced policy and an explicit worker swap are unchanged.

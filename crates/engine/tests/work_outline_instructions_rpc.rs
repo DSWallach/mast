@@ -245,11 +245,15 @@ async fn instruction_mutations_queries_and_snapshot_state_over_rpc() {
     )
     .await
     .unwrap();
+    // The watch coalesces for 75 ms, so on a loaded host a frame can land
+    // between the edit (which alone drifts the Chat) and the archive: wait
+    // for the frame that has both.
     let drifted = frame_until(&mut stream, |s| {
         s.chat_instruction_state("chat-1").is_some_and(|c| c.drift)
+            && s.instructions.iter().any(|i| i.archived())
     })
     .await;
-    assert!(drifted.instructions.iter().any(|i| i.archived()));
+    assert!(drifted.chat_instruction_state("chat-1").is_some_and(|c| c.drift));
     let stored = match query(
         &client,
         json!({ "query": "getInstructionRevision", "revisionId": revision }),
