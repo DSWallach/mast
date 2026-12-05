@@ -339,7 +339,9 @@ fn deliver_skills(shadow: &Path, skills: &[LaunchSkill]) -> io::Result<()> {
         }
         let hash = crate::account_home::skill_set_hash(&[skill]);
         let target = dir.join(&skill.name);
-        if old.get(&skill.name) == Some(&hash) && target.is_dir() {
+        // An adopted folder already holds exactly this skill: it is recorded
+        // as it stands, never restaged, so a failed write cannot remove it.
+        if adopted || (old.get(&skill.name) == Some(&hash) && target.is_dir()) {
             new.insert(skill.name.clone(), hash);
             continue;
         }
@@ -362,38 +364,71 @@ fn deliver_skills(shadow: &Path, skills: &[LaunchSkill]) -> io::Result<()> {
 }
 
 /// Whether `folder` is a real directory holding exactly `skill`'s files (the
-/// same relative paths and contents, nothing more): what Mast wrote for it.
+/// same relative paths, contents and executable bits, nothing more): what
+/// Mast wrote for it.
+///
+/// The folder may be Codex's own, so it is read defensively: the whole tree
+/// is listed first and any path the skill does not have (or any entry that
+/// is not a plain file or folder) fails the match before a byte is read;
+/// each expected file is then read at most its expected size plus one byte.
 #[cfg(unix)]
 fn folder_holds_skill(folder: &Path, skill: &LaunchSkill) -> bool {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> io::Result<()> {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+
+    let expected: BTreeMap<&str, &crate::agent_tools::LaunchSkillFile> =
+        skill.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    // Every folder an expected file sits in, so the walk descends only there.
+    let parents: BTreeSet<String> = skill
+        .files
+        .iter()
+        .flat_map(|f| {
+            let parts: Vec<&str> = f.path.split('/').collect();
+            (1..parts.len()).map(move |n| parts[..n].join("/"))
+        })
+        .collect();
+
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        expected: &BTreeMap<&str, &crate::agent_tools::LaunchSkillFile>,
+        parents: &BTreeSet<String>,
+        out: &mut Vec<(String, PathBuf)>,
+    ) -> Option<()> {
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
             let path = entry.path();
-            if kind.is_dir() {
-                walk(root, &path, out)?;
-            } else if kind.is_file() {
-                let rel = path.strip_prefix(root).map_err(io::Error::other)?;
-                let rel = rel.to_str().ok_or_else(|| io::Error::other("non-UTF-8 path"))?.to_owned();
-                out.push((rel, std::fs::read(&path)?));
+            let rel = path.strip_prefix(root).ok()?.to_str()?.to_owned();
+            if kind.is_dir() && parents.contains(&rel) {
+                walk(root, &path, expected, parents, out)?;
+            } else if kind.is_file() && expected.contains_key(rel.as_str()) {
+                out.push((rel, path));
             } else {
-                return Err(io::Error::other("not a skill file"));
+                // A path the skill does not have: not Mast's folder.
+                return None;
             }
         }
-        Ok(())
+        Some(())
     }
+
     if !std::fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir()) {
         return false;
     }
     let mut found = Vec::new();
-    if walk(folder, folder, &mut found).is_err() {
+    if walk(folder, folder, &expected, &parents, &mut found).is_none() || found.len() != expected.len() {
         return false;
     }
-    let mut expected: Vec<(String, Vec<u8>)> =
-        skill.files.iter().map(|f| (f.path.clone(), f.content.as_bytes().to_vec())).collect();
-    found.sort();
-    expected.sort();
-    found == expected
+    found.into_iter().all(|(rel, path)| {
+        let file = expected[rel.as_str()];
+        let Ok(handle) = std::fs::File::open(&path) else { return false };
+        let executable = handle.metadata().is_ok_and(|meta| meta.permissions().mode() & 0o100 != 0);
+        let want = file.content.as_bytes();
+        let mut got = Vec::with_capacity(want.len());
+        let read = handle.take(want.len() as u64 + 1).read_to_end(&mut got);
+        read.is_ok() && got == want && executable == file.executable
+    })
 }
 
 #[cfg(unix)]
@@ -771,5 +806,62 @@ mod tests {
         std::fs::write(folder.join("extra.md"), "x").unwrap();
         assert!(!folder_holds_skill(&folder, &skill("notes", "v1")), "an extra file");
         assert!(!folder_holds_skill(&dir.path().join("missing"), &skill("notes", "v1")));
+    }
+
+    /// Recovery never restages a folder it adopts: with `skills/` unwritable
+    /// (any staging write fails), the matched skill survives unchanged, the
+    /// same folder, and is recorded in the rewritten manifest.
+    #[test]
+    fn user_config_passthrough_codex_a_failed_staging_write_keeps_the_adopted_skill() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let real = home_with(dir.path(), None, true);
+        let root = dir.path().join("shadows");
+        let shadow = prepare(&real, &root, &[skill("notes", "v1")]).unwrap();
+        let skills = shadow.join("skills");
+        let target = skills.join("notes");
+        let inode = std::fs::metadata(&target).unwrap().ino();
+        std::fs::write(shadow.join(SKILLS_MANIFEST), "not json").unwrap();
+        std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root ignores the mode; the staging failure cannot be forced then.
+        let forced = std::fs::write(skills.join(".probe"), "x").is_err();
+
+        let result = deliver_skills(&shadow, &[skill("notes", "v1")]);
+        std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if forced {
+            result.expect("an adopted skill needs no staging write");
+        }
+        assert_eq!(std::fs::read_to_string(target.join("SKILL.md")).unwrap(), "v1");
+        assert_eq!(std::fs::metadata(&target).unwrap().ino(), inode, "the matched folder is not replaced");
+        let kept: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(shadow.join(SKILLS_MANIFEST)).unwrap()).unwrap();
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["notes"]);
+    }
+
+    /// A same-name folder with a path the skill does not have, or an expected
+    /// file far larger than the skill's, is not a match; the oversized file
+    /// (sparse, 8 GiB) is read only up to the expected size plus one byte.
+    #[test]
+    fn user_config_passthrough_codex_folder_holds_skill_rejects_unexpected_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let unexpected = dir.path().join("unexpected");
+        crate::account_home::write_skill(&unexpected, &skill("notes", "v1")).unwrap();
+        std::fs::create_dir_all(unexpected.join("assets")).unwrap();
+        std::fs::write(unexpected.join("assets/big.bin"), "x").unwrap();
+        assert!(!folder_holds_skill(&unexpected, &skill("notes", "v1")), "an unexpected path");
+
+        let oversized = dir.path().join("oversized");
+        crate::account_home::write_skill(&oversized, &skill("notes", "v1")).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(oversized.join("SKILL.md")).unwrap();
+        file.set_len(8 << 30).unwrap();
+        drop(file);
+        assert!(!folder_holds_skill(&oversized, &skill("notes", "v1")), "an oversized file");
+
+        let executable = dir.path().join("executable");
+        let mut script = skill("notes", "v1");
+        script.files[0].executable = true;
+        crate::account_home::write_skill(&executable, &script).unwrap();
+        assert!(folder_holds_skill(&executable, &script));
+        assert!(!folder_holds_skill(&executable, &skill("notes", "v1")), "a different executable bit");
     }
 }
