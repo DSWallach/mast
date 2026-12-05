@@ -55,7 +55,7 @@ pub(crate) const MAX_WAIT_MS: u64 = 60_000;
 pub(crate) fn ms_until_refresh(hour: u32, minute: u32, second: u32) -> u64 {
     let now_s = u64::from(hour * 3600 + minute * 60 + second);
     // One second past midnight, so the new day has begun when it fires.
-    let midnight_s = 24 * 3600 + 1;
+    let midnight_s: u64 = 24 * 3600 + 1;
     (midnight_s.saturating_sub(now_s) * 1000).clamp(1000, MAX_WAIT_MS)
 }
 

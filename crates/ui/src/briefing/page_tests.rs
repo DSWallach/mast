@@ -86,10 +86,9 @@ fn a_mast_artifact_link_opens_in_mast_and_a_bad_scheme_is_blocked(cx: &mut TestA
 #[gpui::test]
 fn the_feed_cap_gap_row_draws_when_the_section_opens(cx: &mut TestAppContext) {
     let (page, cx) = page(cx, fixtures::space());
-    let (key, task_id) = page.read_with(cx, |p, cx| {
+    let key = page.read_with(cx, |p, cx| {
         let view = p.view_model(cx).unwrap();
-        let section = view.sections.iter().find(|s| s.name == "Overnight watchdog").unwrap();
-        (section.key.clone(), section.task.task_id.clone())
+        view.sections.iter().find(|s| s.name == "Overnight watchdog").unwrap().key.clone()
     });
     let gap = format!("briefing-gap-{}", super::view::selector_key(&key)).leak();
     assert!(cx.debug_bounds(gap).is_none(), "closed sections hide their runs");
@@ -125,10 +124,10 @@ fn holding_enter_on_the_quiet_row_toggles_once(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_digest_body_renders_as_markdown_and_its_links_are_checked(cx: &mut TestAppContext) {
     let (page, cx) = page(cx, fixtures::space());
-    let (key, task_id, body) = page.read_with(cx, |p, cx| {
+    let (key, body) = page.read_with(cx, |p, cx| {
         let view = p.view_model(cx).unwrap();
         let section = view.sections.iter().find(|s| s.name == "Build-queue nudger").unwrap();
-        (section.key.clone(), section.task.task_id.clone(), section.body.clone().unwrap())
+        (section.key.clone(), section.body.clone().unwrap())
     });
     assert!(body.contains("<b>") && body.contains("<code>") && body.contains("](https://"), "the fixture carries markup");
 
