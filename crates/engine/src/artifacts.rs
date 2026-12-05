@@ -561,6 +561,23 @@ impl RenderCheckArgs {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ArtifactReadArgs {
+    artifact_id: String,
+    #[serde(default)]
+    revision: Option<u32>,
+    #[serde(default)]
+    metadata_only: bool,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+/// Most content `artifact_read` returns in one call; `nextOffset` pages on.
+pub(crate) const ARTIFACT_READ_MAX_BYTES: usize = 48 * 1024;
+
 fn parse_args<T: serde::de::DeserializeOwned>(arguments: &Value) -> Outcome<T> {
     let arguments = if arguments.is_null() {
         json!({})
@@ -4056,6 +4073,110 @@ impl ArtifactsService {
         let orphan_ids: Vec<&str> = orphans.iter().map(|d| d.row_id.as_str()).collect();
         Ok(json!({"artifactId": artifact.id, "title": artifact.title, "revision": artifact.current_revision,
             "decisions": artifact.decisions.iter().map(|d| { let mut value = serde_json::to_value(d).unwrap(); value["answer"] = if d.override_recommendation { json!(d.note) } else { Value::Null }; value }).collect::<Vec<_>>(), "orphanedRowIds": orphan_ids}))
+    }
+
+    /// `artifact_read`: one artifact of the caller's Space by id. Metadata
+    /// always; the text of one kept revision unless `metadataOnly`. An
+    /// artifact of another Space reads as not found, so its existence is not
+    /// revealed. Read-only: no pin, comment, register or answer.
+    pub fn agent_read(&self, caller: &AgentCaller, arguments: &Value) -> Outcome<Value> {
+        let args: ArtifactReadArgs = parse_args(arguments)?;
+        let id = args
+            .artifact_id
+            .trim()
+            .trim_start_matches(mast_proto::artifacts::ARTIFACT_URL_SCHEME);
+        if id.is_empty() {
+            return Err(ArtifactError::invalid("artifactId is required"));
+        }
+        let artifact = self
+            .workspace()
+            .artifact(id)
+            .filter(|artifact| artifact.space_id == caller.space_id)
+            .ok_or_else(|| ArtifactError::not_found(format!("artifact {id} not found in this Space")))?;
+        let revisions: Vec<Value> = artifact
+            .revisions
+            .iter()
+            .map(|r| json!({"revision": r.id, "note": r.note, "at": r.at, "sizeBytes": r.size_bytes}))
+            .collect();
+        let mut reply = json!({
+            "artifactId": artifact.id,
+            "url": artifact.url(),
+            "title": artifact.title,
+            "kind": artifact.kind,
+            "role": artifact.role,
+            "workItemId": artifact.work_item_id,
+            "chatId": artifact.chat_id,
+            "deviceId": artifact.device_id,
+            "pinnedAsPlan": artifact.pinned_as_plan,
+            "archived": artifact.archived_at.is_some(),
+            "currentRevision": artifact.current_revision,
+            "revisions": revisions,
+            "createdAt": artifact.created_at,
+            "updatedAt": artifact.updated_at,
+        });
+        if args.metadata_only {
+            return Ok(reply);
+        }
+        let number = args.revision.unwrap_or(artifact.current_revision);
+        let revision = artifact.revision(number).ok_or_else(|| {
+            let kept: Vec<String> = artifact.revisions.iter().map(|r| r.id.to_string()).collect();
+            ArtifactError::not_found(format!(
+                "revision {number} of artifact {id} is not kept; kept revisions: {}",
+                if kept.is_empty() { "none".to_owned() } else { kept.join(", ") }
+            ))
+        })?;
+        reply["revision"] = json!(revision.id);
+        // The recorded snapshot, else the live file while it still hashes to
+        // that revision: never newer bytes under an older revision number.
+        let local = artifact.device_id == self.device_id();
+        let bytes = std::fs::read(self.snapshot_path(&artifact.id, &revision.hash))
+            .ok()
+            .or_else(|| {
+                local
+                    .then(|| read_file(Path::new(&artifact.stored_path)).ok())
+                    .flatten()
+                    .filter(|live| content_hash(live) == revision.hash)
+            });
+        let Some(bytes) = bytes else {
+            reply["contentAvailable"] = json!(false);
+            reply["contentNote"] = json!(if local {
+                format!("revision {number}'s content is no longer stored")
+            } else {
+                format!("revision {number} is stored on device {}; read it there", artifact.device_id)
+            });
+            return Ok(reply);
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            reply["contentAvailable"] = json!(false);
+            reply["contentNote"] = json!("binary content; only metadata is returned");
+            return Ok(reply);
+        };
+        let limit = args
+            .max_bytes
+            .unwrap_or(ARTIFACT_READ_MAX_BYTES)
+            .clamp(1, ARTIFACT_READ_MAX_BYTES);
+        let floor = |at: usize| {
+            let mut at = at.min(text.len());
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        let start = floor(args.offset);
+        let mut end = floor(start.saturating_add(limit));
+        if end == start && start < text.len() {
+            // A cap smaller than one character still makes progress.
+            end = start + text[start..].chars().next().map_or(0, char::len_utf8);
+        }
+        reply["contentAvailable"] = json!(true);
+        reply["content"] = json!(&text[start..end]);
+        reply["offset"] = json!(start);
+        reply["totalBytes"] = json!(text.len());
+        reply["truncated"] = json!(end < text.len());
+        if end < text.len() {
+            reply["nextOffset"] = json!(end);
+        }
+        Ok(reply)
     }
 
     /// Options artifacts in the caller's scope with a pick:

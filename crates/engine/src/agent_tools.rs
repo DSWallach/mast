@@ -916,6 +916,9 @@ struct ReadSubtreeArgs {
     include_completed: bool,
     #[serde(default)]
     include_launch_chat_ids: bool,
+    /// Each listed item's effective instructions and model defaults (C11).
+    #[serde(default)]
+    include_effective_instructions: bool,
 }
 
 /// The engine-internal `chat_launch_child_for_item` arguments: the work item
@@ -2252,28 +2255,18 @@ impl AgentToolsService {
         Err(AgentToolError::refused(AgentToolErrorCode::Forbidden, "tool is not available to this role"))
     }
 
+    /// Every chat may read quota (C11). Returns the chat and whether it gets
+    /// the full account view: a current Manager, Lead or Coordinator role on
+    /// a live item, a Space admin, or the personal assistant. Everyone else
+    /// gets the usage view, without account identity.
     pub(crate) fn authorize_quota_status(
         &self,
         params: &AgentToolCallParams,
-    ) -> Result<String, AgentToolError> {
+    ) -> Result<(String, bool), AgentToolError> {
         let context = self.call_context(params)?;
-        let role = self.workspace.standing_role_of_chat(&context.grant.chat_id);
-        let allowed = role.is_some_and(|role| {
-            matches!(
-                role.role,
-                mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator
-            ) && self
-                .work_outline
-                .snapshot(&context.grant.space_id)
-                .item(&role.scope_item_id)
-                .is_some_and(|item| item.archived_at.is_none())
-        });
-        if !allowed {
-            return Err(AgentToolError::refused(
-                AgentToolErrorCode::Forbidden,
-                "quota_status requires a current Manager or Lead role",
-            ));
-        }
+        let full_view = self.quota_role_allowed(&context)
+            || context.admin_space.is_some()
+            || context.personal_assistant;
         if !params
             .arguments
             .as_object()
@@ -2283,7 +2276,23 @@ impl AgentToolsService {
                 "quota_status expects an empty object",
             ));
         }
-        Ok(context.grant.chat_id)
+        Ok((context.grant.chat_id, full_view))
+    }
+
+    /// Whether the chat holds a current Manager, Lead or Coordinator role on
+    /// a live work item.
+    fn quota_role_allowed(&self, context: &CallContext) -> bool {
+        let role = self.workspace.standing_role_of_chat(&context.grant.chat_id);
+        role.is_some_and(|role| {
+            matches!(
+                role.role,
+                mast_proto::StandingRoleKind::Manager | mast_proto::StandingRoleKind::Lead | mast_proto::StandingRoleKind::Coordinator
+            ) && self
+                .work_outline
+                .snapshot(&context.grant.space_id)
+                .item(&role.scope_item_id)
+                .is_some_and(|item| item.archived_at.is_none())
+        })
     }
 
     fn dispatch(
@@ -2413,6 +2422,10 @@ impl AgentToolsService {
             tools::ARTIFACT_GET_DECISIONS => {
                 let (service, caller) = self.artifact_call(context)?;
                 Ok(service.agent_get_decisions(&caller, arguments)?)
+            }
+            tools::ARTIFACT_READ => {
+                let (service, caller) = self.artifact_call(context)?;
+                Ok(service.agent_read(&caller, arguments)?)
             }
             tools::BRIEFING_READ => self.briefing_read(context, arguments),
             tools::ARTIFACT_RENDER_CHECK => {
@@ -3008,6 +3021,7 @@ impl AgentToolsService {
             },
             "callerIsLead": self.chat_is_lead(&context.grant.chat_id),
             "effectiveInstructions": agent.effective_instructions,
+            "effectiveDefaults": effective_defaults(&snapshot, &item.id),
             "openUserActionRequests": agent.open_user_action_requests,
             "userActionRequests": snapshot.user_action_requests.iter().filter(|r| r.chat_id == context.grant.chat_id).collect::<Vec<_>>(),
             "note": "You may create children under this item or its descendants, set their \
@@ -4817,6 +4831,7 @@ impl AgentToolsService {
             requests: &requests,
             include_archived: args.include_archived,
             include_completed: args.include_completed,
+            include_effective: args.include_effective_instructions,
             max_depth,
         };
         let mut count = 0usize;
@@ -4831,6 +4846,7 @@ impl AgentToolsService {
             "maxDepth": max_depth,
             "includeArchived": args.include_archived,
             "includeCompleted": args.include_completed,
+            "includeEffectiveInstructions": args.include_effective_instructions,
             "itemCount": count,
             "truncated": truncated,
             "tree": tree,
@@ -5461,6 +5477,25 @@ pub(crate) struct WorkerSwap {
 }
 
 /// One `work_outline_read_subtree` walk.
+/// The model defaults a launch on `item_id` resolves per launch role (C11):
+/// `{worker|reviewer|lead: {model, effort, contextWindow}}`, each field
+/// `{value, source}` as `create_chat` resolves it with no explicit choice.
+fn effective_defaults(snapshot: &mast_proto::WorkOutlineSnapshot, item_id: &str) -> Value {
+    let mut defaults = serde_json::Map::new();
+    for role in [mast_proto::LaunchRole::Worker, mast_proto::LaunchRole::Reviewer, mast_proto::LaunchRole::Lead] {
+        let resolved = mast_proto::resolve(snapshot, item_id, role, &mast_proto::ExplicitChoice::default());
+        defaults.insert(
+            role.as_str().to_owned(),
+            json!({
+                "model": resolved.model,
+                "effort": resolved.effort,
+                "contextWindow": resolved.context_window,
+            }),
+        );
+    }
+    Value::Object(defaults)
+}
+
 struct SubtreeWalk<'a> {
     snapshot: &'a mast_proto::WorkOutlineSnapshot,
     workspace: &'a WorkspaceHost,
@@ -5468,6 +5503,7 @@ struct SubtreeWalk<'a> {
     requests: &'a HashMap<&'a str, Vec<&'a mast_proto::UserActionRequestView>>,
     include_archived: bool,
     include_completed: bool,
+    include_effective: bool,
     max_depth: u32,
 }
 
@@ -5558,6 +5594,10 @@ impl SubtreeWalk<'_> {
         });
         if item.archived_at.is_some() {
             node["archived"] = json!(true);
+        }
+        if self.include_effective {
+            node["effectiveInstructions"] = json!(self.snapshot.effective_instructions(id));
+            node["effectiveDefaults"] = effective_defaults(self.snapshot, id);
         }
         if chats.1 > 0 {
             node["chatsOmitted"] = json!(chats.1);

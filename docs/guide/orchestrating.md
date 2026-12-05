@@ -252,6 +252,7 @@ On a big project the workers pile up. A worker is **finished** (`archivable: tru
 - Keep the coordinator thin. A long-lived coordinator with a huge context is the most expensive chat you have. Keep state in a doc in the repo. Mast hands a coordinator off by itself once its context reaches the Space's token limit (250,000 by default), so you do not need to restart it by hand.
 - Put big or noisy work (screenshots, design rounds, long searches) in workers.
 - Long Required Action details come back cut short. Use `read_chat` on the action's origin chat for the full text.
+- Workers and reviewers read quota (usage only), artifacts of their Space (`artifact_read`) and an item's effective instructions and model defaults themselves, so they do not need the coordinator to relay them.
 
 ## Role colours
 

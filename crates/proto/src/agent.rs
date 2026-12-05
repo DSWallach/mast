@@ -1480,6 +1480,9 @@ pub mod agent_tools {
         /// ancestor's within its project, plus the project's readable Living Doc rows.
         pub const ARTIFACT_GET_PLAN: &str = "artifact_get_plan";
         pub const ARTIFACT_GET_DECISIONS: &str = "artifact_get_decisions";
+        /// Read-only: one artifact of the caller's Space by id (metadata and the
+        /// text of one kept revision). Every role may call it.
+        pub const ARTIFACT_READ: &str = "artifact_read";
         /// Read part of the pinned plan the caller reads (its item's, else its project's), cut at headings.
         pub const CONTEXT_READ_SLICE: &str = "context_read_slice";
         /// Read-only: the latest results artifact of one scheduled task, or of
@@ -1528,10 +1531,11 @@ pub mod agent_tools {
         pub const SWAP_WORKER: &str = "swap_worker";
 
         /// The planning artifact tools, in catalog order.
-        pub const ARTIFACTS: [&str; 8] = [
+        pub const ARTIFACTS: [&str; 9] = [
             ARTIFACT_PUBLISH,
             ARTIFACT_GET_PLAN,
             ARTIFACT_GET_DECISIONS,
+            ARTIFACT_READ,
             CONTEXT_READ_SLICE,
             BRIEFING_READ,
             ARTIFACT_RENDER_CHECK,
@@ -2402,6 +2406,17 @@ pub mod agent_tools {
             tool: tools::ARTIFACT_GET_DECISIONS,
             required: &[p("artifactId", "decision sheet artifact id")],
             optional: &[],
+            example: r#"{"artifactId": "<artifact id>"}"#,
+        },
+        ToolUsage {
+            tool: tools::ARTIFACT_READ,
+            required: &[p("artifactId", "artifact id or mast-artifact: link in your Space")],
+            optional: &[
+                p("revision", "a kept revision; default current"),
+                p("metadataOnly", "true skips the content"),
+                p("offset", "byte offset; nextOffset of the previous page"),
+                p("maxBytes", "page size, at most 49152"),
+            ],
             example: r#"{"artifactId": "<artifact id>"}"#,
         },
         ToolUsage {

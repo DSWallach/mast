@@ -16469,3 +16469,62 @@ async fn a_nested_manager_reaches_the_live_enclosing_managers_and_its_parent() {
     assert!(deep_up.contains(&successor), "{deep_up:?}");
     assert!(!deep_up.contains(&CHAT.to_owned()), "the superseded holder is not reachable: {deep_up:?}");
 }
+
+/// C11: `read_subtree` with `includeEffectiveInstructions` gives each listed
+/// item the instructions and model defaults a launch there resolves, the same
+/// as `read_current` shows for the caller's own item; reach is unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn read_subtree_includes_effective_instructions_and_defaults_on_request() {
+    let rig = rig().await;
+    let root_a = create_item(&rig, "op-a", "Feature A", None).await;
+    let child = create_item(&rig, "op-a-child", "Step", Some(&root_a)).await;
+    let root_b = create_item(&rig, "op-b", "Feature B", None).await;
+    add_instruction(&rig, "ins-a", json!({ "type": "workItem", "workItemId": root_a }), "Run the linter.").await;
+    add_instruction(&rig, "ins-child", json!({ "type": "workItem", "workItemId": child }), "Write the test first.").await;
+    assign_chat(&rig, "assign-caller", CHAT, &root_a).await;
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-1", SPACE, &rig.core.device_id);
+    let token = lease.token().to_owned();
+
+    let plain = tool(&rig, &token, "work_outline_read_subtree", json!({})).await.unwrap();
+    assert!(plain["tree"].get("effectiveInstructions").is_none(), "{plain}");
+    assert!(plain["tree"].get("effectiveDefaults").is_none(), "{plain}");
+
+    let read = tool(&rig, &token, "work_outline_read_subtree", json!({ "includeEffectiveInstructions": true }))
+        .await
+        .unwrap();
+    assert_eq!(read["includeEffectiveInstructions"], true);
+    let snap = snapshot(&rig);
+    let root = &read["tree"];
+    let step = &root["children"][0];
+    assert_eq!(step["id"], child);
+    for node in [root, step] {
+        let id = node["id"].as_str().unwrap();
+        assert_eq!(node["effectiveInstructions"], json!(snap.effective_instructions(id)), "{id}");
+        for (role, key) in [
+            (mast_proto::LaunchRole::Worker, "worker"),
+            (mast_proto::LaunchRole::Reviewer, "reviewer"),
+            (mast_proto::LaunchRole::Lead, "lead"),
+        ] {
+            let resolved = mast_proto::resolve(&snap, id, role, &mast_proto::ExplicitChoice::default());
+            assert_eq!(node["effectiveDefaults"][key]["model"], json!(resolved.model), "{id} {key}");
+            assert_eq!(node["effectiveDefaults"][key]["effort"], json!(resolved.effort), "{id} {key}");
+        }
+    }
+    let texts: Vec<_> = step["effectiveInstructions"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["text"].as_str().unwrap())
+        .collect();
+    assert!(texts.contains(&"Run the linter.") && texts.contains(&"Write the test first."), "{texts:?}");
+
+    // read_current shows the same for the caller's own item.
+    let current = tool(&rig, &token, "work_outline_read_current", json!({})).await.unwrap();
+    assert_eq!(current["effectiveInstructions"], root["effectiveInstructions"]);
+    assert_eq!(current["effectiveDefaults"], root["effectiveDefaults"]);
+
+    // A sibling stays out of reach.
+    let refused = tool(&rig, &token, "work_outline_read_subtree",
+        json!({ "workItemId": root_b, "includeEffectiveInstructions": true })).await.unwrap_err();
+    assert!(refused.contains("work-outline/unauthorized"), "{refused}");
+}

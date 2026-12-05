@@ -269,12 +269,12 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: agent_tool_names::QUOTA_STATUS,
-            description: "Read this device's cached account quota windows and any recorded token totals for your chat.",
+            description: "Read this device's cached account quota windows and any recorded token totals for your chat. A current Manager, Lead or Coordinator (and a Space admin or the personal assistant) gets the full account view; every other chat gets the usage view: harness, plan, active and usage windows per account, with an opaque `accountRef` instead of the account's email, name, organization and id (`view` says which).",
             input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
         },
         ToolDef {
             name: agent_tool_names::READ_CURRENT,
-            description: "Your chat's Work Outline item: title, status, path, children, the effective instructions it inherits, and its open user action requests. Null when your chat is not associated with an item. In Spaces with Linear turned on, also `linearIssue` (the linked Linear ticket of the item or its nearest ancestor, including its description) and `linearProject` (the nearest linked Linear project).",
+            description: "Your chat's Work Outline item: title, status, path, children, the effective instructions it inherits, its effectiveDefaults (the model, effort and context window a Worker, Reviewer or Lead launched there resolves, with each value's source), and its open user action requests. Null when your chat is not associated with an item. In Spaces with Linear turned on, also `linearIssue` (the linked Linear ticket of the item or its nearest ancestor, including its description) and `linearProject` (the nearest linked Linear project).",
             input_schema: json!({ "type": "object", "properties": {} }),
         },
         ToolDef {
@@ -286,7 +286,8 @@ pub(super) fn work_outline_catalog() -> Vec<ToolDef> {
                     "workItemId": { "type": "string", "description": "Your chat's item, a descendant, or any item inside your project. Defaults to the project's worker destination, else your chat's item." },
                     "maxDepth": { "type": "integer", "minimum": 0, "maximum": 8, "default": 4, "description": "Levels of descendants below the item to include." },
                     "includeArchived": { "type": "boolean", "default": false, "description": "Also list archived items and chats." },
-                    "includeCompleted": { "type": "boolean", "default": false, "description": "Also list completed items and their subtrees." }
+                    "includeCompleted": { "type": "boolean", "default": false, "description": "Also list completed items and their subtrees." },
+                    "includeEffectiveInstructions": { "type": "boolean", "default": false, "description": "Also give each listed item its effectiveInstructions (as work_outline_read_current shows them) and effectiveDefaults (the model, effort and context window a Worker, Reviewer or Lead launched there resolves, with each value's source)." }
                 }
             }),
         },
@@ -689,6 +690,22 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
             input_schema: json!({"type": "object", "properties": {"artifactId": {"type": "string"}}, "required": ["artifactId"]}),
         },
         ToolDef {
+            name: agent_tool_names::ARTIFACT_READ,
+            description: "Read one artifact of your Space by id (a mast-artifact: link works too): its metadata (title, kind, role, workItemId, chatId, deviceId, pinnedAsPlan, archived, currentRevision, revisions with note, time and size) and the text of the current or a chosen revision. Text is paged: at most 49152 bytes per call; when `truncated` is true, call again with `offset` set to `nextOffset`. `contentAvailable` false means the bytes are not on this device (another device's artifact, or a revision no longer stored) or are not text; `contentNote` says which. Pass `metadataOnly` to skip the content. Artifacts of other Spaces are not found.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "artifactId": { "type": "string", "description": "The artifact id or its mast-artifact: link." },
+                    "revision": { "type": "integer", "minimum": 1, "description": "A kept revision; defaults to the current one." },
+                    "metadataOnly": { "type": "boolean", "default": false },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Byte offset into the content (nextOffset of the previous page)." },
+                    "maxBytes": { "type": "integer", "minimum": 1, "maximum": 49152, "description": "Page size; defaults to 49152." }
+                },
+                "required": ["artifactId"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDef {
             name: agent_tool_names::CONTEXT_READ_SLICE,
             description: mast_proto::context_slice::TOOL_DESCRIPTION,
             input_schema: mast_proto::context_slice::tool_input_schema(),
@@ -1026,10 +1043,37 @@ pub(crate) enum ToolCatalogProfile {
     Compact,
 }
 
-const WORKER_TOOLS: [&str; 27] = mast_proto::context_slice::WORKER_TOOL_NAMES;
+const WORKER_TOOLS: [&str; 29] = mast_proto::context_slice::WORKER_TOOL_NAMES;
 
 pub(crate) fn worker_catalog(role: Option<AgentRoleProfile>) -> bool {
     role == Some(AgentRoleProfile::Worker)
+}
+
+/// Who a catalog is for: the chat's role, and whether the chat is the user's
+/// personal assistant (the only chat that may call `mast_manage`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CatalogIdentity {
+    pub(crate) role: Option<AgentRoleProfile>,
+    pub(crate) personal_assistant: bool,
+}
+
+impl CatalogIdentity {
+    pub(crate) fn of(origin: Option<&mast_proto::agent_tools::AgentOrigin>) -> Self {
+        Self {
+            role: origin.and_then(|origin| origin.catalog_role),
+            personal_assistant: origin.is_some_and(|origin| origin.personal_assistant),
+        }
+    }
+}
+
+/// [`tool_visible`] for a whole identity: `mast_manage` is listed only for
+/// the personal assistant, so other chats never see a tool the engine
+/// refuses them (C11).
+pub(crate) fn tool_visible_to(identity: CatalogIdentity, name: &str) -> bool {
+    if name == mast_proto::mast_management::TOOL && !identity.personal_assistant {
+        return false;
+    }
+    tool_visible(identity.role, name)
 }
 
 pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
@@ -1037,11 +1081,6 @@ pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
         return mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&name);
     }
     match name {
-        // Declared once in `work_outline_catalog`; visible to coordinators only.
-        "quota_status" => matches!(
-            role,
-            Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead | AgentRoleProfile::Coordinator)
-        ),
         // Orchestrators move workers; a Worker or Verifier never sees it.
         agent_tool_names::SWAP_WORKER => matches!(
             role,
@@ -1118,7 +1157,7 @@ impl ToolCatalogProfile {
                 tool.description = "Read your work item, status, effective instructions and open user action requests. Returns null if unassigned.";
             }
             agent_tool_names::READ_SUBTREE => {
-                tool.description = "Read your item (or workItemId) and descendants with chats and open requests. includeCompleted=true adds completed subtrees.";
+                tool.description = "Read your item (or workItemId) and descendants with chats and open requests. includeCompleted=true adds completed subtrees; includeEffectiveInstructions=true adds instructions and model defaults.";
             }
             agent_tool_names::HEALTH => {
                 tool.description = "Read-only cleanup checks for your work item or a descendant using cached Linear and PR facts.";
@@ -1222,6 +1261,9 @@ impl ToolCatalogProfile {
             }
             agent_tool_names::ARTIFACT_GET_DECISIONS => {
                 tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions.";
+            }
+            agent_tool_names::ARTIFACT_READ => {
+                tool.description = "Read one artifact of your Space by artifactId: metadata and paged text (offset=nextOffset while truncated). metadataOnly skips content.";
             }
             agent_tool_names::BRIEFING_READ => {
                 tool.description = "Scheduled-task briefings, needYou count; kind=manager-status|edition. task: one; index:true: run times.";

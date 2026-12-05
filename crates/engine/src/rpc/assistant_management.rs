@@ -37,7 +37,12 @@ impl EngineRpc {
             .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
         if !origin.personal_assistant {
             return Err(RpcError::Failed(
-                "unauthorized: mast_manage requires the user-designated personal assistant".into(),
+                "unauthorized: mast_manage requires the user-designated personal assistant. \
+                 Other chats read quota with quota_status, artifacts of their Space with \
+                 artifact_read, and effective instructions and model defaults with \
+                 work_outline_read_subtree (includeEffectiveInstructions) or \
+                 work_outline_read_current"
+                    .into(),
             ));
         }
         let args: ManagementCall = parse_params(call.arguments.clone()).map_err(|error| match error {

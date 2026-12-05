@@ -100,6 +100,43 @@ use wire_parameters::*;
 /// [`EngineRpc::handle`] costs stack on every RPC, twice when the assistant
 /// bridge re-enters `handle`. Awaiting the box keeps only a pointer there.
 #[inline(never)]
+/// The `quota_status` usage view (C11): what a chat without a coordinating
+/// role may see. Each account keeps its harness, plan, active flag, sign-in
+/// state and usage windows; its id, email, name, organization and label are
+/// replaced by an opaque `accountRef`, and warnings lose their text (it names
+/// the account).
+fn quota_usage_view(result: &mut serde_json::Value) {
+    for key in ["accounts", "managedAccounts"] {
+        let Some(accounts) = result.get_mut(key).and_then(serde_json::Value::as_array_mut) else { continue };
+        for account in accounts.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+            let reference = account
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(|id| quota_account_ref(key, id));
+            for field in ["id", "email", "displayName", "organization", "label", "savedAt"] {
+                account.remove(field);
+            }
+            if let Some(reference) = reference {
+                account.insert("accountRef".into(), reference.into());
+            }
+        }
+    }
+    if let Some(warnings) = result.get_mut("warnings").and_then(serde_json::Value::as_array_mut) {
+        for warning in warnings.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+            warning.remove("message");
+        }
+    }
+}
+
+/// A stable, opaque stand-in for an account id: the same account gets the
+/// same reference on every read, and the id cannot be read back from it.
+fn quota_account_ref(kind: &str, id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("mast-quota-account-ref\0{kind}\0{id}").as_bytes());
+    let hex: String = digest.iter().take(6).map(|byte| format!("{byte:02x}")).collect();
+    format!("acct-{hex}")
+}
+
 fn boxed_future<'a, T, Fut>(make: impl FnOnce() -> Fut) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>
 where
     Fut: std::future::Future<Output = T> + Send + 'a,
@@ -1278,7 +1315,7 @@ impl EngineRpc {
         &self,
         params: &mast_proto::agent_tools::AgentToolCallParams,
     ) -> Result<serde_json::Value, RpcError> {
-        let chat_id = self
+        let (chat_id, full_view) = self
             .agent_tools
             .authorize_quota_status(params)
             .map_err(|e| RpcError::Failed(e.to_wire_message()))?;
@@ -1324,6 +1361,10 @@ impl EngineRpc {
             }
             Err(error) => tracing::warn!(target: "usage", %error, "quota broker unavailable"),
         }
+        if !full_view {
+            quota_usage_view(&mut result);
+        }
+        result["view"] = if full_view { "full" } else { "usage" }.into();
         Ok(result)
     }
 

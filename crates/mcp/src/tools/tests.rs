@@ -591,7 +591,17 @@ async fn management_is_discoverable_and_forwarded_with_the_run_token() {
             .unwrap()
             .contains(&json!("ScheduledTasks"))
     );
+    // C11: only the personal assistant may call it; other chats are refused
+    // before the engine sees the call.
     agent
+        .call(
+            mast_proto::mast_management::TOOL,
+            json!({"method":"ScheduledTasks", "params":{"action":"list"}}),
+        )
+        .await
+        .unwrap_err();
+    assert!(world.agent_calls(mast_proto::mast_management::TOOL).is_empty());
+    tools(world.clone(), Some(ASSISTANT_TOKEN))
         .call(
             mast_proto::mast_management::TOOL,
             json!({"method":"ScheduledTasks", "params":{"action":"list"}}),
@@ -600,7 +610,7 @@ async fn management_is_discoverable_and_forwarded_with_the_run_token() {
         .unwrap();
     let calls = world.agent_calls(mast_proto::mast_management::TOOL);
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["token"], BETA_TOKEN);
+    assert_eq!(calls[0]["token"], ASSISTANT_TOKEN);
     assert_eq!(calls[0]["arguments"]["method"], "ScheduledTasks");
 }
 

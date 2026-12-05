@@ -612,6 +612,11 @@ impl Tools {
         Ok(self.mast.authenticate().await?.and_then(|origin| origin.catalog_role))
     }
 
+    /// The caller's role and personal-assistant designation, for catalog filtering.
+    pub(crate) async fn catalog_identity(&self) -> anyhow::Result<tool_catalog::CatalogIdentity> {
+        Ok(tool_catalog::CatalogIdentity::of(self.mast.authenticate().await?.as_ref()))
+    }
+
     /// The original tools, plus the Work Outline agent tools when the
     /// engine injected this server with a token.
     pub fn list(&self) -> Vec<ToolDef> {
@@ -752,7 +757,7 @@ impl Tools {
         }
         let origin = self.mast.authenticate().await.map_err(|e| e.to_string())?;
         let origin = origin.as_ref();
-        if !tool_catalog::tool_visible(origin.and_then(|origin| origin.catalog_role), name) {
+        if !tool_catalog::tool_visible_to(tool_catalog::CatalogIdentity::of(origin), name) {
             return Err("tool is not available to this role".into());
         }
         // `create_chat` and `send_message` without a key get one derived from
@@ -2910,7 +2915,7 @@ fn visible_tools(origin: Option<&AgentOrigin>, names: &[&'static str]) -> Value 
     let Some(origin) = origin else { return json!([]) };
     json!(names
         .iter()
-        .filter(|name| tool_catalog::tool_visible(origin.catalog_role, name))
+        .filter(|name| tool_catalog::tool_visible_to(tool_catalog::CatalogIdentity::of(Some(origin)), name))
         .collect::<Vec<_>>())
 }
 

@@ -4201,3 +4201,68 @@ async fn a_new_revision_tells_the_publish_hook_and_an_unchanged_one_does_not() {
     let expected: Vec<_> = row.revisions.iter().rev().map(|r| (id.clone(), r.hash.clone())).collect();
     assert_eq!(seen, expected);
 }
+
+/// C11: `artifact_read` reads any artifact of the caller's Space by id (or
+/// mast-artifact: link), metadata plus paged text of a kept revision, and
+/// treats another Space's artifact as not found.
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_read_pages_kept_revisions_within_the_callers_space() {
+    let rig = rig().await;
+    let path = rig.worktree.join("notes.md");
+    std::fs::write(&path, "# Notes\nfirst revision\n").unwrap();
+    let published = publish(&rig, &rig.token, json!({"path": path, "title": "Notes", "role": "doc", "note": "first", "idempotencyKey": "read-1"})).await;
+    let id = published["artifactId"].as_str().unwrap().to_owned();
+    let second = "# Notes\nsecond revision, with é\n";
+    std::fs::write(&path, second).unwrap();
+    publish(&rig, &rig.token, json!({"path": path, "title": "Notes", "role": "doc", "note": "second", "idempotencyKey": "read-2"})).await;
+
+    // Another chat of the same Space, on another work item, reads it.
+    let current = tool(&rig, &rig.other_token, "artifact_read", json!({"artifactId": id})).await.unwrap();
+    assert_eq!(current["title"], "Notes");
+    assert_eq!(current["workItemId"], rig.item);
+    assert_eq!(current["currentRevision"], 2);
+    assert_eq!(current["revision"], 2);
+    assert_eq!(current["revisions"].as_array().unwrap().len(), 2);
+    assert_eq!(current["revisions"][0]["note"], "first");
+    assert_eq!(current["contentAvailable"], true);
+    assert_eq!(current["content"], second);
+    assert_eq!(current["truncated"], false);
+    assert!(current.get("nextOffset").is_none());
+
+    let first = tool(&rig, &rig.lone_token, "artifact_read", json!({"artifactId": format!("mast-artifact:{id}"), "revision": 1})).await.unwrap();
+    assert_eq!(first["content"], "# Notes\nfirst revision\n");
+
+    let meta = tool(&rig, &rig.token, "artifact_read", json!({"artifactId": id, "metadataOnly": true})).await.unwrap();
+    assert!(meta.get("content").is_none() && meta.get("contentAvailable").is_none(), "{meta}");
+
+    // Paging walks the text on character boundaries.
+    let mut text = String::new();
+    let mut offset = 0;
+    loop {
+        let page = tool(&rig, &rig.token, "artifact_read", json!({"artifactId": id, "offset": offset, "maxBytes": 5})).await.unwrap();
+        let chunk = page["content"].as_str().unwrap();
+        assert!(chunk.len() <= 5 || chunk.chars().count() == 1, "{page}");
+        text.push_str(chunk);
+        if page["truncated"] == false {
+            break;
+        }
+        offset = page["nextOffset"].as_u64().unwrap() as usize;
+    }
+    assert_eq!(text, second);
+
+    let missing = tool(&rig, &rig.token, "artifact_read", json!({"artifactId": id, "revision": 9})).await.unwrap_err();
+    assert!(missing.contains("kept revisions: 1, 2"), "{missing}");
+    let unknown = tool(&rig, &rig.token, "artifact_read", json!({"artifactId": id, "path": "x"})).await.unwrap_err();
+    assert!(unknown.contains("path"), "{unknown}");
+
+    // A chat of another Space does not see it.
+    let elsewhere = rig.root.join("elsewhere");
+    git_init(&elsewhere);
+    mutate(&rig.client, json!({ "op": "createSpace", "spaceId": "space-2", "deviceId": rig.core.device_id,
+        "path": elsewhere.to_string_lossy() })).await;
+    mutate(&rig.client, json!({ "op": "createChat", "chatId": "chat-elsewhere", "spaceId": "space-2",
+        "deviceId": rig.core.device_id, "cwd": elsewhere.to_string_lossy() })).await;
+    let lease = rig.core.sessions.agent_tokens().mint("chat-elsewhere", "run-9", "space-2", &rig.core.device_id);
+    let refused = tool(&rig, lease.token(), "artifact_read", json!({"artifactId": id})).await.unwrap_err();
+    assert!(refused.contains("not found in this Space"), "{refused}");
+}

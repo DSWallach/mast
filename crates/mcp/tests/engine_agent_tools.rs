@@ -979,7 +979,6 @@ async fn workers_and_verifiers_keep_the_reach_mcp_resolves_through_internal_call
                 "prompt": "go", "config": config })),
             ("hand_off_orchestrator", json!({ "idempotencyKey": "hand", "summary": "take over" })),
             ("chat_queue_child_turn", json!({ "chatId": "x", "idempotencyKey": "turn", "prompt": "go" })),
-            ("quota_status", json!({})),
             ("mast_manage", json!({})),
         ] {
             let refused = admin
@@ -990,6 +989,13 @@ async fn workers_and_verifiers_keep_the_reach_mcp_resolves_through_internal_call
                 .to_string();
             assert!(refused.contains("not available to this role"), "{tool}: {refused}");
         }
+        // C11: quota_status is listed for both, with the usage view (no account identity).
+        let quota = admin
+            .call(mast_proto::agent_tools::TOOL_CALL_METHOD,
+                json!({ "token": token, "tool": "quota_status", "arguments": {} }))
+            .await
+            .expect("a Worker or Verifier reads quota");
+        assert_eq!(quota["view"], "usage", "{quota}");
         // `final_handback` is behind the same gate and let through: it fails on its own checks.
         let handback = admin
             .call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({ "token": token,

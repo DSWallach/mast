@@ -33,6 +33,8 @@ If the selected account is signed out, the chat preflight offers **Sign in…** 
 
 The **Space accounts** section of **Settings → Accounts** lists each account with its usage windows.
 
+Chats read the same windows with the `quota_status` tool. A chat that holds a Manager, Lead or Coordinator role, a Space admin chat and your personal assistant see the accounts as this page does. Every other chat, workers and reviewers included, sees the usage only: harness, plan and windows per account, under an opaque reference instead of the email address, name, organization or label.
+
 ### Per-model windows
 
 Besides the 5-hour **Session** and **Week** windows, an account shows every other window its provider reports, each under its own label:

@@ -306,9 +306,10 @@ The queue is off until `<engine data dir>/build-queue.json` (`~/.mast/build-queu
 
 The tool catalog a chat sees depends on its live role. A Worker sees a short list
 (its own reads, `report_to_parent`, `send_message`, user action requests, artifact
-publishing, `review_publish`, friction, the `build_*` tools, `run_command`,
+publishing and `artifact_read`, `quota_status` (usage view), `review_publish`, friction, the `build_*` tools, `run_command`,
 `command_status`, `await_background`, `directive_propose`, and `approved_build_verdict`). A Verifier (a reviewer or spec auditor)
-sees a read-and-review list: chat and plan reads, `report_to_parent`,
+sees a read-and-review list: chat and plan reads, `artifact_read`,
+`quota_status` (usage view), `report_to_parent`,
 `review_get`, `review_publish`, friction, `bind_chat_worktree`,
 `command_status`, `await_background`, `build_list`, `build_status` and
 `build_log`, and `approved_build_verdict` (a reviewer with this profile records
@@ -375,7 +376,11 @@ agent-tool` calls that dispatcher without the catalog filter, so for those tools
 the role lists do not apply to it; `mast-mcp`'s own reach rules still do. A
 Manager or Lead sees the full catalog except the
 user-only `mast_manage` and `admin` tools and the workflow-pack tools; a chat
-with no role sees the ordinary catalog. The role is re-read from the engine on
+with no role sees the ordinary catalog. `mast_manage` is listed, and callable
+through `mast-mcp`, only for the personal assistant; the engine also refuses it
+for any other chat, and its refusal names the scoped reads every chat has
+(`quota_status`, `artifact_read`, `work_outline_read_subtree` with
+`includeEffectiveInstructions`). The role is re-read from the engine on
 each listing, so a hand-off or an archived scope changes what a chat sees without
 a restart. Schemas are compact, and visibility never replaces the engine's own
 authorization of a call.
@@ -512,9 +517,17 @@ growth in that harness's recorded tokens; otherwise usage is unknown. Fresh
 fallback estimates keep their existing diagnostic age and wake warnings but
 cannot authorize dispatch. The call itself still changes no work.
 
-`quota_status` takes no arguments, is listed only
-for Managers and Leads, and the engine refuses it unless the chat currently holds
-a Manager or Lead role whose scope item is not archived. The same call works from
+`quota_status` takes no arguments and is listed for every chat. The reply's
+`view` says what the caller may see. A chat that currently holds a Manager, Lead
+or Coordinator role whose scope item is not archived, a Space admin, and the
+personal assistant get `"full"`: the account caches as the Accounts page shows
+them. Every other chat, Workers and Verifiers included, gets `"usage"`: each
+account (and each entry of `managedAccounts`) keeps its harness, plan, active
+and signed-in flags and usage windows, but its `id`, `email`, `displayName`,
+`organization` and `label` are replaced by `accountRef`, an opaque reference
+that stays the same between reads. Warnings keep their harness and lose their
+text. `broker`, `wake` and `chatTokenTotals` are the same in both views, and
+neither view forces a usage probe. The same call works from
 a shell as `mast agent-tool quota_status --json '{}'` (`--peer <name>` uses a
 saved pairing).
 
@@ -883,6 +896,17 @@ less by default. Each has an opt-in to get everything.
   `omitted` appear when some were left out), cuts `whatHappened`, `workaround`
   and `suggestion` to 300 characters (`<field>Truncated: true`) and leaves out
   `occurrenceHistory`. `full: true` lifts the text cut and returns history.
+- `artifact_read {artifactId, revision?, metadataOnly?, offset?, maxBytes?}`
+  reads one artifact of the caller's Space by id or `mast-artifact:` link; an
+  artifact of another Space, or an unknown id, is `notFound` alike. The reply
+  has the artifact's metadata (`title`, `kind`, `role`, `workItemId`, `chatId`,
+  `deviceId`, `pinnedAsPlan`, `archived`, `currentRevision`, and `revisions`
+  with `revision`, `note`, `at`, `sizeBytes`) and, unless `metadataOnly`, the
+  text of the current or the named kept revision: `content`, `offset`,
+  `totalBytes`, `truncated` and, when truncated, `nextOffset`. A page is at
+  most 48 KiB (`maxBytes` lowers it) and ends on a character boundary.
+  `contentAvailable: false` with a `contentNote` means the bytes are on another
+  device, are no longer stored, or are not text. It writes nothing.
 - `artifact_render_check` returns at most 4 KiB of JSON. Its `warnings` array
   contains up to 20 diagnostics, each at most 200 characters, with render
   errors listed first and prefixed with `Error:`. The byte limit can reduce

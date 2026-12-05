@@ -916,7 +916,8 @@ server for the duration of each run. These are the Work Outline tools:
 
 | Tool | Does |
 | --- | --- |
-| `work_outline_read_current` | Read the Chat's item and effective instructions. |
+| `work_outline_read_current` | Read the Chat's item, effective instructions and `effectiveDefaults` (the model, effort and context window a Worker, Reviewer or Lead launched there resolves, each with its source). |
+| `work_outline_read_subtree` | Read the item (or a descendant, or another item of the project) and the tree below it. `includeEffectiveInstructions: true` adds `effectiveInstructions` and `effectiveDefaults` to each listed item. |
 | `work_outline_create_child` | Create a child item (Pending or Active). |
 | `work_outline_associate_current_chat` | Associate the calling Chat with an item. |
 | `work_outline_set_status` | Mark an item Active or Completed. Setting a waiting reason that names the user, a decision, approval or input while no Required Action is open under the item still applies and adds an advisory `warnings` array. |

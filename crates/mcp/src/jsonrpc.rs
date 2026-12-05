@@ -13,7 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::tools::Tools;
-use crate::tools::tool_catalog::{ToolCatalogProfile, tool_visible, worker_catalog};
+use crate::tools::tool_catalog::{ToolCatalogProfile, tool_visible, tool_visible_to, worker_catalog};
 
 /// Protocol revisions this server knows. The client's requested revision
 /// is echoed when it is one of these; otherwise the newest is offered and
@@ -224,15 +224,16 @@ async fn handle_request_with_catalog(
         }
         "ping" => ok_response(id, json!({})),
         "tools/list" => {
-            let Ok(role) = tools.catalog_role().await else {
+            let Ok(identity) = tools.catalog_identity().await else {
                 return error_response(
                     id,
                     CATALOG_UNAVAILABLE,
                     "Could not authenticate tool catalog",
                 );
             };
+            let role = identity.role;
             let mut definitions = tools.list();
-            definitions.retain(|tool| tool_visible(role, tool.name));
+            definitions.retain(|tool| tool_visible_to(identity, tool.name));
             let profile = if matches!(role, Some(mast_proto::AgentRoleProfile::Worker | mast_proto::AgentRoleProfile::Verifier)) {
                 ToolCatalogProfile::Compact
             } else {
@@ -253,14 +254,14 @@ async fn handle_request_with_catalog(
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return error_response(id, INVALID_PARAMS, "tools/call needs a tool name");
             };
-            let Ok(role) = tools.catalog_role().await else {
+            let Ok(identity) = tools.catalog_identity().await else {
                 return error_response(
                     id,
                     CATALOG_UNAVAILABLE,
                     "Could not authenticate tool catalog",
                 );
             };
-            if !tool_visible(role, name) || !tools.has(name) {
+            if !tool_visible_to(identity, name) || !tools.has(name) {
                 return error_response(id, INVALID_PARAMS, &format!("unknown tool: {name}"));
             }
             let arguments = params
@@ -404,6 +405,7 @@ mod catalog_tests {
     #[derive(Default)]
     struct CatalogEngine {
         role: Mutex<Option<AgentRoleProfile>>,
+        personal_assistant: Mutex<bool>,
     }
 
     #[async_trait::async_trait]
@@ -413,6 +415,7 @@ mod catalog_tests {
                 AUTHENTICATE_METHOD => Ok(RpcReply::Value(json!({
                     "chatId": "child", "runId": "run", "spaceId": "space", "deviceId": "device",
                     "catalogRole": *self.role.lock().unwrap(),
+                    "personalAssistant": *self.personal_assistant.lock().unwrap(),
                 }))),
                 mast_proto::agent_tools::TOOL_CALL_METHOD => {
                     Ok(RpcReply::Value(json!({"forwarded": true})))
@@ -758,7 +761,7 @@ mod catalog_tests {
             }
         }
         // The Verifier catalog is unchanged by the ledger. It gains only the reviewer's verdict tool.
-        assert_eq!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.len(), 18);
+        assert_eq!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.len(), 20);
         assert!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&mast_proto::agent_tools::tools::APPROVED_BUILD_VERDICT));
         assert!(!mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&mast_proto::agent_tools::tools::APPROVED_BUILD_CONTROL));
         let tools = Tools::new(Arc::new(Mast::with_client(
@@ -815,20 +818,39 @@ mod catalog_tests {
         assert!(!mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&"swap_worker"));
     }
 
+    /// C11: every chat reads quota (the engine trims it to the usage view)
+    /// and artifacts of its Space.
     #[test]
-    fn quota_status_is_visible_only_to_coordinators() {
+    fn quota_status_and_artifact_read_are_visible_to_every_role() {
         use AgentRoleProfile::*;
-        for (role, visible) in [
-            (None, false),
-            (Some(Worker), false),
-            (Some(Verifier), false),
-            (Some(Admin), false),
-            (Some(SpaceManager), false),
-            (Some(Lead), true),
-            (Some(Manager), true),
-        ] {
-            assert_eq!(tool_visible(role, "quota_status"), visible, "{role:?}");
+        for role in [None, Some(Worker), Some(Verifier), Some(Admin), Some(SpaceManager), Some(Lead), Some(Manager), Some(Coordinator)] {
+            assert!(tool_visible(role, "quota_status"), "{role:?}");
+            assert!(tool_visible(role, "artifact_read"), "{role:?}");
         }
+    }
+
+    /// C11: `mast_manage` is listed and callable only for the personal assistant.
+    #[tokio::test]
+    async fn mast_manage_is_listed_only_for_the_personal_assistant() {
+        use crate::tools::tool_catalog::CatalogIdentity;
+        use AgentRoleProfile::*;
+        let tool = mast_proto::mast_management::TOOL;
+        for role in [None, Some(Worker), Some(Verifier), Some(Admin), Some(SpaceManager), Some(Lead), Some(Manager), Some(Coordinator)] {
+            assert!(!tool_visible_to(CatalogIdentity { role, personal_assistant: false }, tool), "{role:?}");
+        }
+        assert!(tool_visible_to(CatalogIdentity { role: None, personal_assistant: true }, tool));
+
+        let engine = Arc::new(CatalogEngine::default());
+        let tools = agent_tools(engine.clone());
+        let listed = |response: Value| -> bool {
+            response["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == tool)
+        };
+        let list = || handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(1), "tools/list", json!({}));
+        assert!(!listed(list().await));
+        let call = handle_request_with_catalog(&tools, ToolCatalogProfile::Full, json!(2), "tools/call", json!({"name": tool, "arguments": {}})).await;
+        assert_eq!(call["error"]["code"], INVALID_PARAMS);
+        *engine.personal_assistant.lock().unwrap() = true;
+        assert!(listed(list().await));
     }
 
     #[tokio::test]

@@ -919,13 +919,6 @@ async fn quota_status_reads_account_caches_and_only_the_authorized_chat() {
     let quota = |token: &str| client.call(TOOL_CALL_METHOD, args(token));
 
     assert!(
-        quota(worker.token())
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("agent-tools/forbidden")
-    );
-    assert!(
         quota(&stale_token)
             .await
             .unwrap_err()
@@ -1071,6 +1064,47 @@ async fn quota_status_reads_account_caches_and_only_the_authorized_chat() {
             .unwrap()
             .get("chatTokenTotals")
             .is_none()
+    );
+
+    assert_eq!(result["view"], "full");
+
+    // C11: a chat without a coordinating role reads the usage view: the same
+    // windows, keyed by an opaque, stable accountRef, and no account identity.
+    let usage = quota(worker.token()).await.unwrap();
+    assert_eq!(usage["view"], "usage", "{usage}");
+    let text = usage.to_string();
+    assert!(!text.contains('@'), "{text}");
+    assert!(!text.contains("Managed fixture"), "{text}");
+    assert!(!text.contains(&managed.id), "{text}");
+    for (_, id, _) in &expected {
+        assert!(!text.contains(id.as_str()), "{text}");
+    }
+    let usage_accounts = usage["accounts"].as_array().unwrap();
+    assert_eq!(usage_accounts.len(), result["accounts"].as_array().unwrap().len());
+    for account in usage_accounts.iter().chain(usage["managedAccounts"].as_array().unwrap()) {
+        for field in ["id", "email", "displayName", "organization", "label"] {
+            assert!(account.get(field).is_none(), "{field}: {account}");
+        }
+        assert!(account["accountRef"].as_str().unwrap().starts_with("acct-"), "{account}");
+    }
+    for (harness, _, windows) in &expected {
+        assert!(
+            usage_accounts
+                .iter()
+                .any(|account| account["harness"] == json!(harness) && account["usageWindows"] == json!(windows)),
+            "{harness:?}: {usage}"
+        );
+    }
+    assert_eq!(usage["managedAccounts"][0]["usageWindows"], json!(expected[0].2));
+    assert_eq!(quota(worker.token()).await.unwrap()["accounts"], usage["accounts"], "accountRef is stable");
+    // Arguments are still checked for every caller.
+    assert!(
+        client
+            .call(TOOL_CALL_METHOD, json!({"token": worker.token(), "tool": QUOTA_STATUS, "arguments": {"force": true}}))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("empty object")
     );
 
     let (harness, id, windows) = &expected[0];
