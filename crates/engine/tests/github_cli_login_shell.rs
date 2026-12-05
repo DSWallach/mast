@@ -55,6 +55,10 @@ if [ "$GH_PROMPT_DISABLED" != "1" ]; then
   echo "interactive auth was not disabled" >&2
   exit 2
 fi
+if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
+  printf 'HTTP/2.0 200 OK\r\nX-Ratelimit-Remaining: 4000\r\n\r\n%s\n' '{"data":{"r0":{"defaultBranchRef":{"name":"main"},"h0":{"nodes":[{"number":90,"title":"Login shell pull request","url":"https://github.com/acme/zeron/pull/90","state":"OPEN","baseRefName":"main","headRefName":"feature/status","updatedAt":"2026-08-15T12:00:00Z","isCrossRepository":false,"headRepositoryOwner":{"login":"acme"}}]}}}}'
+  exit 0
+fi
 printf '%s\n' '[{"number":90,"title":"Login shell pull request","url":"https://github.com/acme/zeron/pull/90","state":"OPEN","baseRefName":"main","headRefName":"feature/status","updatedAt":"2026-08-15T12:00:00Z","isCrossRepository":false,"headRepositoryOwner":{"login":"acme"}}]'
 "##,
     );

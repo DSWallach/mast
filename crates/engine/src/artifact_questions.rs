@@ -45,6 +45,20 @@ pub const SAFETY_SWEEP: Duration = Duration::from_secs(300);
 /// tests all call `reconcile`, and two concurrent passes would both create a
 /// request for the same question.
 static PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Enable pass diagnostics for the ignored load benchmark.
+#[doc(hidden)]
+pub static BENCH_DIAGNOSTICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[doc(hidden)]
+pub static BENCH_BROAD_TRIGGER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Bench only: trigger on the whole chats kind generation (the ae0fd4a69 trigger).
+#[doc(hidden)]
+pub static BENCH_CHAT_KIND_TRIGGER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[doc(hidden)]
+pub static BENCH_PASS_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[doc(hidden)]
+pub static BENCH_PAUSE_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[doc(hidden)]
+pub static BENCH_PASS_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const KEY_PREFIX: &str = "artq:";
 /// Dedupe key of a Required Action about an options artifact's choice
 /// (`artopt:<artifactId>`); an agent raises it, a pick resolves it.
@@ -141,12 +155,14 @@ impl ArtifactQuestionSync {
     /// Required Action writes (create or resolve) plus recorded answers.
     pub fn reconcile_all(&self) -> usize {
         let ws = self.artifacts.workspace();
+        let chats: Option<std::collections::HashMap<_, _>> = ws.read_chats().ok()
+            .map(|rows| rows.into_iter().map(|chat| (chat.id.clone(), chat)).collect());
         let mut changes = 0;
         for artifact in ws.all_artifacts() {
             if artifact.device_id != self.artifacts.device_id() {
                 continue;
             }
-            changes += self.reconcile(&artifact.id);
+            changes += self.reconcile_with_chats(&artifact.id, chats.as_ref());
         }
         changes
     }
@@ -159,18 +175,42 @@ impl ArtifactQuestionSync {
         let ws = self.artifacts.workspace().clone();
         let mut changes = ws.watch_changes();
         tokio::spawn(async move {
+            let diagnose = BENCH_DIAGNOSTICS.load(std::sync::atomic::Ordering::Relaxed)
+                || std::env::var_os("MAST_ARTIFACT_SYNC_BENCH").is_some();
+            let mut previous_kinds: Vec<(&'static str, u64)> = Vec::new();
             let mut sweep = tokio::time::interval(SAFETY_SWEEP);
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             sweep.tick().await; // the boot pass below stands in for the first tick
-            let mut seen: Option<u64> = None;
+            let mut seen: Option<(u64, u64)> = None;
             loop {
                 // Read before the pass: our own writes move the marker, so one
                 // more pass runs (writing nothing) and the marker then settles.
-                let generation = ws.work_outline_kinds_generation();
+                let generation = if BENCH_BROAD_TRIGGER.load(std::sync::atomic::Ordering::Relaxed) {
+                    (ws.work_outline_kinds_generation(), 0)
+                } else if BENCH_CHAT_KIND_TRIGGER.load(std::sync::atomic::Ordering::Relaxed) {
+                    (ws.artifact_question_generation_by_chat_kind(), 0)
+                } else {
+                    ws.artifact_question_generation()
+                };
                 if seen != Some(generation) {
+                    if diagnose { BENCH_PASS_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+                    let started = std::time::Instant::now();
+                    let kinds = if diagnose { ws.outline_kind_generations() } else { Vec::new() };
+                    let changed: Vec<_> = kinds.iter().filter(|entry| !previous_kinds.contains(*entry)).map(|entry| entry.0).collect();
                     seen = Some(generation);
+                    if BENCH_PAUSE_PASS.load(std::sync::atomic::Ordering::Acquire) {
+                        BENCH_PASS_PAUSED.store(true, std::sync::atomic::Ordering::Release);
+                        while BENCH_PAUSE_PASS.load(std::sync::atomic::Ordering::Acquire) {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        BENCH_PASS_PAUSED.store(false, std::sync::atomic::Ordering::Release);
+                    }
                     let sync = sync.clone();
-                    let _ = tokio::task::spawn_blocking(move || sync.reconcile_all()).await;
+                    let result = tokio::task::spawn_blocking(move || sync.reconcile_all()).await;
+                    if diagnose {
+                        eprintln!("artifact-sync-bench generation={generation:?} kinds={changed:?} elapsed_ms={} writes={result:?}", started.elapsed().as_millis());
+                        previous_kinds = kinds;
+                    }
                     continue;
                 }
                 tokio::select! {
@@ -210,9 +250,8 @@ impl ArtifactQuestionSync {
             return 0;
         }
         let key = format!("{OPTION_KEY_PREFIX}{}", artifact.id);
-        let snapshot = self.outline.snapshot(&artifact.space_id);
-        let open: Vec<UserActionRequestView> = snapshot
-            .user_action_requests
+        let requests_in_space = self.question_requests(&artifact.space_id);
+        let open: Vec<UserActionRequestView> = requests_in_space
             .iter()
             .filter(|r| r.work_item_id == item && r.is_open())
             .filter(|r| r.dedupe_key.as_deref() == Some(key.as_str()))
@@ -230,6 +269,10 @@ impl ArtifactQuestionSync {
 
     /// Reconcile one artifact; see the module docs.
     pub fn reconcile(&self, artifact_id: &str) -> usize {
+        self.reconcile_with_chats(artifact_id, None)
+    }
+
+    fn reconcile_with_chats(&self, artifact_id: &str, chats: Option<&std::collections::HashMap<String, mast_proto::Chat>>) -> usize {
         let _pass = PASS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -244,20 +287,19 @@ impl ArtifactQuestionSync {
             return 0;
         }
         if artifact.kind == mast_proto::ArtifactKind::DecisionSheet {
-            return self.reconcile_sheet(&artifact, &item);
+            return self.reconcile_sheet(&artifact, &item, chats);
         }
         if !(artifact.pinned_as_plan || artifact.role.as_deref() == Some("plan")) {
             return 0;
         }
         let questions = self.artifacts.plan_questions(&artifact);
         let sheet_revision = self.artifacts.plan_sheet_revision(&artifact);
-        let snapshot = self.outline.snapshot(&artifact.space_id);
-        let origin = self.origin_for(&artifact);
+        let requests_in_space = self.question_requests(&artifact.space_id);
+        let origin = self.origin_for(&artifact, chats);
         let approval_key = approval_key(&artifact.id);
         let mut changes = 0;
         let prefix = format!("{KEY_PREFIX}{}:", artifact.id);
-        let requests: Vec<&UserActionRequestView> = snapshot
-            .user_action_requests
+        let requests: Vec<&UserActionRequestView> = requests_in_space
             .iter()
             .filter(|r| r.work_item_id == item)
             .filter(|r| {
@@ -354,11 +396,11 @@ impl ArtifactQuestionSync {
         }).collect();
         open.retain(|question| !covered.contains(&question.id.to_ascii_uppercase()));
 
-        let approvals: Vec<_> = snapshot.user_action_requests.iter()
+        let approvals: Vec<_> = requests_in_space.iter()
             .filter(|r| r.work_item_id == item && !r.deduped && (r.dedupe_key.as_deref() == Some(approval_key.as_str()) || refers_to_plan_approval(r, &artifact)))
             .collect();
         let existing = approvals.iter().find(|r| r.is_open()).copied().or_else(|| {
-            snapshot.user_action_requests.iter().find(|r| r.work_item_id == item && r.is_unresolved() && refers_to_plan_approval(r, &artifact))
+            requests_in_space.iter().find(|r| r.work_item_id == item && r.is_unresolved() && refers_to_plan_approval(r, &artifact))
         });
         let text = if open.is_empty() {
             format!("Approve plan: {}", one_line(&artifact.title))
@@ -421,15 +463,15 @@ impl ArtifactQuestionSync {
     }
 
     /// Keep one Required Action for all unanswered rows in a sheet.
-    fn reconcile_sheet(&self, artifact: &ArtifactView, item: &str) -> usize {
+    fn reconcile_sheet(&self, artifact: &ArtifactView, item: &str, chats: Option<&std::collections::HashMap<String, mast_proto::Chat>>) -> usize {
         let Ok(bytes) = self.artifacts.current_bytes(artifact) else { return 0; };
         let Ok(source) = std::str::from_utf8(&bytes) else { return 0; };
         let Ok(sheet) = mast_proto::decision_sheet::DecisionSheet::parse(source) else { return 0; };
         let open: Vec<_> = sheet.decision_rows().into_iter()
             .filter(|row| row.status.state == "open" && !artifact.decisions.iter().any(|decision| decision.row_id == row.id && decision.revision == artifact.current_revision)).collect();
         let key = format!("artsheet:{}", artifact.id);
-        let snapshot = self.outline.snapshot(&artifact.space_id);
-        let requests: Vec<_> = snapshot.user_action_requests.iter()
+        let requests_in_space = self.question_requests(&artifact.space_id);
+        let requests: Vec<_> = requests_in_space.iter()
             .filter(|request| request.work_item_id == item && request.dedupe_key.as_deref() == Some(key.as_str()))
             .collect();
         let text = truncate(&format!("Decide {} open rows in {}", open.len(), one_line(&artifact.title)), user_action_limits::MAX_REQUEST_TEXT_CHARS);
@@ -441,7 +483,7 @@ impl ArtifactQuestionSync {
                 changes += self.resolve(request, "No open rows left in the sheet".to_owned()) as usize;
             } else if !current && !request.deduped {
                 current = true;
-                let origin = self.origin_for(artifact);
+                let origin = self.origin_for(artifact, chats);
                 if request.text != text || request.info.as_deref() != Some(info.as_str())
                     || request.chat_id != origin.chat_id || request.origin_kind != origin.kind {
                     changes += self.update(request, &origin, text.clone(), info.clone()) as usize;
@@ -453,7 +495,7 @@ impl ArtifactQuestionSync {
             .find_map(|line| line.strip_prefix("Revision ").and_then(|value| value.parse::<u32>().ok()))).max();
         let newer_revision = resolved.is_empty() || newest_revision.is_some_and(|revision| artifact.current_revision > revision);
         if !open.is_empty() && !current && newer_revision {
-            changes += self.create(item, &self.origin_for(artifact), text, info, key) as usize;
+            changes += self.create(item, &self.origin_for(artifact, chats), text, info, key) as usize;
         }
         changes
     }
@@ -496,11 +538,13 @@ impl ArtifactQuestionSync {
 
     /// The Chat that published the latest revision, when it is live and in
     /// the artifact's Space; else the artifact's first publisher; else system.
-    fn origin_for(&self, artifact: &ArtifactView) -> UserActionRequestOrigin {
+    fn origin_for(&self, artifact: &ArtifactView, chats: Option<&std::collections::HashMap<String, mast_proto::Chat>>) -> UserActionRequestOrigin {
         let ws = self.artifacts.workspace();
         let candidates = artifact.current_owner_chat_id().into_iter().chain(artifact.chat_id.as_deref());
         for chat_id in candidates {
-            let live = ws.chat(chat_id).ok().flatten().is_some_and(|c| {
+            let live = chats.and_then(|all| all.get(chat_id).cloned()).or_else(|| {
+                if chats.is_none() { ws.chat(chat_id).ok().flatten() } else { None }
+            }).is_some_and(|c| {
                 !c.archived && c.space_id.as_deref() == Some(artifact.space_id.as_str())
             });
             if live {
@@ -517,6 +561,14 @@ impl ArtifactQuestionSync {
             chat_id: String::new(),
             message_id: None,
             tool_call_id: None,
+        }
+    }
+
+    fn question_requests(&self, space: &str) -> Vec<UserActionRequestView> {
+        if BENCH_BROAD_TRIGGER.load(std::sync::atomic::Ordering::Relaxed) {
+            self.outline.snapshot(space).user_action_requests
+        } else {
+            self.artifacts.workspace().artifact_question_requests(space)
         }
     }
 
