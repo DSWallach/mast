@@ -158,18 +158,27 @@ impl GitProbe for ReposGitProbe {
 
     async fn checkout(&self, path: &Path) -> Option<CheckoutFacts> {
         let identity = self.repos.checkout_identity(path).await.ok()?;
-        let common = self
-            .repos
-            .git(
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                Some(path),
-            )
+        let probe = path.to_path_buf();
+        let from_fs = tokio::task::spawn_blocking(move || crate::repos::common_git_dir_from_fs(&probe))
             .await
-            .ok()?;
+            .ok()
+            .flatten();
+        let common = match from_fs {
+            Some(common) => common,
+            None => PathBuf::from(
+                self.repos
+                    .git(
+                        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                        Some(path),
+                    )
+                    .await
+                    .ok()?,
+            ),
+        };
         Some(CheckoutFacts {
             top_level: identity.root,
             git_dir: identity.git_dir,
-            common_dir: canonical(Path::new(&common)),
+            common_dir: canonical(&common),
             checkout_id: identity.id,
         })
     }
