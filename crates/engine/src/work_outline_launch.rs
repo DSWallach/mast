@@ -1702,7 +1702,7 @@ impl WorkItemLaunchService {
             }
         };
         if self.workspace.role_move_halts_before_rotation() {
-            return Err(conflict("test hook: the role move stopped before its rotation".into()));
+            return Err(conflict("test hook: the role move stopped before its rotation"));
         }
         let rotated = self.workspace.rotate_standing_role_for_move(source, target, operation_id).map_err(|detail| {
             // The registry still names the source: give it back exactly the
