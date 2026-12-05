@@ -12,7 +12,8 @@
 //! `MAST_ALLOW_SHARED_PROCESS_ENV_TESTS=1 cargo test -p mast-engine --profile installed --test engine session_load_bench -- --ignored --nocapture --exact session_load_bench::session_load_bench`
 //!
 //! Knobs: `MAST_LOAD_LIVE` (25 chats running turns), `MAST_LOAD_WAITERS`
-//! (8), `MAST_LOAD_CALLERS` (25), `MAST_LOAD_PHASE_SECS` (40),
+//! (8 `wait_for_turn` clients), `MAST_LOAD_WATCHERS` (2 GUI-like
+//! WatchChats + WatchSessions subscribers), `MAST_LOAD_CALLERS` (25), `MAST_LOAD_PHASE_SECS` (40),
 //! `MAST_LOAD_TICK_MS` (100: one text delta per tick per chat),
 //! `MAST_LOAD_CHATS` (1373, synthetic only), `MAST_LOAD_PHASES`
 //! (comma list of idle,traffic,waiters,callers,callers_only),
@@ -407,6 +408,17 @@ async fn session_load_bench() {
             "traffic" => traffic_on.store(true, Ordering::Relaxed),
             "waiters" => {
                 traffic_on.store(true, Ordering::Relaxed);
+                // GUI-like subscribers: hold WatchChats and WatchSessions
+                // open and drain every frame.
+                for i in 0..env_num("MAST_LOAD_WATCHERS", 2) as usize {
+                    for method in [mast_rpc::methods::WATCH_CHATS, mast_rpc::methods::WATCH_SESSIONS] {
+                        let mast = Arc::new(mast_mcp::Mast::new(url.clone(), Some(token_of(i))));
+                        waiters.push(client_rt.spawn(async move {
+                            let Ok(mut rx) = mast.subscribe(method, json!({})).await else { return };
+                            while rx.recv().await.is_some() {}
+                        }));
+                    }
+                }
                 for (i, chat_id) in seeded.idle_chats.iter().enumerate() {
                     let mast = Arc::new(mast_mcp::Mast::new(url.clone(), Some(token_of(i))));
                     let chat = core.workspace.chat(chat_id).unwrap().unwrap();
