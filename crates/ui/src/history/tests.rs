@@ -22,6 +22,7 @@ fn chat(id: &str, cwd: &str, checkout_id: &str) -> mast_proto::Chat {
         standing_role_successor: None,
         launch_role: None,
         hand_off_from: None,
+        handed_off_to: None,
         space_id: None,
         last_seen_at: None,
         room_gen: None,

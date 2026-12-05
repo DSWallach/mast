@@ -477,6 +477,7 @@ mod tests {
                 standing_role_successor: None,
                 launch_role: None,
                 hand_off_from: None,
+                handed_off_to: None,
                 id: "a".into(), device_id: "local".into(), title: None, archived: false,
                 cwd: Some("/file-repo".into()), branch: None, checkout_id: Some("file-checkout".into()),
                 source_context: None, config: None, last_message_preview: None, last_message_at: None,

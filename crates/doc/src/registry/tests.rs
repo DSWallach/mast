@@ -279,6 +279,7 @@ pub(super) fn chat(id: &str, device_id: &str) -> Chat {
         standing_role_successor: None,
         launch_role: None,
         hand_off_from: None,
+        handed_off_to: None,
         parent_chat_id: Some("parent-chat".into()),
         side_of: None,
         followup_of: None,

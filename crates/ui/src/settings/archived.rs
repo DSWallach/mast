@@ -363,6 +363,7 @@ mod tests {
             standing_role_successor: None,
             launch_role: None,
             hand_off_from: None,
+            handed_off_to: None,
             parent_chat_id: None,
             side_of: None,
             followup_of: None,

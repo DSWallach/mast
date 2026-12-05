@@ -1499,6 +1499,9 @@ impl Composer {
             let mut prefix = None;
             let draft = if handed_off {
                 let from = self.current_key.clone();
+                // The live input is the predecessor's draft; any snapshot
+                // parked when the chat was last left is stale.
+                self.drafts.remove(&from);
                 self.carry_hand_off_material(&from, &key);
                 let waiting = self.drafts.remove(&key).unwrap_or_default();
                 if wizard_up {
@@ -2828,55 +2831,52 @@ impl Render for Composer {
     }
 }
 
+/// The chat a terminal hand-off made out of `chat_id`, read only from the
+/// marker on the chat's own row: `handedOffTo`, or a rotated standing role's
+/// successor. A hand-off that left the chat open records neither, so a later
+/// ordinary archive of that chat is not mistaken for a hand-off.
+fn superseded_by<'a>(chats: &'a [mast_proto::Chat], chat_id: &str) -> Option<&'a str> {
+    let chat = chats.iter().find(|chat| chat.id == chat_id)?;
+    [chat.handed_off_to.as_deref(), chat.standing_role_successor.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|to| !to.is_empty() && !to.starts_with(mast_proto::STANDING_ROLE_PROVISIONAL_PREFIX))
+}
+
+/// The chats a finished hand-off chain leads `from` through, in order: empty
+/// for a live chat or one no hand-off ended, else each recorded successor,
+/// followed while it is archived too.
+fn hand_off_chain<'a>(chats: &'a [mast_proto::Chat], from: &'a str) -> Vec<&'a str> {
+    let archived = |id: &str| chats.iter().any(|chat| chat.id == id && chat.archived);
+    let mut chain = Vec::new();
+    if from.is_empty() || !archived(from) {
+        return chain;
+    }
+    let mut current = from;
+    while let Some(next) = superseded_by(chats, current) {
+        if next == from || chain.contains(&next) {
+            break;
+        }
+        chain.push(next);
+        current = next;
+        if !archived(current) {
+            break;
+        }
+    }
+    chain
+}
+
 /// True when `to` took over from chat `from` by a finished hand-off: `from`
-/// is archived, and `to` records `from` as its hand-off source or is where
-/// `from`'s standing role now lives. A live `from` keeps its draft: the user
-/// may still be working there.
+/// is archived and its recorded hand-off chain leads to `to`. A live `from`
+/// keeps its draft: the user may still be working there.
 fn is_hand_off_successor(chats: &[mast_proto::Chat], from: &str, to: &str) -> bool {
-    if from.is_empty() || to.is_empty() || from == to {
-        return false;
-    }
-    if !chats.iter().any(|chat| chat.id == from && chat.archived) {
-        return false;
-    }
-    chats
-        .iter()
-        .any(|chat| chat.id == to && chat.hand_off_from.as_deref() == Some(from))
-        || mast_proto::StandingRole::resolve_current(chats, from) == to
+    !to.is_empty() && hand_off_chain(chats, from).contains(&to)
 }
 
 /// Where an archived chat's parked composer material belongs: the end of its
-/// hand-off chain (the standing role's current chat, else the newest chat
-/// recording it as its hand-off source, followed while those are archived
-/// too). `None` for a live chat or one with no successor.
+/// recorded hand-off chain. `None` for a live chat or one no hand-off ended.
 fn parked_hand_off_target(chats: &[mast_proto::Chat], from: &str) -> Option<String> {
-    let archived = |id: &str| chats.iter().any(|chat| chat.id == id && chat.archived);
-    if !archived(from) {
-        return None;
-    }
-    let mut current = from.to_owned();
-    for _ in 0..=chats.len() {
-        let role = mast_proto::StandingRole::resolve_current(chats, &current);
-        let next = if role != current {
-            Some(role.to_owned())
-        } else {
-            chats
-                .iter()
-                .filter(|chat| chat.hand_off_from.as_deref() == Some(current.as_str()))
-                .max_by_key(|chat| (!chat.archived, chat.created_at))
-                .map(|chat| chat.id.clone())
-        };
-        match next {
-            Some(next) if next != current && next != from => {
-                current = next;
-                if !archived(&current) {
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
-    (current != from).then_some(current)
+    hand_off_chain(chats, from).last().map(|to| (*to).to_owned())
 }
 
 /// Both drafts, the successor's first, separated by a blank line.

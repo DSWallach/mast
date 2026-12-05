@@ -475,6 +475,12 @@ pub struct Chat {
     /// chat's successor (the chat whose `hand_off_from` is its id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hand_off_from: Option<String>,
+    /// Set once a hand-off ended this chat (archived it): the chat that took
+    /// over, read from the chat's own `handedOffTo` marker. A hand-off that
+    /// left the chat open records nothing, so a later ordinary archive is
+    /// not mistaken for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_off_to: Option<String>,
 }
 
 impl Chat {
@@ -1635,6 +1641,7 @@ mod tests {
             standing_role_successor: None,
             launch_role: None,
             hand_off_from: None,
+            handed_off_to: None,
             space_id: None,
             last_seen_at: None,
             room_gen: None,

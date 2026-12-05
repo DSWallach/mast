@@ -820,6 +820,9 @@ pub(crate) struct RawChat {
     /// `fromChatId` is read, leniently.
     #[serde(default, rename = "orchestratorHandOff")]
     orchestrator_hand_off: Option<serde_json::Value>,
+    /// Terminal hand-off marker on the predecessor's own row.
+    #[serde(default)]
+    handed_off_to: Option<String>,
 }
 
 /// Decode a chat row's `config` leniently: unknown enum values (a newer
@@ -899,6 +902,7 @@ impl From<RawChat> for Chat {
                 .and_then(|provenance| provenance.get("fromChatId"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
+            handed_off_to: raw.handed_off_to.filter(|to| !to.is_empty()),
         }
     }
 }
@@ -1023,6 +1027,7 @@ mod tests {
             standing_role_successor: None,
             launch_role: None,
             hand_off_from: None,
+            handed_off_to: None,
             parent_chat_id: Some("parent-chat".into()),
             side_of: None,
             followup_of: None,
@@ -1060,6 +1065,19 @@ mod tests {
             assert_eq!(listed.len(), 1, "launchRole {bad} dropped the row from the list");
             assert_eq!(listed[0].launch_role, expected, "listed launchRole {bad}");
         }
+    }
+
+    #[test]
+    fn the_terminal_hand_off_marker_reads_onto_the_chat() {
+        let doc = WorkspaceDoc::new();
+        doc.upsert_chat(&chat("c1", "dev-a")).unwrap();
+        assert_eq!(doc.chat("c1").unwrap().unwrap().handed_off_to, None);
+        doc.row("chats", "c1").unwrap().insert("handedOffTo", "c2").unwrap();
+        doc.doc.commit();
+        assert_eq!(doc.chat("c1").unwrap().unwrap().handed_off_to.as_deref(), Some("c2"));
+        // A full-row upsert of a copy without the marker leaves it.
+        doc.upsert_chat(&chat("c1", "dev-a")).unwrap();
+        assert_eq!(doc.read_chats().unwrap()[0].handed_off_to.as_deref(), Some("c2"));
     }
 
     fn space(id: &str, device_id: &str, path: &str) -> Space {

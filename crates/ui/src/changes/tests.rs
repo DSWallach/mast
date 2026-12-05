@@ -1286,6 +1286,7 @@ fn chat(checkout: Option<&str>, device: &str, cwd: Option<&str>) -> Chat {
         standing_role_successor: None,
         launch_role: None,
         hand_off_from: None,
+        handed_off_to: None,
         side_of: None,
         followup_of: None,
         side_absorbed_through: None,

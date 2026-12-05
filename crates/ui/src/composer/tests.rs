@@ -964,6 +964,7 @@ fn queue_rpc_failure_shows_error_and_restores_text(cx: &mut gpui::TestAppContext
             standing_role_successor: None,
             launch_role: None,
             hand_off_from: None,
+            handed_off_to: None,
             parent_chat_id: None, space_id: None, last_seen_at: None, room_gen: None,
             side_of: None,
             followup_of: None,
@@ -3263,6 +3264,7 @@ fn scheduled_test_chat(id: &str) -> mast_proto::Chat {
         standing_role_successor: None,
         launch_role: None,
         hand_off_from: None,
+        handed_off_to: None,
         parent_chat_id: None,
         space_id: None,
         last_seen_at: None,
@@ -3501,6 +3503,7 @@ fn hand_off_of_a_chat_that_is_not_open_moves_its_parked_draft(cx: &mut gpui::Tes
 fn archived_hand_off(predecessor: &str, successor: &str) -> Vec<mast_proto::Chat> {
     let mut old = hand_off_chat(predecessor, None);
     old.archived = true;
+    old.handed_off_to = Some(successor.into());
     vec![old, hand_off_chat(successor, Some(predecessor))]
 }
 
@@ -3671,6 +3674,80 @@ fn a_late_archive_frame_during_a_queue_edit_joins_the_saved_draft(
     });
 }
 
+/// Re-review bug 1: leaving a chat parks a snapshot of its draft; coming back
+/// and editing must not let that stale snapshot ride along on a hand-off.
+#[gpui::test]
+fn a_hand_off_after_reopening_the_chat_carries_only_the_live_draft(
+    cx: &mut gpui::TestAppContext,
+) {
+    for (edit, expected) in [("abcd", "abcd"), ("", "")] {
+        let state = cx.new(|_| AppState::new());
+        state.update(cx, |state, _| {
+            state.apply_chats(vec![hand_off_chat("old", None), hand_off_chat("other", None)]);
+            state.selected_chat = Some("old".into());
+        });
+        let composer = cx.new(|cx| Composer::new(state, cx));
+        composer.update(cx, |composer, cx| {
+            composer.input.update(cx, |input, cx| input.set_text("abc", cx));
+            for key in ["other", "old"] {
+                composer.state.update(cx, |state, cx| state.select_chat(Some(key.into()), cx));
+                composer.on_state_changed(cx);
+            }
+            assert_eq!(composer.input.read(cx).text(), "abc");
+            composer.input.update(cx, |input, cx| input.set_text(edit, cx));
+            composer.state.update(cx, |state, cx| {
+                state.apply_chats_frame(hand_off_frame("old", "new"), cx);
+            });
+            composer.on_state_changed(cx);
+            assert_eq!(composer.current_key, "new");
+            assert_eq!(composer.input.read(cx).text(), expected);
+            assert!(!composer.drafts.contains_key("old"));
+            assert!(!composer.drafts.contains_key("new"));
+        });
+    }
+}
+
+/// Re-review bug 2: a hand-off with Archive unchecked leaves the old chat
+/// open; archiving it later is an ordinary archive, so its parked draft and
+/// files stay with it instead of moving to that earlier successor.
+#[gpui::test]
+fn an_ordinary_archive_after_a_declined_hand_off_keeps_the_parked_draft(
+    cx: &mut gpui::TestAppContext,
+) {
+    let state = cx.new(|_| AppState::new());
+    state.update(cx, |state, _| {
+        state.apply_chats(vec![
+            hand_off_chat("old", None),
+            hand_off_chat("new", Some("old")),
+            hand_off_chat("other", None),
+        ]);
+        state.selected_chat = Some("old".into());
+    });
+    let composer = cx.new(|cx| Composer::new(state, cx));
+    composer.update(cx, |composer, cx| {
+        composer.input.update(cx, |input, cx| input.set_text("keep me", cx));
+        composer.attachments.insert(
+            "old".into(),
+            vec![attachments::stage_png_bytes("image.png".into(), vec![1, 2, 3])],
+        );
+        composer.state.update(cx, |state, cx| state.select_chat(Some("other".into()), cx));
+        composer.on_state_changed(cx);
+        let mut old = hand_off_chat("old", None);
+        old.archived = true;
+        composer.state.update(cx, |state, cx| {
+            state.apply_chats_frame(
+                vec![old, hand_off_chat("new", Some("old")), hand_off_chat("other", None)],
+                cx,
+            );
+        });
+        composer.on_state_changed(cx);
+        assert_eq!(composer.drafts.get("old").map(String::as_str), Some("keep me"));
+        assert_eq!(composer.attachments.get("old").map(Vec::len), Some(1));
+        assert!(!composer.drafts.contains_key("new"));
+        assert!(!composer.attachments.contains_key("new"));
+    });
+}
+
 /// Review nit 4b: undoing the user's typing after landing on a successor
 /// with a waiting draft keeps that draft.
 #[gpui::test]
@@ -3722,8 +3799,23 @@ fn hand_off_successor_needs_a_recorded_link() {
     // A chain of archived hand-offs ends at the live chat.
     let mut chain = hand_off_frame("old", "mid");
     chain[1].archived = true;
+    chain[1].handed_off_to = Some("new".into());
     chain.push(hand_off_chat("new", Some("mid")));
     assert_eq!(parked_hand_off_target(&chain, "old").as_deref(), Some("new"));
+    // The pane may land on any chat along the chain.
+    assert!(is_hand_off_successor(&chain, "old", "mid"));
+    assert!(is_hand_off_successor(&chain, "old", "new"));
+    // A hand-off that left the chat open, then an ordinary archive: no
+    // terminal marker, so nothing follows the old successor link.
+    let mut declined = vec![hand_off_chat("old", None), hand_off_chat("new", Some("old"))];
+    declined[0].archived = true;
+    assert!(!is_hand_off_successor(&declined, "old", "new"));
+    assert_eq!(parked_hand_off_target(&declined, "old"), None);
+    // A provisional standing-role marker is not a successor yet.
+    let mut provisional = hand_off_frame("old", "new");
+    provisional[0].standing_role_successor =
+        Some(format!("{}x", mast_proto::STANDING_ROLE_PROVISIONAL_PREFIX));
+    assert_eq!(parked_hand_off_target(&provisional, "old"), None);
     assert_eq!(join_drafts("a".into(), "b".into()), "a\n\nb");
     assert_eq!(join_drafts(String::new(), "b".into()), "b");
     assert_eq!(join_drafts("a".into(), String::new()), "a");
