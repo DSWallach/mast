@@ -1065,19 +1065,23 @@ impl WorkspaceHost {
 
     // ── registry access helpers ─────────────────────────────────────────────
 
-    /// Run a mutation under the registry lock, then wake the publish/persist
-    /// task and push the write to the room.
+    /// Run a mutation under the registry lock, then, when it wrote anything,
+    /// wake the publish/persist task and push the write to the room. A
+    /// closure that wrote nothing (a check that found nothing to do) wakes
+    /// no watcher: every bump republishes the lists and re-runs each change
+    /// watcher.
     #[track_caller]
     fn mutate<R>(&self, f: impl FnOnce(&mut RegistryDoc) -> R) -> R {
         let site = std::panic::Location::caller();
-        let result = {
+        let (result, wrote) = {
             let mut timer = crate::perf_probe::LockTimer::at(site);
             let mut doc = lock(&self.inner.reg);
             timer.locked();
-            let before = crate::perf_probe::enabled().then(|| doc.generation());
+            let before = doc.generation();
             let result = f(&mut doc);
             self.inner.settle_if_local(&mut doc);
-            if let Some(before) = before {
+            let wrote = doc.generation() != before;
+            if crate::perf_probe::enabled() {
                 let at = format!("{}:{}", site.file(), site.line());
                 let kinds = doc.kinds_changed_since(before);
                 if kinds.is_empty() {
@@ -1088,11 +1092,13 @@ impl WorkspaceHost {
                 }
             }
             drop(doc);
-            result
+            (result, wrote)
         };
-        self.inner.bump_changed();
-        if let Some(room) = lock(&self.inner.room).as_ref() {
-            room.nudge();
+        if wrote {
+            self.inner.bump_changed();
+            if let Some(room) = lock(&self.inner.room).as_ref() {
+                room.nudge();
+            }
         }
         result
     }
@@ -2520,6 +2526,12 @@ impl WorkspaceHost {
                 ..Default::default()
             })
         })
+    }
+
+    /// Whether an assignment row names a work item for `chat_id` (one row
+    /// read; see `RegistryDoc::chat_has_item_assignment`).
+    pub fn chat_has_item_assignment(&self, chat_id: &str) -> bool {
+        self.read(|doc| doc.chat_has_item_assignment(chat_id))
     }
 
     /// The live work item `chat_id` is assigned to in `space_id` (the lookup

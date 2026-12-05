@@ -488,3 +488,16 @@ async fn writes_the_outline_cannot_see_reuse_the_cached_outline() {
     assert!(!Arc::ptr_eq(&second, &third));
     assert!(*third == mast_doc::materialize_work_outline(SPACES[0], &host.work_outline_inputs(SPACES[0])));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mutate_that_writes_nothing_wakes_no_watcher() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = open_host(dir.path());
+    let mut changes = host.watch_changes();
+    changes.mark_unchanged();
+    host.mutate(|doc| doc.generation());
+    let _ = host.mutate(|doc| doc.rename_chat("no-such-chat", "title"));
+    assert!(!changes.has_changed().unwrap(), "a no-op mutate must not wake watchers");
+    host.mutate(|doc| doc.upsert_chat(&new_chat("woken", Some("space-a"), 1))).unwrap();
+    assert!(changes.has_changed().unwrap(), "a real write wakes watchers");
+}

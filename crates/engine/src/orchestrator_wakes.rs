@@ -711,6 +711,10 @@ struct Inner {
     /// before it applies them (see [`OrchestratorWakes::test_pause_next_ingest`]).
     #[cfg(debug_assertions)]
     test_ingest_pause: Mutex<Option<IngestPause>>,
+    /// How many times a worker's turn end read its Space's outline (see
+    /// [`OrchestratorWakes::test_worker_ready_outline_reads`]).
+    #[cfg(debug_assertions)]
+    test_worker_ready_outline_reads: std::sync::atomic::AtomicU64,
     store: Option<PathBuf>,
     /// Ends the watchers: they hold the sessions/doc-host graph alive.
     cancel: tokio_util::sync::CancellationToken,
@@ -1034,6 +1038,8 @@ impl OrchestratorWakes {
                 test_clock_offset_ms: std::sync::atomic::AtomicI64::new(0),
                 #[cfg(debug_assertions)]
                 test_ingest_pause: Mutex::new(None),
+                #[cfg(debug_assertions)]
+                test_worker_ready_outline_reads: std::sync::atomic::AtomicU64::new(0),
                 store,
                 cancel: tokio_util::sync::CancellationToken::new(),
                 remote_reports: std::sync::OnceLock::new(),
@@ -1179,6 +1185,13 @@ impl OrchestratorWakes {
     #[doc(hidden)]
     pub fn test_pause_next_ingest(&self, chat_id: &str, pause: impl FnOnce() + Send + 'static) {
         *lock(&self.inner.test_ingest_pause) = Some((chat_id.to_owned(), Box::new(pause)));
+    }
+
+    /// How many times a worker's turn end read its Space's Work Outline.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_worker_ready_outline_reads(&self) -> u64 {
+        self.inner.test_worker_ready_outline_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn spawn_watchers(&self) {
@@ -2499,6 +2512,12 @@ impl OrchestratorWakes {
             && !(limited && session.status == SessionStatus::Errored)) {
             return;
         }
+        // Only a Chat an item is assigned to is ever continued: check the one
+        // assignment row before reading every Chat and materializing the
+        // Space's outline, which an unassigned Chat's turn end never needs.
+        if !self.inner.workspace.chat_has_item_assignment(worker) {
+            return;
+        }
         let Ok(chats) = self.inner.workspace.read_chats() else {
             return;
         };
@@ -2514,6 +2533,8 @@ impl OrchestratorWakes {
             return;
         };
         self.ingest_chats(&chats).await;
+        #[cfg(debug_assertions)]
+        self.inner.test_worker_ready_outline_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let workspace = self.inner.workspace.clone();
         let Ok(snapshot) = tokio::task::spawn_blocking(move || {
             workspace.work_outline_snapshot_shared(&space_id)
