@@ -104,13 +104,38 @@ pub trait CheckoutChangeRequestLookup: Send + Sync {
         &self,
         source: &CheckoutSourceContext,
     ) -> Result<Option<ChangeRequestSummary>, ChangeRequestError>;
+
+    /// Resolve several checkouts at once. Implementations that can batch
+    /// provider calls (one request per repository) override this; the default
+    /// resolves one by one.
+    async fn resolve_github_sources(
+        &self,
+        sources: &[CheckoutSourceContext],
+    ) -> Vec<Result<Option<ChangeRequestSummary>, ChangeRequestError>> {
+        let mut results = Vec::with_capacity(sources.len());
+        for source in sources {
+            results.push(self.resolve_github_source(source).await);
+        }
+        results
+    }
 }
+
+/// How long an inspected checkout is reused while its Git files are unchanged.
+const INSPECT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+
+type InspectCache = std::sync::Mutex<
+    std::collections::HashMap<PathBuf, (CheckoutFingerprint, std::time::Instant, CheckoutSourceContext)>,
+>;
 
 /// Host-side resolver. All subprocesses run on the device that owns `cwd`.
 #[derive(Clone)]
 pub struct ChangeRequestResolver {
     inspector: GitCheckoutInspector,
     github: GitHubCli,
+    /// One GraphQL call per repository for every due checkout; `None` keeps
+    /// the per-selector `gh pr list` path.
+    batcher: Option<Arc<crate::github_batch::PrBatcher>>,
+    inspected: Arc<InspectCache>,
 }
 
 impl ChangeRequestResolver {
@@ -119,6 +144,21 @@ impl ChangeRequestResolver {
         Self {
             inspector: GitCheckoutInspector::new(runner.clone()),
             github: GitHubCli::with_runner(runner),
+            batcher: Some(Arc::new(crate::github_batch::PrBatcher::system())),
+            inspected: Arc::default(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_parts(
+        runner: Arc<dyn ProcessRunner>,
+        batcher: Option<Arc<crate::github_batch::PrBatcher>>,
+    ) -> Self {
+        Self {
+            inspector: GitCheckoutInspector::new(runner.clone()),
+            github: GitHubCli::with_runner(runner),
+            batcher,
+            inspected: Arc::default(),
         }
     }
 
@@ -135,11 +175,56 @@ impl ChangeRequestResolver {
     }
 
     /// Inspect Git separately so callers can key caches before a provider request.
+    ///
+    /// The answer is reused while the checkout's HEAD, config, packed refs and
+    /// remote HEAD files are unchanged (and for at most
+    /// [`INSPECT_CACHE_TTL`]), so a watcher polling every few seconds does not
+    /// spawn seven `git` processes per poll.
     pub async fn inspect_checkout(
         &self,
         cwd: &Path,
     ) -> Result<CheckoutSourceContext, ChangeRequestError> {
-        self.inspector.inspect(cwd).await
+        let key = cwd.to_path_buf();
+        let cached = self
+            .inspected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
+        if let Some((fingerprint, at, context)) = cached
+            && at.elapsed() < INSPECT_CACHE_TTL
+        {
+            let remote = context.branch.remote_name.clone();
+            let probe = key.clone();
+            let current = tokio::task::spawn_blocking(move || {
+                CheckoutFingerprint::read(&probe, remote.as_deref())
+            })
+            .await
+            .ok()
+            .flatten();
+            if current.as_ref() == Some(&fingerprint) {
+                return Ok(context);
+            }
+        }
+        let context = self.inspector.inspect(cwd).await?;
+        let remote = context.branch.remote_name.clone();
+        let probe = key.clone();
+        let fingerprint = tokio::task::spawn_blocking(move || {
+            CheckoutFingerprint::read(&probe, remote.as_deref())
+        })
+        .await
+        .ok()
+        .flatten();
+        let mut inspected = self.inspected.lock().unwrap_or_else(|e| e.into_inner());
+        match fingerprint {
+            Some(fingerprint) => {
+                inspected.insert(key, (fingerprint, std::time::Instant::now(), context.clone()));
+            }
+            None => {
+                inspected.remove(&key);
+            }
+        }
+        Ok(context)
     }
 
     /// Resolve an already-inspected checkout without repeating Git subprocesses.
@@ -147,13 +232,163 @@ impl ChangeRequestResolver {
         &self,
         source: &CheckoutSourceContext,
     ) -> Result<Option<ChangeRequestSummary>, ChangeRequestError> {
-        if source.branch.host.is_none()
-            || source.branch.owner.is_none()
-            || source.branch.repository.is_none()
-        {
-            return Err(ChangeRequestError::UnsupportedRepository);
+        self.resolve_github_sources(std::slice::from_ref(source))
+            .await
+            .pop()
+            .unwrap_or(Err(ChangeRequestError::CommandFailed))
+    }
+
+    /// Resolve every source with one provider call per repository (and host
+    /// back-off honoured: a host that recently rate-limited us is not asked).
+    pub async fn resolve_github_sources(
+        &self,
+        sources: &[CheckoutSourceContext],
+    ) -> Vec<Result<Option<ChangeRequestSummary>, ChangeRequestError>> {
+        use crate::github_batch::{self, Fields, RepoId, Target};
+        let mut results: Vec<Option<Result<Option<ChangeRequestSummary>, ChangeRequestError>>> =
+            vec![None; sources.len()];
+        let mut pending: Vec<(usize, RepoId)> = Vec::new();
+        for (index, source) in sources.iter().enumerate() {
+            let (Some(host), Some(owner), Some(repository)) = (
+                source.branch.host.as_deref(),
+                source.branch.owner.as_deref(),
+                source.branch.repository.as_deref(),
+            ) else {
+                results[index] = Some(Err(ChangeRequestError::UnsupportedRepository));
+                continue;
+            };
+            if source.branch.head_selectors.is_empty() {
+                results[index] = Some(Ok(None));
+                continue;
+            }
+            if github_batch::blocked_for(host).is_some() {
+                results[index] = Some(Err(ChangeRequestError::RateLimited));
+                continue;
+            }
+            pending.push((index, RepoId::new(host, owner, repository)));
         }
-        self.github.find_for_branch(source).await
+
+        match &self.batcher {
+            None => {
+                for (index, repo) in &pending {
+                    let result = self.github.find_for_branch(&sources[*index]).await;
+                    if result == Err(ChangeRequestError::RateLimited) {
+                        github_batch::note_rate_limited(&repo.host, None);
+                    }
+                    results[*index] = Some(result);
+                }
+            }
+            Some(batcher) => {
+                let mut wanted: std::collections::HashMap<RepoId, Vec<Target>> =
+                    std::collections::HashMap::new();
+                for (index, repo) in &pending {
+                    wanted
+                        .entry(repo.clone())
+                        .or_default()
+                        .push(Target::Head(sources[*index].branch.head_branch.clone()));
+                }
+                let answers = batcher.fetch(&wanted, Fields::Summary).await;
+                for (index, repo) in &pending {
+                    let source = &sources[*index];
+                    results[*index] = Some(match answers.get(repo) {
+                        None => Err(ChangeRequestError::CommandFailed),
+                        Some(Err(error)) => Err(batch_error(error)),
+                        Some(Ok(answer)) if !answer.found => Err(ChangeRequestError::CommandFailed),
+                        Some(Ok(answer)) => {
+                            let candidates: Vec<GhPullRequest> = answer
+                                .heads
+                                .get(&source.branch.head_branch)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|value| serde_json::from_value(value.clone()).ok())
+                                .collect();
+                            let default_branch = source
+                                .default_branch
+                                .clone()
+                                .or_else(|| answer.default_branch.clone());
+                            select_pull_request(
+                                self.github.provider(),
+                                source,
+                                default_branch.as_deref(),
+                                candidates,
+                            )
+                        }
+                    });
+                }
+            }
+        }
+        results
+            .into_iter()
+            .map(|result| result.unwrap_or(Err(ChangeRequestError::CommandFailed)))
+            .collect()
+    }
+}
+
+fn batch_error(error: &crate::github_batch::BatchError) -> ChangeRequestError {
+    use crate::github_batch::BatchError;
+    match error {
+        BatchError::RateLimited { .. } => ChangeRequestError::RateLimited,
+        BatchError::Authentication => ChangeRequestError::Authentication,
+        BatchError::CliUnavailable => ChangeRequestError::CliUnavailable,
+        BatchError::Timeout => ChangeRequestError::Timeout,
+        BatchError::Failed => ChangeRequestError::CommandFailed,
+    }
+}
+
+/// Size and mtime of the files `GitCheckoutInspector::inspect` reads: HEAD
+/// (branch), the configs (upstream, remotes, push default), packed refs and
+/// the remote's HEAD (default branch). Any change means "inspect again".
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CheckoutFingerprint(Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)>);
+
+impl CheckoutFingerprint {
+    /// `None` when the layout cannot be read without git (then never cache).
+    fn read(cwd: &Path, remote: Option<&str>) -> Option<Self> {
+        if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some() {
+            return None;
+        }
+        let start = std::fs::canonicalize(cwd).ok()?;
+        let (dot_git, git_dir) = start.ancestors().find_map(|dir| {
+            let dot_git = dir.join(".git");
+            let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+            if meta.is_dir() {
+                Some((dot_git.clone(), dot_git))
+            } else if meta.is_file() {
+                let text = std::fs::read_to_string(&dot_git).ok()?;
+                let target = text.lines().next()?.strip_prefix("gitdir:")?.trim().to_owned();
+                let target = Path::new(&target);
+                let git_dir = if target.is_absolute() { target.to_path_buf() } else { dir.join(target) };
+                Some((dot_git, git_dir))
+            } else {
+                None
+            }
+        })?;
+        let common = match std::fs::read_to_string(git_dir.join("commondir")) {
+            Ok(text) => {
+                let common = Path::new(text.trim());
+                if common.is_absolute() { common.to_path_buf() } else { git_dir.join(common) }
+            }
+            Err(_) => git_dir.clone(),
+        };
+        let mut files = vec![
+            dot_git,
+            git_dir.join("HEAD"),
+            git_dir.join("config.worktree"),
+            common.join("config"),
+            common.join("packed-refs"),
+        ];
+        if let Some(remote) = remote {
+            files.push(common.join("refs/remotes").join(remote).join("HEAD"));
+        }
+        let stamp = |path: &Path| {
+            std::fs::metadata(path).ok().and_then(|meta| Some((meta.len(), meta.modified().ok()?)))
+        };
+        // HEAD must exist; the rest may legitimately be absent.
+        stamp(&git_dir.join("HEAD"))?;
+        Some(Self(files.into_iter().map(|path| {
+            let mark = stamp(&path);
+            (path, mark)
+        }).collect()))
     }
 }
 
@@ -177,6 +412,13 @@ impl CheckoutChangeRequestLookup for ChangeRequestResolver {
         source: &CheckoutSourceContext,
     ) -> Result<Option<ChangeRequestSummary>, ChangeRequestError> {
         ChangeRequestResolver::resolve_github_source(self, source).await
+    }
+
+    async fn resolve_github_sources(
+        &self,
+        sources: &[CheckoutSourceContext],
+    ) -> Vec<Result<Option<ChangeRequestSummary>, ChangeRequestError>> {
+        ChangeRequestResolver::resolve_github_sources(self, sources).await
     }
 }
 
@@ -1071,10 +1313,7 @@ printf '%s\n' '[{"number":90,"title":"Host-resolved pull request","url":"https:/
         let runner: Arc<dyn ProcessRunner> = Arc::new(ExecutableGhRunner {
             executable: fake_gh,
         });
-        let resolver = ChangeRequestResolver {
-            inspector: GitCheckoutInspector::new(runner.clone()),
-            github: GitHubCli::with_runner(runner),
-        };
+        let resolver = ChangeRequestResolver::with_parts(runner, None);
 
         let resolution = resolver
             .resolve_github(&checkout)
@@ -1091,6 +1330,86 @@ printf '%s\n' '[{"number":90,"title":"Host-resolved pull request","url":"https:/
         assert_eq!(pull_request.number, 90);
         assert_eq!(pull_request.state, ChangeRequestState::Open);
         assert_eq!(pull_request.head_ref, "feature/status");
+    }
+
+    /// The real runner, counting every process it starts.
+    #[derive(Default)]
+    struct CountingRunner {
+        runs: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ProcessRunner for CountingRunner {
+        async fn run(&self, request: ProcessRequest) -> Result<ProcessOutput, ProcessRunError> {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            SystemProcessRunner.run(request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn inspection_is_reused_until_the_checkout_git_files_change() {
+        let temp = tempfile::tempdir().expect("fixture tempdir");
+        let checkout = temp.path().join("checkout");
+        std::fs::create_dir_all(&checkout).expect("checkout directory");
+        run_git(&checkout, &["init", "-q", "-b", "main"]);
+        run_git(&checkout, &["checkout", "-q", "-b", "feature/status"]);
+        run_git(&checkout, &["remote", "add", "origin", "https://github.com/acme/zeron.git"]);
+        let runner = Arc::new(CountingRunner::default());
+        let resolver = ChangeRequestResolver::with_parts(runner.clone(), None);
+        let runs = || runner.runs.load(std::sync::atomic::Ordering::SeqCst);
+
+        let first = resolver.inspect_checkout(&checkout).await.expect("inspect");
+        let after_first = runs();
+        assert!(after_first > 0);
+        for _ in 0..5 {
+            assert_eq!(resolver.inspect_checkout(&checkout).await.expect("cached"), first);
+        }
+        assert_eq!(runs(), after_first, "unchanged checkout: no git processes");
+
+        // A branch switch rewrites HEAD: inspect again.
+        run_git(&checkout, &["checkout", "-q", "-b", "other"]);
+        let switched = resolver.inspect_checkout(&checkout).await.expect("re-inspect");
+        assert_eq!(switched.branch.local_branch, "other");
+        assert!(runs() > after_first);
+        let after_switch = runs();
+
+        // A remote change rewrites the config: inspect again.
+        run_git(&checkout, &["remote", "set-url", "origin", "https://github.com/someone/else.git"]);
+        let moved = resolver.inspect_checkout(&checkout).await.expect("re-inspect");
+        assert_eq!(moved.branch.owner.as_deref(), Some("someone"));
+        assert!(runs() > after_switch);
+    }
+
+    #[tokio::test]
+    async fn due_checkouts_in_one_repository_resolve_with_one_graphql_call() {
+        use crate::github_batch::{PrBatcher, reset_gate_for_test, tests::{FakeGh, ok}};
+        reset_gate_for_test("github.com");
+        let gh = FakeGh::new(|query| {
+            let mut repo = serde_json::Map::new();
+            repo.insert("defaultBranchRef".into(), serde_json::json!({"name": "main"}));
+            for t in 0..8u64 {
+                if query.contains(&format!("h{t}:")) {
+                    repo.insert(
+                        format!("h{t}"),
+                        serde_json::json!({"nodes": [pull_request(100 + t, "OPEN", "acme", &format!("feat/{t}"), "2026-12-04T00:00:00Z")]}),
+                    );
+                }
+            }
+            ok(serde_json::json!({"data": {"r0": repo}}))
+        });
+        let resolver = ChangeRequestResolver::with_parts(
+            FakeProcessRunner::with_responses([]),
+            Some(Arc::new(PrBatcher::new(gh.clone()))),
+        );
+        let sources: Vec<CheckoutSourceContext> =
+            (0..8).map(|t| source(&format!("feat/{t}"), "acme", None)).collect();
+        let results = resolver.resolve_github_sources(&sources).await;
+        assert_eq!(gh.calls(), 1, "eight checkouts, one repository: one call");
+        for (t, result) in results.into_iter().enumerate() {
+            let pr = result.expect("resolved").expect("pull request");
+            assert_eq!(pr.number, 100 + t as u64);
+        }
+        reset_gate_for_test("github.com");
     }
 
     #[tokio::test]

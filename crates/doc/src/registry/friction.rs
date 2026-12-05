@@ -56,6 +56,11 @@ fn decode(row: &RegistryRow) -> Option<FrictionReport> {
     Some(report)
 }
 
+/// The Space a stored friction row belongs to, read without decoding it.
+fn row_space_id(row: &RegistryRow) -> Option<&str> {
+    row.fields.get("provenance").and_then(|value| value.get("spaceId")).and_then(Value::as_str)
+}
+
 impl RegistryDoc {
     pub fn friction_reports(&self, space_id: &str) -> Vec<FrictionReport> {
         self.overlay_rows(KIND_FRICTION_REPORTS)
@@ -123,6 +128,59 @@ impl RegistryDoc {
         Ok(())
     }
 
+    /// Ids of a Space's live friction reports, read from the row fields
+    /// without decoding any report (id-prefix resolution).
+    pub fn friction_report_ids(&self, space_id: &str) -> Vec<String> {
+        let mut ids = Vec::new();
+        self.visit_filtered_rows(KIND_FRICTION_REPORTS, |row| row_space_id(row) == Some(space_id), |row| ids.push(row.id.clone()));
+        ids
+    }
+
+    /// The one report of `space_id` with `fingerprint`: rows are matched on
+    /// their stored fields and only the match is decoded.
+    fn friction_report_by_fingerprint(&self, space_id: &str, fingerprint: &str) -> Option<FrictionReport> {
+        let mut found = None;
+        self.visit_filtered_rows(KIND_FRICTION_REPORTS, |row| {
+            row.fields.get("fingerprint").and_then(Value::as_str) == Some(fingerprint) && row_space_id(row) == Some(space_id)
+        }, |row| {
+            if found.is_none() { found = decode(row); }
+        });
+        found
+    }
+
+    /// Dismiss one report by id with its reason: one row read and one
+    /// single-op batch (status, cleared promotion, reason). Refuses a report
+    /// of another Space and one that is already dismissed without writing.
+    pub fn dismiss_friction(&mut self, space_id: &str, id: &str, reason: &str) -> Result<FrictionReport, DocError> {
+        let row = self
+            .overlay_row(KIND_FRICTION_REPORTS, id)
+            .filter(|row| row_space_id(row) == Some(space_id))
+            .ok_or_else(|| DocError::Schema("friction report not found".into()))?;
+        if row.fields.get("status").and_then(Value::as_str) == Some("dismissed") {
+            return Err(DocError::Schema("friction report is already dismissed".into()));
+        }
+        let mut fields = BTreeMap::new();
+        fields.insert("status".into(), serde_json::to_value(FrictionStatus::Dismissed)?);
+        fields.insert("promotedItemId".into(), Value::Null);
+        fields.insert("promotedAt".into(), Value::Null);
+        fields.insert("dismissalReason".into(), Value::String(reason.into()));
+        self.observe_row(KIND_FRICTION_REPORTS, id);
+        let op = RowOp {
+            kind: KIND_FRICTION_REPORTS.into(),
+            id: id.into(),
+            op: OpKind::Update,
+            set: Some(fields),
+            hlc: self.next_hlc(),
+            clocks: None,
+        };
+        check_op_size(&op)?;
+        self.write_ops(vec![op])?;
+        self.overlay_row(KIND_FRICTION_REPORTS, id)
+            .as_ref()
+            .and_then(decode)
+            .ok_or_else(|| DocError::Schema("friction report could not be read".into()))
+    }
+
     pub fn set_friction_status(
         &mut self,
         space_id: &str,
@@ -132,9 +190,7 @@ impl RegistryDoc {
         promoted_at: Option<i64>,
     ) -> Result<FrictionReport, DocError> {
         let report = self
-            .friction_reports(space_id)
-            .into_iter()
-            .find(|r| r.fingerprint == fingerprint)
+            .friction_report_by_fingerprint(space_id, fingerprint)
             .ok_or_else(|| DocError::Schema("friction report not found".into()))?;
         let mut fields = BTreeMap::new();
         fields.insert("status".into(), serde_json::to_value(status)?);

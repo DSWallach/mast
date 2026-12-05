@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.3.32]
+
+- Friction: `dismiss_friction` is fast again. Each call used to decode every chat, build the whole work outline and decode every friction report twice (once while holding the registry lock), then write two batches; on a large registry calls took minutes. Now a dismissal looks the report up by id and writes one small change (status, cleared promotion, reason) in one batch.
+  - `dismiss_friction` refuses an unknown id, another Space's report and a report that is already dismissed at once, before any authorization reads. A repeat dismissal is now refused with the reason already recorded, instead of overwriting it, and writes nothing.
+  - Promoting or reopening a friction report finds it by its stored fingerprint instead of decoding every report in the Space.
+- GitHub and git polling: Mast no longer floods `gh` and `git`. Pull-request status for every watched branch, PR link and "My PRs" detail is now fetched with one batched GraphQL call per repository and interval (up to 30 lookups per call), where it used to start one `gh pr list` per branch selector and one `gh pr view` per key — about 60 `gh` calls a minute with 23 watched branches.
+  - When GitHub answers with a rate limit, Mast stops asking that host until the reset time it gives (or backs off from 1 minute, doubling to 30 minutes, when it gives none) and pauses early once fewer than 50 requests remain; pending lookups wait instead of retrying, and rate-limited branches keep their last known PR. Watchers that come due within 20 seconds of each other on the same repository share one call, so a visible PR still refreshes within its normal interval.
+  - Checkout inspection (branch, upstream, remotes, default branch: about seven `git` processes) is reused while the checkout's HEAD, config, packed refs and remote HEAD files are unchanged, and the current commit and the shared git dir are read from the ref files instead of `git rev-parse`; any branch switch, commit or remote change is picked up on the next poll. Checkouts whose remotes use `include`, `insteadOf` or a non-github.com host keep the per-checkout `gh` path.
+- Engine: lower CPU use during frequent unrelated work-outline updates, by narrowing artifact question synchronization and batching chat origin lookups.
+- Diff watching: linked worktrees share one native watcher per repository instead of creating one per worktree. When inotify limits are near, diff refresh falls back to polling. At 1, 10 and 200 linked worktrees the watcher uses one thread and one inotify instance per repository; registered paths scale as 4, 22 and 402 respectively.
+
+## [0.3.31]
+
+- Releases: `scripts/run_release_tests.sh` is faster and easier to read.
+  - It now selects crates only from the branch diff (`BASE...HEAD`) plus tracked uncommitted edits. Untracked leftovers in a shared desktop slot checkout no longer widen the run. A scripts- or docs-only branch selects no crate suites.
+  - The report-only UI driver scenarios no longer run by default. Pass `--ui-driver-scenarios` to run them.
+  - Every step prints a UTC timestamp. Compiling and running tests are timed separately (`nextest --no-run`, then run; the same for `mast-ui`), and a per-step timing summary prints at the end.
+  - A scripts-only branch's gate run took 17m 19s, down from 47m 34s.
+
 ## [0.3.30]
 
 - Transcript: drag-selecting text while a reply streams works again. Previously the transcript could scroll before the first mouse move, so the drag did nothing or selected the wrong text. The drag now stays anchored to the text you pressed beside. Following the reply pauses only while the button is down and resumes on release or when the window loses focus. Dragging up past the top edge into history stops following, so the selection stays in view.
