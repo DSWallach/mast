@@ -127,8 +127,13 @@ pub fn scope_map_fixture(cx: &mut App) -> Entity<crate::changes::Changes> {
 
 /// The Changes pane of a re-reviewed PR: the file list's "Changed since you
 /// reviewed" group and header count, and (`since`) the "Since abc1234" view.
+/// `MAST_PREVIEW_SUBMIT_REVIEW=1` opens "Submit review…" after the check.
 pub fn changes_rereview_fixture(since: bool, cx: &mut App) -> Entity<crate::changes::Changes> {
-    crate::changes::snapshot_rereview_changes(since, cx)
+    let changes = crate::changes::snapshot_rereview_changes(since, cx);
+    if std::env::var_os("MAST_PREVIEW_SUBMIT_REVIEW").is_some() {
+        changes.update(cx, |changes, cx| changes.snapshot_submit_review(cx));
+    }
+    changes
 }
 
 /// Construct the offline shell used by the chat preview and gallery.

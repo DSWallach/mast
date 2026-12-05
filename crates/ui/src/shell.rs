@@ -5266,6 +5266,10 @@ impl Shell {
         if std::env::var_os("MAST_PREVIEW_VIEW_MENU").is_some() {
             self.show_snapshot_sidebar_view_menu(cx);
         }
+        if let Ok(key) = std::env::var("MAST_PREVIEW_ROW_MENU") {
+            let move_under = std::env::var_os("MAST_PREVIEW_MOVE_UNDER").is_some();
+            self.show_snapshot_row_menu(&key, move_under, cx);
+        }
         if let Ok(manager) = std::env::var("MAST_PREVIEW_MANAGER")
             && matches!(manager.as_str(), "placeholder" | "chat" | "pinned")
         {

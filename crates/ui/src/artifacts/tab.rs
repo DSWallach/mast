@@ -1858,10 +1858,22 @@ pub(crate) fn snapshot_fixture(window: &mut Window, cx: &mut App) -> Entity<impl
     };
     // `MAST_PREVIEW_ARTIFACT_RESULTS=1` opens a scheduled task's results
     // artifact, to check how its header shows the reserved role.
+    // `MAST_PREVIEW_ARTIFACT_OPTIONS=1` opens an options artifact: its list of
+    // options and the Compare action. The side-by-side compare itself draws
+    // HTML fragments in web views, which the offscreen preview can't render.
+    let options = std::env::var_os("MAST_PREVIEW_ARTIFACT_OPTIONS").is_some();
     let artifact = if std::env::var_os("MAST_PREVIEW_ARTIFACT_RESULTS").is_some() {
         ArtifactView {
             title: "Results: Slack digest".into(),
             role: Some(mast_proto::ScheduledRunResults::role_for("slack")),
+            ..artifact
+        }
+    } else if options {
+        ArtifactView {
+            title: "Sidebar layouts · options".into(),
+            kind: ArtifactKind::Options,
+            stored_path: ".mast/artifacts/fixture/options.json".into(),
+            pinned_as_plan: false,
             ..artifact
         }
     } else {
@@ -1884,12 +1896,21 @@ pub(crate) fn snapshot_fixture(window: &mut Window, cx: &mut App) -> Entity<impl
 ## 3. Tickets\n\n| ID | Ticket |\n| --- | --- |\n| T1 | Baseline screenshots |\n\n\
 > [!question] Q-2 · Should Needs you list all Spaces?\n> status: open\n\n\
 ## 4. Acceptance\n\nEvery page has a screenshot in light and dark.\n";
+        let options_manifest = r#"{"title":"Sidebar layouts","options":[
+  {"id":"a","label":"Rail with sections","path":"a.fragment.html"},
+  {"id":"b","label":"Flat list with filters","path":"b.fragment.html"},
+  {"id":"c","label":"Tree with pinned roots","path":"c.fragment.html"}]}"#;
+        let (kind, mime_type, content) = if options {
+            (ArtifactKind::Options, "application/json", options_manifest)
+        } else {
+            (ArtifactKind::Markdown, "text/markdown", content)
+        };
         let reply = mast_proto::ArtifactContentReply {
             artifact_id: tab.artifact_id.clone(),
-            kind: ArtifactKind::Markdown,
+            kind,
             revision: 2,
             hash: "fixture".into(),
-            mime_type: "text/markdown".into(),
+            mime_type: mime_type.into(),
             encoding: mast_proto::ArtifactContentEncoding::Utf8,
             content: content.into(),
             size_bytes: content.len() as u64,

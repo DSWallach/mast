@@ -149,6 +149,49 @@ impl Shell {
         cx.notify();
     }
 
+    /// Previews (`MAST_PREVIEW_ROW_MENU=<row key>`): row `key`'s menu as a
+    /// right-click opens it and, with `move_under`
+    /// (`MAST_PREVIEW_MOVE_UNDER=1`), its "Move under…" pop-up.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn show_snapshot_row_menu(
+        &mut self,
+        key: &str,
+        move_under: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(overview) = self.overview_page.clone() else {
+            return;
+        };
+        let Some(menu) = overview.update(cx, |page, cx| page.snapshot_row_menu(key, cx)) else {
+            return;
+        };
+        let outline = overview.read(cx).outline_entity();
+        // Rows have no bounds before the first layout: put the menu over the rail.
+        let position = outline
+            .read(cx)
+            .row_window_bounds(key)
+            .map(|bounds| bounds.bottom_left())
+            .unwrap_or_else(|| gpui::point(gpui::px(200.), gpui::px(240.)));
+        let focus = gpui::Focusable::focus_handle(outline.read(cx), cx);
+        self.open_work_outline_menu(menu, position, outline.downgrade(), focus, false, cx);
+        if !move_under {
+            return;
+        }
+        let Some(state) = self.work_outline_menu.open_mut() else {
+            return;
+        };
+        let Some((ix, chat_id)) =
+            state.menu.entries.iter().enumerate().find_map(|(ix, entry)| match &entry.action {
+                MenuAction::MoveUnder(chat_id) => Some((ix, chat_id.clone())),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        state.active = Some(ix);
+        self.open_move_under(chat_id, cx);
+    }
+
     /// Shift+F10 / the Menu key in the Outline: the selected row's menu,
     /// anchored below the row.
     pub(super) fn open_work_outline_menu_from_keyboard(

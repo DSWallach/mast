@@ -205,6 +205,91 @@ impl Changes {
         (comments, held)
     }
 
+    /// Previews (`MAST_PREVIEW_SUBMIT_REVIEW=1` on the re-review screens): "Submit review…"
+    /// open after the check, with two drafts GitHub's diff placed and one it couldn't.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn snapshot_submit_review(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.review_target.clone() else {
+            return;
+        };
+        let Some(pr) = self.submit_pull_request() else {
+            return;
+        };
+        let Some(parsed) = self.parsed.as_ref() else {
+            return;
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        let notes = [
+            "Keep the old call behind the feature flag until the migration lands.",
+            "Rename this to match the model docs.",
+            "Typo in the heading.",
+        ];
+        let mut drafts = Vec::new();
+        for (ix, body) in notes.iter().enumerate() {
+            let (Some(file), Some(hash)) = (
+                parsed.files.get(ix),
+                parsed.hunk_identities.get(ix).and_then(|hunks| hunks.first()),
+            ) else {
+                continue;
+            };
+            let Some((line, number)) = file.hunks.first().and_then(|hunk| {
+                hunk.lines.iter().find_map(|line| match (line.old_no, line.new_no) {
+                    (None, Some(number)) => Some((line, number)),
+                    _ => None,
+                })
+            }) else {
+                continue;
+            };
+            drafts.push(ReviewDraft {
+                id: format!("snapshot-draft-{ix}"),
+                target: target.clone(),
+                anchor: mast_proto::ReviewAnchor {
+                    file: file.path.clone(),
+                    side: ReviewSide::Right,
+                    start_line: number,
+                    end_line: number,
+                    hunk_hash: Some(hash.clone()),
+                },
+                line_hash: Some(super::review_drafts::line_hash(&file.path, CommentSide::New, &line.text)),
+                end_line_hash: None,
+                body: (*body).into(),
+                source: if ix == 1 { mast_proto::ReviewDraftSource::Agent } else { mast_proto::ReviewDraftSource::User },
+                created_at: now - ix as i64 * 60_000,
+            });
+        }
+        self.local_review_drafts.insert(target.clone(), drafts.clone());
+        self.rebuild_draft_index(cx);
+        let mut prepared = Map::new();
+        let mut validated = Set::new();
+        let mut rejected = Map::new();
+        let (placed, _) = self.draft_anchor_index.partition_drafts(&drafts);
+        for (draft, (start, end)) in placed {
+            prepared.insert(draft.id.clone(), (end, (start < end).then_some(start)));
+            if draft.id == "snapshot-draft-2" {
+                rejected.insert(draft.id.clone(), unplaced_label(false, "the line is not in the pull request's diff"));
+            } else {
+                validated.insert(draft.id.clone());
+            }
+        }
+        let input = cx.new(|cx| ComposerInput::new("Summary (optional)", cx));
+        input.update(cx, |input, cx| {
+            input.set_text("Looks good apart from the flag; one comment can't be placed.", cx)
+        });
+        self.submit_dialog = Some(SubmitDialog {
+            target,
+            pr,
+            event: ReviewEvent::RequestChanges,
+            input,
+            head_sha: self.review_state.as_ref().and_then(|state| state.head_sha.clone()),
+            prepared,
+            validated,
+            rejected,
+            local_ahead: false,
+            phase: SubmitPhase::Editing,
+        });
+        cx.notify();
+    }
+
     pub(super) fn open_submit_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.submit_dialog.is_some() {
             return;

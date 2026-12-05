@@ -2206,6 +2206,20 @@ impl Overview {
             .update(cx, |outline, cx| outline.show_snapshot_hovered_row(key, cx));
     }
 
+    /// Previews: the menu of row `key`. The Outline's rows are synced here,
+    /// since the first render that would sync them hasn't run yet.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn snapshot_row_menu(
+        &mut self,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::work_outline::outline_view::context_menu::OutlineContextMenu> {
+        let _ = self.rows(cx);
+        self.outline_dirty = true;
+        self.sync_outline(cx);
+        self.outline.read(cx).context_menu(key, cx)
+    }
+
     #[cfg(feature = "snapshot")]
     pub(crate) fn show_snapshot_attention_empty(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| {
