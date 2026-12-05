@@ -62,8 +62,15 @@ steps:
     caption: Open Settings.
   - click: "#settings-nav-Appearance"
     caption: Open Appearance.
-  - scroll: { at: "#appearance-page", dy: -600 }
-    caption: Scroll down to the Layout chooser.
+  - scroll: { at: "#appearance-page", dy: 4000 }
+    caption: Back to the top; the page keeps the earlier scroll.
+  - scroll: { at: "#appearance-page", dy: -1400 }
+    caption: Scroll down past Accent, Role colours and Fonts to the Layout chooser.
+  - expect:
+      visible: "#layout-card-Compact"
+      bounds:
+        layout-card-Compact: { top_edge_within: [0, 700] }
+    caption: The Compact card is on screen before the click.
   - click: "#layout-card-Compact"
     caption: Pick the Compact layout.
   - click: "#settings-back"

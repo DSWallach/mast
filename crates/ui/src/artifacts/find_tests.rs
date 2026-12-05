@@ -20,6 +20,15 @@ fn open<'a>(
     kind: ArtifactKind,
     content: &str,
 ) -> (Entity<ArtifactTab>, WebProbe, &'a mut VisualTestContext) {
+    open_item(cx, artifact(&id(1), "Plan", kind), content)
+}
+
+fn open_item<'a>(
+    cx: &'a mut TestAppContext,
+    item: mast_proto::ArtifactView,
+    content: &str,
+) -> (Entity<ArtifactTab>, WebProbe, &'a mut VisualTestContext) {
+    let kind = item.kind;
     cx.update(|cx| {
         crate::composer::init(cx, Default::default());
         super::tab::bind_keys(cx);
@@ -35,7 +44,6 @@ fn open<'a>(
     let probe = WebProbe::default();
     let factory = FakeWebHost::probed_factory(shown, probe.clone());
     let state = cx.new(|_| AppState::new());
-    let item = artifact(&id(1), "Plan", kind);
     state.update(cx, |state, _| {
         state.local_device_id = Some("dev".into());
         state.work_outline_actions_override = Some(actions);
@@ -669,6 +677,44 @@ fn a_rail_question_row_scrolls_to_its_card_and_focuses_the_document(cx: &mut Tes
         });
         assert!(in_preview, "{id}: the document has focus");
     }
+}
+
+#[gpui::test]
+fn a_markdown_comment_row_scrolls_to_its_quoted_block(cx: &mut TestAppContext) {
+    let _dir = init_ui(cx);
+    let long: String = (0..60)
+        .map(|n| format!("Filler paragraph {n}.\n\n"))
+        .collect();
+    // Three headings, so the contents rail (and its comment rows) shows.
+    let plan = format!("# Plan\n\n## Scope\n\n{long}## Rollout\n\nThe rollout waits for the canary.\n\n## Risks\n\n{long}");
+    let mut item = artifact(&id(1), "Plan", ArtifactKind::Markdown);
+    item.comments = vec![mast_proto::ArtifactComment {
+        id: "c1".into(),
+        anchor: mast_proto::CommentAnchor {
+            exact: "rollout waits for the canary".into(),
+            ..Default::default()
+        },
+        quote: "rollout waits for the canary".into(),
+        text: "Which canary?".into(),
+        revision: 2,
+        ..Default::default()
+    }];
+    let (tab, _probe, vcx) = open_item(cx, item, &plan);
+    let target = tab
+        .read_with(vcx, |tab, cx| {
+            tab.markdown_for_tests()
+                .unwrap()
+                .read(cx)
+                .text_block("rollout waits for the canary")
+        })
+        .expect("the quoted block");
+    assert!(target > 0 && top_block(&tab, vcx) != target);
+    let row = vcx
+        .debug_bounds("artifact-rail-comment-c1")
+        .expect("comment row");
+    vcx.simulate_click(row.center(), gpui::Modifiers::default());
+    settle(vcx);
+    assert_eq!(top_block(&tab, vcx), target, "the quoted block is at the top");
 }
 
 #[gpui::test]

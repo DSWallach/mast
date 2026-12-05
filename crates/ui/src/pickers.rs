@@ -3923,7 +3923,7 @@ impl Pickers {
         // ⌘1…⌘9 jump-picks the Nth visible model row (t3 modelPickerKeys;
         // the chips on the rows advertise these).
         if self.open_kind() == Some(PickerKind::HarnessModel)
-            && event.keystroke.modifiers.platform
+            && event.keystroke.modifiers.secondary()
             && let Ok(n) = event.keystroke.key.parse::<usize>()
             && (1..=9).contains(&n)
         {
@@ -3931,11 +3931,7 @@ impl Pickers {
             cx.notify();
             return;
         }
-        let key = popover::classify_key(
-            event.keystroke.key.as_str(),
-            event.keystroke.modifiers.platform,
-            event.keystroke.modifiers.control,
-        );
+        let key = popover::classify_keystroke(&event.keystroke);
 
         match key {
             MenuKey::Escape => {

@@ -164,8 +164,10 @@ with tempfile.TemporaryDirectory(prefix="mast-auto-prune-goal-") as directory:
     sys.argv = ["desktop-auto-prune", "--slots", "m n", "--home-slots", ""]
     assert module.main() == 0
     assert len(state["removed"]) == 1, state
+    # The cheapest output goes first: debug/incremental/, before any whole profile.
+    assert state["removed"][0].endswith("-debug-incremental"), state
     remaining = sum((volume / f"mast-target-{s}" / d).is_dir() for s in "mn" for d in ("debug", "installed"))
-    assert remaining == 3, remaining
+    assert remaining == 4, remaining
     assert "goal reached" in (volume / "prune.log").read_text()
 
 # D-73: overflow slots d and e keep plain targets on /home, pruned under the /home thresholds, while
@@ -209,7 +211,12 @@ with tempfile.TemporaryDirectory(prefix="mast-auto-prune-home-") as directory:
         # Only the build volume is short: d and e on /home are skipped there, a is pruned.
         out = run_home("--min-free-gib", "1000000", "--target-free-gib", "1000000",
                        "--home-min-free-gib", "0", "--home-target-free-gib", "0")
-        assert "skip slot d" in out and f"not a mast-target-d under {volume}" in out, out
+        # They are reported as belonging to the /home pass, not as skips (the 05:50 "skipped 5"
+        # on 2026-12-04 counted d and e although they were never this pass's to prune).
+        assert f"slot d: not on this filesystem ({home}, not {volume})" in out and "skip slot d" not in out, out
+        assert f"slot e: not on this filesystem ({home}, not {volume})" in out and "skip slot e" not in out, out
+        summary = [line for line in out.splitlines() if f"{volume}: skipped" in line]
+        assert summary and all(" d: " not in l and " e: " not in l for l in summary), out
         assert not (volume / "mast-target-a/debug").exists(), out
         assert (home / "Work/mast-target-e/debug/deps").is_dir()
         # Without the build volume (here: the default /mnt/rust-builds, when it is not mounted) the
@@ -296,5 +303,224 @@ with tempfile.TemporaryDirectory(prefix="mast-auto-prune-quiet-") as directory:
         lock_r.close()
     out = prune_at(5)
     assert pruned("r") and "r: " not in out.splitlines()[-1], out
+
+
+# --slot --job-end: remote-cargo's runner, right after its job's exit marker. Only under the
+# volume's trigger, only the slot's incremental caches, stale profiles and unused build units
+# (debug/ only below the critical level), and output the finished job itself wrote does not count
+# as recent.
+# --slot --admit: remote-cargo's start holds the slot lock; recent output does not stop it, and
+# debug/ goes only while the volume is below the admission floor.
+with tempfile.TemporaryDirectory(prefix="mast-auto-prune-slot-") as directory:
+    base = Path(directory)
+    home, volume, tmp = base / "home", base / "volume", base / "tmp"
+    for path in (home / "Work", volume, tmp):
+        path.mkdir(parents=True)
+    env = dict(os.environ, MAST_PRUNE_HOME=str(home), MAST_PRUNE_ROOT=str(volume),
+               MAST_PRUNE_HOME_ROOT=str(base / "no-home"), REMOTE_CARGO_SLOT_PREFIX=f"{tmp}/remote-cargo-slot-",
+               MAST_PRUNE_JOB_DIR=str(tmp), MAST_PRUNE_RUN_LOCK=f"{tmp}/run.lock",
+               MAST_PRUNE_LOG=f"{volume}/prune.log")
+    (base / "no-home").mkdir()
+    target = volume / "mast-target-s"
+    (home / "Work" / "mast-target-s").symlink_to(target)
+
+    def fresh(minutes_ago):
+        if target.exists():
+            subprocess.run(["rm", "-rf", str(target)], check=True)
+        make_target(target)
+        age(target, time.time() - minutes_ago * 60)
+
+    def slot_run(*extra):
+        out = subprocess.run([sys.executable, "-I", str(script), "--slot", "s", *extra], env=env,
+                             capture_output=True, text=True)
+        assert out.returncode == 0, out.stderr + out.stdout
+        return out.stdout
+
+    def finished(job, seconds_ago):
+        (tmp / "remote-cargo-slot-s.job").write_text(f"{job}\n")
+        (tmp / f"{job}.exit").write_text("exit 0\n")
+        when = time.time() - seconds_ago
+        os.utime(tmp / f"{job}.exit", (when, when))
+
+    huge = ("--min-free-gib", "1000000", "--target-free-gib", "1000000", "--critical-free-gib", "0")
+    # Above the trigger: nothing is touched and nothing is logged.
+    fresh(1)
+    finished("j1", 0)
+    assert slot_run("--job-end", "j1", "--min-free-gib", "0", "--target-free-gib", "0") == ""
+    assert (target / "debug/incremental").is_dir() and not (volume / "prune.log").exists()
+    # Under the trigger, output written by the finished job (1 min ago, before its exit marker):
+    # incremental caches go (debug's and installed's), debug/ and the recent installed/ stay.
+    out = slot_run("--job-end", "j1", *huge)
+    assert not (target / "debug/incremental").exists() and not (target / "installed/incremental").exists(), out
+    assert (target / "debug/deps").is_dir() and (target / "installed/deps").is_dir(), out
+    assert "[job-end j1]" in (volume / "prune.log").read_text()
+    # A stale profile goes too; debug/ does not above the critical level.
+    fresh(3 * 24 * 60)
+    out = slot_run("--job-end", "j1", *huge)
+    assert not (target / "installed").exists() and (target / "debug/deps").is_dir(), out
+    # Output newer than the job's exit marker is someone else's: the quiet window applies.
+    fresh(0)
+    finished("j2", 600)
+    out = slot_run("--job-end", "j2", *huge)
+    assert (target / "debug/incremental").is_dir() and "build output modified" in out, out
+    # The slot moved on to another job: hands off.
+    finished("j3", 0)
+    (tmp / "remote-cargo-slot-s.job").write_text("j4\n")
+    out = slot_run("--job-end", "j3", *huge)
+    assert (target / "debug/incremental").is_dir() and "moved on from job j3 to j4" in out, out
+    # A held slot lock (a start is admitting the next job) wins over the job-end pass.
+    finished("j5", 0)
+    lock = open(f"{tmp}/remote-cargo-slot-s.lock", "a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        fresh(1)
+        out = slot_run("--job-end", "j5", *huge)
+        assert (target / "debug/incremental").is_dir() and "slot lock" in out, out
+        # --admit runs while its own start holds that lock: recent output does not stop it, and
+        # above the floor debug/ stays.
+        out = slot_run("--admit", "--goal-kib", str(10 ** 12), "--floor-kib", "0")
+        assert not (target / "debug/incremental").exists() and (target / "debug/deps").is_dir(), out
+        assert "[admit]" in (volume / "prune.log").read_text()
+        # Below the floor, debug/ goes as well; ui-flow output and other dirs never do.
+        out = slot_run("--admit", "--goal-kib", str(10 ** 12), "--floor-kib", str(10 ** 12))
+        assert not (target / "debug").exists(), out
+        assert (target / "ui-flow/run/shot.png").exists() and (target / "tmp/keep").exists(), out
+        # A process using the slot still stops an admission pass.
+        fresh(1)
+        user = subprocess.Popen(["sleep", "60"], cwd=target)
+        try:
+            out = slot_run("--admit", "--goal-kib", str(10 ** 12), "--floor-kib", str(10 ** 12))
+            assert (target / "debug/incremental").is_dir() and f"pid {user.pid}" in out, out
+        finally:
+            user.kill()
+    finally:
+        lock.close()
+    # The goal stops an admission pass: with it already met nothing goes.
+    out = slot_run("--admit", "--goal-kib", "0", "--floor-kib", str(10 ** 12))
+    assert (target / "debug/incremental").is_dir(), out
+    # Below the critical level the job-end pass falls back to the whole debug/.
+    fresh(1)
+    finished("j6", 0)
+    out = slot_run("--job-end", "j6", "--min-free-gib", "1000000", "--target-free-gib", "1000000",
+                   "--critical-free-gib", "1000000", "--tight-free-gib", "1000000")
+    assert not (target / "debug").exists() and (target / "ui-flow/run/shot.png").exists(), out
+    # The checkout dir lock (remote-cargo's, for this slot's checkout) held: hands off.
+    fresh(1)
+    finished("j7", 0)
+    dir_lock = open(f"{tmp}/dir-s.lock", "a")
+    fcntl.flock(dir_lock, fcntl.LOCK_EX)
+    try:
+        out = slot_run("--job-end", "j7", "--dir-lock", f"{tmp}/dir-s.lock", *huge)
+        assert (target / "debug/incremental").is_dir() and "checkout dir lock" in out, out
+    finally:
+        dir_lock.close()
+    out = slot_run("--job-end", "j7", "--dir-lock", f"{tmp}/dir-s.lock", *huge)
+    assert not (target / "debug/incremental").exists(), out
+
+    # The sweep (cargo-sweep style): per package, the --sweep-keep (4) newest units and any unit
+    # used since the job started stay; older surplus units and any unit unused for --sweep-days (3)
+    # go, in Cargo's build-dir layout (build/<package>/<hash>/) and the older one (<name>-<hash>
+    # entries across deps/, build/, .fingerprint/, grouped by hash).
+    fresh(1)
+    now = time.time()
+    build = target / "debug/build"
+    # big: 7 units; 0-1 used during the job (started 10 min ago), 2-6 before it.
+    ages = [60, 120, 3600, 7200, 10800, 14400, 18000]
+    for i, seconds in enumerate(ages):
+        unit = build / "big" / f"{i:016x}"
+        touch(unit / "fingerprint/lib-big", now - seconds)
+        touch(unit / "out/blob", now - seconds)
+        age(unit, now - seconds)
+    # small: 1 unit, unused for 4 days: it goes even though it is its package's only one.
+    unit = build / "small" / f"{99:016x}"
+    touch(unit / "fingerprint/lib-small", now - 4 * 86400)
+    age(unit, now - 4 * 86400)
+    # old layout: a unit unused for 4 days (three entries, one hash) and a recent one.
+    for name, seconds in (("oldy-aaaaaaaaaaaaaaaa", 4 * 86400), ("fresh-bbbbbbbbbbbbbbbb", 60)):
+        for path in (f"deps/lib{name}.rlib", f"deps/{name}.d", f".fingerprint/{name}/lib-x"):
+            touch(target / "debug" / path, now - seconds)
+        age(target / "debug/.fingerprint" / name, now - seconds)
+    deps_times = (target / "debug/deps").stat().st_mtime
+    os.utime(build, (now - 18000, now - 18000))
+    (tmp / "remote-cargo-slot-s.job").write_text("j8\n")
+    (tmp / "j8.pid").write_text("1\n")
+    os.utime(tmp / "j8.pid", (now - 600, now - 600))
+    (tmp / "j8.exit").write_text("exit 0\n")
+    out = slot_run("--job-end", "j8", *huge)
+    kept = sorted(int(p.name, 16) for p in (build / "big").iterdir())
+    assert kept == [0, 1, 2, 3], (kept, out)
+    assert not (build / "small" / f"{99:016x}").exists(), out
+    assert not list((target / "debug").glob("**/*oldy-aaaaaaaaaaaaaaaa*")), out
+    assert len(list((target / "debug").glob("**/*fresh-bbbbbbbbbbbbbbbb*"))) == 3, out
+    assert (target / "debug/deps").stat().st_mtime == deps_times, "the sweep changed deps/ times"
+    assert "swept 7 stale build unit entries from debug/" in out and "freed)" in out, out
+    assert not list(target.glob(".auto-prune-trash-*")), "trash left behind"
+    # The keep rule is per package and target: a crate's lib, test-lib, integration tests and
+    # examples are different units. Six targets, read but not rewritten by the job (relatime: they
+    # look older than its start), all stay; of seven copies of one target the 4 newest stay. The
+    # same holds on admission (since = now).
+    def multi(n, target_name, hours):
+        unit = build / "multi" / f"{n:016x}"
+        touch(unit / "fingerprint" / f"{target_name}.json", now - hours * 3600)
+        touch(unit / "out/blob", now - hours * 3600)
+        age(unit, now - hours * 3600)
+    targets_six = ["lib-multi", "test-lib-multi", "test-integration-test-a",
+                   "test-integration-test-b", "example-x", "run-build-script-build-script-build"]
+    for n, name in enumerate(targets_six):
+        multi(n, name, 5 + n)
+    for n in range(7):
+        multi(100 + n, "test-integration-test-c", 1 + n)
+    for mode in (("--job-end", "j8"), ("--admit", "--goal-kib", str(10 ** 12), "--floor-kib", "0")):
+        out = slot_run(*mode, *huge)
+        left = sorted(int(p.name, 16) for p in (build / "multi").iterdir())
+        assert left == [0, 1, 2, 3, 4, 5, 100, 101, 102, 103], (mode, left, out)
+    # The timer sweeps too, before deleting debug/ (the quiet window is its "since").
+    out = subprocess.run([sys.executable, "-I", str(script), "--slots", "s", "--home-slots", "",
+                          "--dry-run", "--min-free-gib", "1000000", "--target-free-gib", "1000000",
+                          "--quiet-minutes", "0", "--tight-quiet-minutes", "0", "--critical-quiet-minutes", "0"],
+                         env=env, capture_output=True, text=True).stdout
+    assert "would delete debug/" in out, out
+
+    # The shared sccache dir is trimmed to the cap, oldest mtime first (sccache stamps hits), at
+    # job end (whatever the volume's free space) and on every timer run; entries from the last 10
+    # minutes stay.
+    cache = home / ".cache/sccache"
+    for i, minutes in enumerate((300, 200, 100, 50, 5)):
+        path = cache / str(i) / f"entry{i}"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 1048576)
+        os.utime(path, (now - minutes * 60, now - minutes * 60))
+    finished("j9", 0)
+    out = slot_run("--job-end", "j9", "--min-free-gib", "0", "--target-free-gib", "0", "--sccache-cap", "3M")
+    left = sorted(p.name for p in cache.rglob("entry*"))
+    assert left == ["entry2", "entry3", "entry4"], (left, out)
+    assert "over the 3M cap: deleted the 2 oldest entries" in (volume / "prune.log").read_text()
+    out = subprocess.run([sys.executable, "-I", str(script), "--slots", "s", "--home-slots", "",
+                          "--min-free-gib", "0", "--target-free-gib", "0", "--sccache-cap", "1M"],
+                         env=env, capture_output=True, text=True).stdout
+    assert sorted(p.name for p in cache.rglob("entry*")) == ["entry4"], out
+    # The cap comes from SCCACHE_CACHE_SIZE by default; a held trim lock skips the trim.
+    trim = open(cache / ".mast-trim.lock", "a")
+    fcntl.flock(trim, fcntl.LOCK_EX)
+    try:
+        os.utime(cache / "4/entry4", (now - 3600, now - 3600))
+        subprocess.run([sys.executable, "-I", str(script), "--slots", "s", "--home-slots", "",
+                        "--min-free-gib", "0", "--target-free-gib", "0"],
+                       env=dict(env, SCCACHE_CACHE_SIZE="1K"), check=True, capture_output=True)
+        assert (cache / "4/entry4").exists(), "trimmed under a held trim lock"
+    finally:
+        trim.close()
+    subprocess.run([sys.executable, "-I", str(script), "--slots", "s", "--home-slots", "",
+                    "--min-free-gib", "0", "--target-free-gib", "0"],
+                   env=dict(env, SCCACHE_CACHE_SIZE="1K"), check=True, capture_output=True)
+    assert not (cache / "4/entry4").exists(), "SCCACHE_CACHE_SIZE was not the cap"
+
+    # Usage: --slot needs exactly one mode, --admit needs both limits.
+    for bad in (["--slot", "s"], ["--slot", "s", "--admit"], ["--job-end", "x"],
+                ["--slot", "s", "--admit", "--job-end", "x", "--goal-kib", "1", "--floor-kib", "1"],
+                ["--slot", "s", "--admit", "--goal-kib", "1", "--floor-kib", "1", "--dir-lock", "x"],
+                ["--sccache-cap", "lots"]):
+        out = subprocess.run([sys.executable, "-I", str(script), *bad], env=env, capture_output=True, text=True)
+        assert out.returncode == 2, (bad, out.stderr)
 
 print("desktop-auto-prune: ok")

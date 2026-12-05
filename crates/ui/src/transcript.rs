@@ -1465,13 +1465,14 @@ pub struct Transcript {
     scroll_anim: Option<Task<()>>,
     /// Last pointer sample while markdown selection owns a left-button drag.
     selection_drag_position: Option<Point<Pixels>>,
-    /// Where a press landed that missed every text element. It becomes a
-    /// selection only after the pointer travels `SELECTION_PRESS_SLOP_PX`, so
-    /// a click on a row action leaves following and scrolling alone.
-    selection_press_origin: Option<Point<Pixels>>,
+    /// A press near text pauses following until it becomes a drag or ends.
+    selection_press: Option<selection::PendingSelectionPress>,
     /// One-shot timer rescheduled only while the pointer remains in an edge
     /// zone. Dropping it on mouse-up stops all selection scroll work.
     selection_scroll_task: Option<Task<()>>,
+    /// Ends a held selection gesture when the window deactivates, because
+    /// the left-button mouse-up is then delivered elsewhere or never.
+    selection_activation_sub: Option<Subscription>,
     /// MessageRail width gate (set by the shell from the container width).
     rail_enabled: bool,
     /// Height of the shell's composer/status/terminal stack overlaying the
@@ -1764,8 +1765,9 @@ impl Transcript {
             spring_scheduled: false,
             scroll_anim: None,
             selection_drag_position: None,
-            selection_press_origin: None,
+            selection_press: None,
             selection_scroll_task: None,
+            selection_activation_sub: None,
             rail_enabled,
             bottom_clearance: 0.0,
             top_inset: OWN_SEND_TOP_INSET_PX,
@@ -2119,7 +2121,7 @@ impl Transcript {
             return;
         }
         self.spring_kick = false;
-        if !self.pinned {
+        if !self.pinned || self.selection_holds_viewport() {
             self.spring_last_tick = None;
             return;
         }
@@ -4349,6 +4351,16 @@ impl Render for Transcript {
                 "transcript motion state"
             );
         }
+        if self.selection_activation_sub.is_none() {
+            self.selection_activation_sub = Some(cx.observe_window_activation(
+                window,
+                |this: &mut Transcript, window, cx| {
+                    if !window.is_window_active() {
+                        this.cancel_selection_gesture(cx);
+                    }
+                },
+            ));
+        }
         self.render_cache
             .borrow_mut()
             .retain_rows(&self.rendered_rows);
@@ -4406,6 +4418,7 @@ impl Render for Transcript {
         // only notifies on change, so a settled hold schedules no next frame.
         if !self.route_exit_pending(cx)
             && (self.own_turn.is_some() || self.own_turn_kick)
+            && !self.selection_holds_viewport()
             && !self.own_turn_scheduled
         {
             self.own_turn_scheduled = true;
@@ -4424,6 +4437,7 @@ impl Render for Transcript {
         // the spring parks. Reduced motion never schedules (sync snaps).
         if !self.route_exit_pending(cx)
             && self.pinned
+            && !self.selection_holds_viewport()
             && !motion::reduced_motion(cx)
             && !self.spring_scheduled
             && self.spring_should_run()
@@ -4535,8 +4549,15 @@ impl Render for Transcript {
                 cx.listener(Self::on_selection_mouse_down),
             )
             .on_mouse_move(cx.listener(Self::on_selection_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_selection_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_selection_mouse_up))
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                if event.button == MouseButton::Left {
+                    this.finish_selection_gesture(cx);
+                }
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_selection_gesture(cx)),
+            )
             // FIRST child ⇒ paints first: clears the frame's markdown text-
             // selection registry before any row's text elements re-register
             // (document paint order = selection order; see markdown/render.rs).

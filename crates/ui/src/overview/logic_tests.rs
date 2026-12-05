@@ -4014,7 +4014,7 @@ fn effective_view_orders_entries_marks_inherited_and_shows_budget(cx: &mut gpui:
     overview.read_with(vcx, |o, cx| {
         let details = o.work_item_details.as_ref().unwrap().read(cx);
         assert_eq!(details.item_id, API);
-        assert!(details.section_is_open("effective"));
+        assert!(details.section_is_open("effective", cx));
     });
 }
 
@@ -4736,7 +4736,7 @@ fn start_chat_entry_points_reach_the_shell_and_review_changed_instructions(
             .clone()
             .expect("Effective Instructions opened")
     });
-    assert!(details.read_with(vcx, |d, _| d.section_is_open("effective")));
+    assert!(details.read_with(vcx, |d, cx| d.section_is_open("effective", cx)));
 
     // The details button.
     let button = vcx.debug_bounds("work-item-start-chat").unwrap().center();

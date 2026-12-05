@@ -301,9 +301,12 @@ async fn review_publish_and_get_validate_identity_and_scope() {
     .await
     .unwrap_err();
     assert!(error.contains("does not match prUrl"), "{error}");
+    // An anchor outside the diff no longer refuses the review (C10): it is
+    // dropped, or moved onto a nearby hunk, and the reply warns about it.
+    assert!(reply.get("warnings").is_none(), "{reply}");
     let mut bad_anchor = review.clone();
     bad_anchor["highlights"][0]["anchor"]["file"] = json!("missing.txt");
-    let error = tool(
+    let published = tool(
         &rig,
         &rig.token,
         "review_publish",
@@ -312,16 +315,37 @@ async fn review_publish_and_get_validate_identity_and_scope() {
         }),
     )
     .await
-    .unwrap_err();
+    .unwrap();
+    let warning = published["warnings"][0].as_str().unwrap();
     assert!(
-        error.contains("Valid hunks per file") && error.contains("README.md"),
-        "{error}"
+        warning.starts_with("review.highlights[0]: dropped anchor missing.txt:1-1 (right)")
+            && warning.contains("Valid hunks per file")
+            && warning.contains("README.md"),
+        "{published}"
     );
+    let read = tool(&rig, &rig.token, "review_get", json!({"prUrl": url})).await.unwrap();
+    assert_eq!(read["review"]["highlights"], json!([]));
+    assert_eq!(read["review"]["suggestedComments"][0]["id"], "suggestion-1");
+    let mut near_suggestion = review.clone();
+    near_suggestion["suggestedComments"][0]["anchor"]["startLine"] = json!(3);
+    near_suggestion["suggestedComments"][0]["anchor"]["endLine"] = json!(3);
+    let published = tool(&rig, &rig.token, "review_publish", json!({"prUrl":url, "headSha":head, "review":near_suggestion})).await.unwrap();
+    let warning = published["warnings"][0].as_str().unwrap();
+    assert!(warning.starts_with("review.suggestedComments[0]: re-anchored README.md:3-3 (right) to 1-1"), "{published}");
+    let read = tool(&rig, &rig.token, "review_get", json!({"prUrl": url})).await.unwrap();
+    assert_eq!(read["review"]["suggestedComments"][0]["anchor"]["startLine"], 1);
     let mut bad_suggestion = review.clone();
     bad_suggestion["suggestedComments"][0]["anchor"]["startLine"] = json!(999);
     bad_suggestion["suggestedComments"][0]["anchor"]["endLine"] = json!(999);
-    let error = tool(&rig, &rig.token, "review_publish", json!({"prUrl":url, "headSha":head, "review":bad_suggestion})).await.unwrap_err();
-    assert!(error.contains("Valid hunks per file") && error.contains("README.md"), "{error}");
+    let published = tool(&rig, &rig.token, "review_publish", json!({"prUrl":url, "headSha":head, "review":bad_suggestion})).await.unwrap();
+    let warning = published["warnings"][0].as_str().unwrap();
+    assert!(warning.contains("dropped anchor README.md:999-999 (right)") && warning.contains("Valid right hunks in README.md: 1-1"), "{published}");
+    // A step's hunk outside the diff is structural and still refuses it.
+    let mut bad_step = review.clone();
+    bad_step["steps"] = json!([{"id": "s1", "title": "Readme", "file": "README.md", "hunks": [{"newStart": 40, "newEnd": 41}],
+        "what": "Changes it", "why": "Docs", "risk": "low", "riskNote": "None", "tags": []}]);
+    let error = tool(&rig, &rig.token, "review_publish", json!({"prUrl":url, "headSha":head, "review":bad_step})).await.unwrap_err();
+    assert!(error.contains("Invalid step hunk README.md:40-41") && error.contains("Usage of review_publish"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -390,17 +414,18 @@ async fn branch_review_publish_validates_range_anchors() {
     );
     let mut invalid = review.clone();
     invalid["highlights"][0]["anchor"]["file"] = json!("missing");
-    let error = tool(
+    let published = tool(
         &rig,
         &rig.token,
         "review_publish",
         json!({"target": target, "review": invalid}),
     )
     .await
-    .unwrap_err();
+    .unwrap();
+    let warning = published["warnings"][0].as_str().unwrap();
     assert!(
-        error.contains("Valid hunks per file") && error.contains("README.md"),
-        "{error}"
+        warning.contains("Valid hunks per file") && warning.contains("README.md"),
+        "{published}"
     );
     git(
         &rig.worktree,
@@ -1302,17 +1327,26 @@ async fn agents_are_scoped_to_their_chat_and_folders() {
     .await
     .unwrap_err();
     assert!(err.contains("artifact/denied"), "{err}");
-    // A key is required.
-    std::fs::write(rig.worktree.join("p.md"), "x").unwrap();
-    let err = tool(
-        &rig,
-        &rig.token,
-        "artifact_publish",
-        json!({ "path": "p.md", "title": "P", "note": "n" }),
-    )
-    .await
-    .unwrap_err();
+    // An omitted key is derived from the call, the turn and the file's
+    // bytes: a retry replays the same revision, an edited file is a new one.
+    std::fs::write(rig.worktree.join("keyless.md"), "one").unwrap();
+    let keyless = json!({ "path": "keyless.md", "title": "Keyless", "note": "n" });
+    let first = publish(&rig, &rig.token, keyless.clone()).await;
+    let retry = publish(&rig, &rig.token, keyless.clone()).await;
+    assert_eq!(first["artifactId"], retry["artifactId"]);
+    assert_eq!(first["revision"], retry["revision"]);
+    std::fs::write(rig.worktree.join("keyless.md"), "two").unwrap();
+    let edited = publish(&rig, &rig.token, keyless).await;
+    assert_eq!(first["artifactId"], edited["artifactId"]);
+    assert_ne!(first["revision"], edited["revision"]);
+    // An argument error names the required fields and an example.
+    let err = tool(&rig, &rig.token, "artifact_publish", json!({ "title": "P" }))
+        .await
+        .unwrap_err();
     assert!(err.contains("artifact/invalid"), "{err}");
+    assert!(err.contains("Usage of artifact_publish"), "{err}");
+    assert!(err.contains("example:"), "{err}");
+    std::fs::write(rig.worktree.join("p.md"), "x").unwrap();
     // Each chat publishes into its own item: the same title from the other
     // item's chat is a different artifact in another folder.
     let mine = publish(
@@ -2435,7 +2469,8 @@ async fn assert_request_link_targets(rig: &Rig, good: Value, bad: Value) {
     })).await.unwrap_err();
     assert!(
         error.contains("Bad reference") && error.contains("artifact, file, diff, pr, chat, url")
-            && error.contains(r#"{"label":"Changes","target":{"type":"diff","branch":"feature"}}"#),
+            && error.contains(r#"{"type":"diff","branch":"feature"}"#)
+            && error.contains(r#"{"label":"Plan","target":{"type":"artifact","id":"<artifact id>"}}"#),
         "{error}"
     );
 }

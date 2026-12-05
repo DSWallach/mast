@@ -552,6 +552,7 @@ fn tools_injection() -> mast_harness::AgentToolsInjection {
         claude_worker_setting_sources: None,
         tool_policy: None,
         autonomous_leaf: false,
+        keep_user_mast_servers: true,
         server_name: "mast-agent".into(),
         command: PathBuf::from("/opt/mast/bin/mast"),
         args: vec!["mcp".into()],

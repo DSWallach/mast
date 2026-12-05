@@ -61,9 +61,8 @@ pub(super) fn row_paint(theme: &Theme, role: Option<RowRole>, pinned: bool) -> R
 
 /// D-68: the stripe of an eligible row with no role colour of its own (no
 /// role, or a Worker while the Worker colour is off): the theme accent, or
-/// the Worker hue with the Worker colour on. Kept to this one branch because
-/// Manager-UI's alternative (no stripe unless the Worker colour is on) is
-/// still an open choice with David.
+/// the Worker hue with the Worker colour on. Plain rows always show the
+/// stripe (D-68, confirmed by David on 2026-12-04).
 pub(super) fn plain_row_stripe(theme: &Theme) -> Hsla {
     if theme.worker_colour_enabled() {
         theme.role_strip(mast_theme::RoleColorKey::Worker)

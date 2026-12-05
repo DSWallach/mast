@@ -127,14 +127,15 @@ pub struct StyleBehavior {
     /// No right pane (D-70): an opened right-pane surface becomes the main
     /// window and the page's own content docks along the bottom (R7).
     pub pane_dock: bool,
-    pub walkthrough_rail: bool,
     /// Secondary entries, groups and columns are shown (Minimal and Guided);
     /// Compact drops them: the palette's Items group, the popover's log tail
     /// and finished rows, the rail row's hover actions (R9, R10, R19).
     pub secondary_surfaces: bool,
     /// Pages keep a side column beside their main list: the item page's
-    /// glance rail and the origin-chat column on Needs you. Compact drops it
-    /// and folds what it holds into the page header or behind a button.
+    /// glance rail, the origin-chat column on Needs you, the Swarm section's
+    /// Quota and Living docs column and the Token usage page's side cards.
+    /// Compact drops it and folds what it holds into the page header, behind
+    /// a button, or below the main list.
     pub side_column: bool,
     /// D-70: the right pane wears its own accent-tinted fill (`--pane`).
     /// Minimal and Guided only; Compact has no right pane.
@@ -194,7 +195,6 @@ impl UiStyle {
             status_bar: false,
             outline_columns: false,
             pane_dock: false,
-            walkthrough_rail: false,
             secondary_surfaces: true,
             side_column: true,
             pane_fill: true,
@@ -241,7 +241,6 @@ impl UiStyle {
             status_bar: true,
             outline_columns: true,
             pane_dock: true,
-            walkthrough_rail: true,
             secondary_surfaces: false,
             side_column: false,
             pane_fill: false,
@@ -287,7 +286,6 @@ impl UiStyle {
             status_bar: false,
             outline_columns: false,
             pane_dock: false,
-            walkthrough_rail: false,
             secondary_surfaces: true,
             side_column: true,
             pane_fill: true,
@@ -821,7 +819,6 @@ mod tests {
                 status_bar: false,
                 outline_columns: false,
                 pane_dock: false,
-                walkthrough_rail: false,
                 secondary_surfaces: true,
                 side_column: true,
                 pane_fill: true,

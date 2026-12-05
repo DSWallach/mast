@@ -7,6 +7,8 @@ pub mod admin;
 pub mod stable_json;
 pub mod agent;
 pub mod build_jobs;
+/// Daily Briefing rows (reached by path; not glob re-exported).
+pub mod briefing;
 pub mod model_fit;
 pub mod quota_policy;
 pub mod token_usage;

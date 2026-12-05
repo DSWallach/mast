@@ -932,7 +932,8 @@ Managed Codespace tasks use the same Tracker records as manually registered runs
 Agents cannot:
 
 - Add or change instructions. Proposals wait for your review.
-- Complete an item that has open requests.
+- Complete an item that has open requests. The refusal lists the open request
+  ids; resolve each with `work_outline_resolve_user_action_request` first.
 - Resolve another Chat's requests.
 - Associate a Chat other than their own.
 - Move their own Chat outside its current item's subtree, or re-associate a
@@ -940,8 +941,9 @@ Agents cannot:
 - Act outside their own Space and device.
 - Widen their sandbox or enable auto-approve.
 
-Every change an agent makes needs an idempotency key, so retries do not create
-duplicate items.
+Every change an agent makes carries an idempotency key, so retries do not create
+duplicate items. When the agent omits it, Mast derives one from the call, the
+chat and the turn (see "Idempotency keys" in `docs/mcp.md`).
 
 ## Blueprints
 

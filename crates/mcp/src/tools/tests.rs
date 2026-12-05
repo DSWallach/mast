@@ -48,6 +48,9 @@ struct World {
     handoff_sources: Vec<&'static str>,
     /// Chats the engine says a manager token's project holds.
     manager_chats: Vec<&'static str>,
+    /// The enclosing Managers and parent the engine says a manager token
+    /// may message and read.
+    enclosing_manager_chats: Vec<&'static str>,
     /// The engine's finished-worker verdicts for the agent's archive scope.
     archive_info: Vec<(&'static str, Value)>,
     pending_questions: Option<Value>,
@@ -284,6 +287,7 @@ impl RpcService for World {
                     return Ok(RpcReply::Value(json!({
                         "chatIds": self.project_chats, "handoffSourceChatIds": self.handoff_sources,
                         "managerChatIds": if params["token"] == MANAGER_TOKEN { json!(self.manager_chats) } else { json!([]) },
+                        "enclosingManagerChatIds": if params["token"] == MANAGER_TOKEN { json!(self.enclosing_manager_chats) } else { json!([]) },
                     })));
                 }
                 if params["tool"] == agent_tool_names::CHAT_ARCHIVE_INFO {
@@ -453,7 +457,8 @@ async fn catalog_is_well_formed() {
         assert!(!def.description.is_empty());
     }
     // Every mutating Work Outline tool takes an idempotency key; only the
-    // create-style ones demand it (the rest derive one when omitted).
+    // admin tool demands it (the rest derive one when omitted, per turn or
+    // from the state they change).
     for def in work_outline_catalog() {
         if def.name != agent_tool_names::READ_CURRENT
             && def.name != agent_tool_names::GET_USER_ACTION_REQUEST
@@ -473,22 +478,11 @@ async fn catalog_is_well_formed() {
                 "{}",
                 def.name
             );
-            let required = def.input_schema["required"].as_array().unwrap();
+            let required = def.input_schema["required"].as_array().cloned().unwrap_or_default();
             let demands_key = required.contains(&json!("idempotencyKey"));
             assert_eq!(
                 demands_key,
-                [
-                    agent_tool_names::CREATE_CHILD,
-                    agent_tool_names::LINK,
-                    agent_tool_names::WORK_QUEUE_SET,
-                    agent_tool_names::WORK_QUEUE_PAUSE,
-                    agent_tool_names::LIVING_DOC_REGISTER,
-                    agent_tool_names::ANSWER_USER_ACTION_REQUEST,
-                    agent_tool_names::PROPOSE_INSTRUCTION,
-                    agent_tool_names::PROPOSE_APPROVAL_RULE,
-                    agent_tool_names::ADMIN
-                ]
-                .contains(&def.name),
+                agent_tools::KEY_NEVER_DERIVED.contains(&def.name),
                 "{}",
                 def.name
             );
@@ -506,7 +500,26 @@ async fn catalog_is_well_formed() {
     assert_eq!(artifacts, agent_tool_names::ARTIFACTS);
     let publish = &artifact_catalog()[0];
     let required = publish.input_schema["required"].as_array().unwrap();
-    assert!(required.contains(&json!("idempotencyKey")));
+    assert!(!required.contains(&json!("idempotencyKey")));
+    // Every catalog schema demands a key only where it is never derived.
+    for def in catalog()
+        .into_iter()
+        .chain(work_outline_catalog())
+        .chain(artifact_catalog())
+        .chain(diff_target_catalog())
+        .chain(friction_catalog())
+        .chain(peer_catalog())
+        .chain(directive_catalog())
+        .chain(approved_build_catalog())
+    {
+        let required = def.input_schema["required"].as_array().cloned().unwrap_or_default();
+        assert_eq!(
+            required.contains(&json!("idempotencyKey")),
+            agent_tools::KEY_NEVER_DERIVED.contains(&def.name),
+            "{}",
+            def.name
+        );
+    }
 }
 
 #[test]
@@ -698,6 +711,70 @@ fn review_schema_matches_serde_types() {
     for value in side.as_array().unwrap() {
         assert!(serde_json::from_value::<mast_proto::ReviewSide>(value.clone()).is_ok());
     }
+}
+
+#[test]
+fn review_publish_names_step_fields_in_both_profiles() {
+    use tool_catalog::ToolCatalogProfile;
+    // The compact profile names the step fields in its description; its
+    // schema stays small to fit the per-tool budget.
+    let mut compact = artifact_catalog()
+        .into_iter()
+        .find(|def| def.name == agent_tool_names::REVIEW_PUBLISH)
+        .unwrap();
+    ToolCatalogProfile::Compact.shape(&mut compact);
+    assert_eq!(compact.input_schema["properties"]["review"]["properties"]["summary"]["type"], "string");
+    for field in ["summary", "id", "title", "file", "hunks", "newStart", "newEnd", "what", "why", "risk", "riskNote", "tags", "warnings"] {
+        assert!(compact.description.contains(field), "compact lacks {field}: {}", compact.description);
+    }
+    {
+        let profile = ToolCatalogProfile::Full;
+        let mut def = artifact_catalog()
+            .into_iter()
+            .find(|def| def.name == agent_tool_names::REVIEW_PUBLISH)
+            .unwrap();
+        profile.shape(&mut def);
+        let review = &def.input_schema["properties"]["review"];
+        assert_eq!(review["properties"]["summary"]["type"], "string", "{profile:?}");
+        let step = &review["properties"]["steps"]["items"];
+        assert_eq!(step["type"], "object", "{profile:?}");
+        for field in ["id", "title", "file", "hunks", "what", "why", "risk", "riskNote", "tags"] {
+            assert!(step["properties"].get(field).is_some(), "{profile:?} step lacks {field}");
+            assert!(step["required"].as_array().unwrap().contains(&json!(field)), "{profile:?} {field}");
+        }
+        assert_eq!(
+            step["properties"]["hunks"]["items"]["required"],
+            json!(["newStart", "newEnd"]),
+            "{profile:?}"
+        );
+        let highlight = &review["properties"]["highlights"]["items"];
+        assert_eq!(highlight["required"], json!(["kind", "severity", "text", "anchor"]), "{profile:?}");
+        assert_eq!(
+            highlight["properties"]["anchor"]["required"],
+            json!(["file", "side", "startLine", "endLine"]),
+            "{profile:?}"
+        );
+        let comment = &review["properties"]["suggestedComments"]["items"];
+        assert_eq!(comment["required"], json!(["anchor", "body", "severity"]), "{profile:?}");
+        assert!(def.description.contains("warnings"), "{profile:?}: {}", def.description);
+    }
+    // The full description ends with the complete example, which decodes.
+    let full = artifact_catalog()
+        .into_iter()
+        .find(|def| def.name == agent_tool_names::REVIEW_PUBLISH)
+        .unwrap();
+    let example: Value =
+        serde_json::from_str(full.description.split_once("Example: ").unwrap().1).unwrap();
+    assert_eq!(
+        example,
+        serde_json::from_str::<Value>(mast_proto::agent_tools::REVIEW_PUBLISH_EXAMPLE).unwrap()
+    );
+    serde_json::from_value::<mast_proto::ReviewSidecar>({
+        let mut review = example["review"].clone();
+        review["pr"] = json!({"repo": "a/b", "number": 0, "baseSha": "b", "headSha": "a"});
+        review
+    })
+    .expect("the example review decodes");
 }
 
 #[tokio::test]
@@ -1668,6 +1745,73 @@ async fn a_project_manager_reaches_its_projects_chats_and_no_others() {
 }
 
 #[tokio::test]
+async fn a_nested_manager_messages_and_reads_its_enclosing_managers_and_parent_and_nothing_more() {
+    // chat-beta-2 manages a nested project: chat-up-6 manages the enclosing
+    // project, chat-top-8 the grand-enclosing one, chat-parent-9 is its parent.
+    let world = Arc::new(World {
+        manager_chats: vec!["chat-hand-4"],
+        enclosing_manager_chats: vec!["chat-up-6", "chat-top-8", "chat-parent-9", "chat-old-10", "chat-nova-3"],
+        beta_parent: Some("chat-parent-9"),
+        ..World::default()
+    });
+    for (id, space, archived) in [
+        ("chat-hand-4", "space-1", false),
+        ("chat-up-6", "space-1", false),
+        ("chat-sib-7", "space-1", false),
+        ("chat-top-8", "space-1", false),
+        ("chat-parent-9", "space-1", false),
+        // A superseded holder the engine still names is archived: not reached.
+        ("chat-old-10", "space-1", true),
+        // Another Space's chat is never reached, whatever the engine names.
+        ("chat-nova-3", "space-2", false),
+    ] {
+        world.created.lock().unwrap().push(json!({
+            "id": id, "deviceId": "dev-local", "title": id,
+            "archived": archived, "spaceId": space, "createdAt": "2026-09-03T00:00:00Z"
+        }));
+    }
+    let manager = tools(world.clone(), Some(MANAGER_TOKEN));
+    for up in ["chat-up-6", "chat-top-8"] {
+        manager.call("send_message", json!({ "chat": up, "text": "READY" })).await.unwrap();
+        manager.call("read_chat", json!({ "chat": up })).await.unwrap();
+    }
+    let sent = world.writes_of(methods::QUEUE_COMMAND);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent.iter().all(|w| w.to_string().contains("Reply to it with the Mast `send_message` tool, chat chat-beta-2")), "{sent:?}");
+    // Its parent is reached: read it, and send_message points to report_to_parent.
+    manager.call("read_chat", json!({ "chat": "chat-parent-9" })).await.unwrap();
+    let err = manager.call("send_message", json!({ "chat": "chat-parent-9", "text": "hi" })).await.unwrap_err().to_string();
+    assert!(err.contains("use `report_to_parent`"), "{err}");
+    let sent = manager.call("report_to_parent", json!({ "text": "READY" })).await.unwrap();
+    assert_eq!(sent["sent"]["delivery"], "queuedForParent", "{sent}");
+    // Never to interrupt, archive, respond or wait on them.
+    for (name, extra) in [
+        ("interrupt_chat", json!({})),
+        ("archive_chat", json!({})),
+        ("wait_for_turn", json!({ "timeout_secs": 1 })),
+        ("respond_to_input", json!({ "answers": [] })),
+    ] {
+        for up in ["chat-up-6", "chat-parent-9"] {
+            let mut args = extra.clone();
+            args["chat"] = json!(up);
+            let err = manager.call(name, args).await.unwrap_err().to_string();
+            assert!(err.contains("reaches only the chats of its own project") && !err.contains("enclose"), "{name} {up}: {err}");
+        }
+    }
+    // A sibling project's chat, an archived old holder and another Space's chat are refused, naming the allowed set.
+    for outside in ["chat-sib-7", "chat-old-10", "chat-nova-3"] {
+        let err = manager.call("send_message", json!({ "chat": outside, "text": "hi" })).await.unwrap_err().to_string();
+        assert!(err.contains("its own project, the Managers of the projects that enclose it, and its parent"), "{outside}: {err}");
+        assert!(manager.call("read_chat", json!({ "chat": outside })).await.is_err(), "{outside}");
+    }
+    assert_eq!(world.writes_of(methods::QUEUE_COMMAND).len(), 2);
+    // The widening stays out of list_chats.
+    let listed = manager.call("list_chats", json!({})).await.unwrap();
+    let ids: Vec<&str> = listed["chats"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+    assert!(!ids.contains(&"chat-up-6"), "{ids:?}");
+}
+
+#[tokio::test]
 async fn an_engine_without_the_manager_grant_gives_a_manager_token_no_reach() {
     // The engine names no managed chats (it predates the grant), so the
     // origin flag alone reaches nothing.
@@ -2480,17 +2624,53 @@ async fn create_chat_reports_the_model_the_engine_resolved_for_omitted_and_expli
 }
 
 #[tokio::test]
-async fn agent_create_chat_needs_a_key_and_retries_return_the_same_chat() {
+async fn argument_errors_of_mcp_tools_show_the_schema_usage() {
     let world = Arc::new(World::default());
     let tools = tools(world.clone(), Some(BETA_TOKEN));
     let err = tools
-        .call("create_chat", json!({ "project": "/repo/comet" }))
+        .call("send_message", json!({ "chat": 5, "text": "hi" }))
         .await
         .unwrap_err();
-    assert!(err.contains("idempotencyKey is required"), "{err}");
-    // The error lists the parameters and shows an example call.
+    assert!(err.contains("invalid arguments"), "{err}");
+    assert!(err.contains("\nUsage of send_message:\n  required: chat"), "{err}");
+    assert!(err.contains("example: {\"chat\":\"<chat>\"}"), "{err}");
+}
+
+#[tokio::test]
+async fn agent_create_chat_without_a_key_replays_within_the_turn() {
+    let world = Arc::new(World::default());
+    let tools = tools(world.clone(), Some(BETA_TOKEN));
+    // Without a key, one is derived from the call, the chat and the turn:
+    // the same call in the same turn returns the same chat.
+    let keyless = json!({ "project": "/repo/comet", "title": "Keyless", "prompt": "go" });
+    let first = tools.call("create_chat", keyless.clone()).await.unwrap();
+    assert_eq!(first["replayed"], false);
+    let again = tools.call("create_chat", json!({ "prompt": "go", "title": "Keyless", "project": "/repo/comet" })).await.unwrap();
+    assert_eq!(first["chatId"], again["chatId"]);
+    assert_eq!(again["replayed"], true);
+    let key = agent_tools::turn_idempotency_key("create_chat", "chat-beta-2", "run-1", &keyless, &[]);
+    let op = agent_tools::operation_id("chat-beta-2", &key);
+    assert_eq!(first["chatId"], mast_proto::derive_id(&op, mast_proto::roles::CHAT));
+    // An explicit key wins over the derived one.
+    let explicit = tools
+        .call("create_chat", json!({ "project": "/repo/comet", "title": "Keyless", "prompt": "go", "idempotency_key": "mine" }))
+        .await
+        .unwrap();
+    assert_ne!(explicit["chatId"], first["chatId"]);
+}
+
+#[tokio::test]
+async fn agent_create_chat_derives_an_omitted_key_and_retries_return_the_same_chat() {
+    let world = Arc::new(World::default());
+    let tools = tools(world.clone(), Some(BETA_TOKEN));
+    // An argument error lists the parameters and shows an example call.
+    let err = tools
+        .call("create_chat", json!({ "project": 5 }))
+        .await
+        .unwrap_err();
+    assert!(err.contains("invalid type"), "{err}");
     assert!(err.contains("Usage of create_chat:"), "{err}");
-    assert!(err.contains("required: idempotencyKey"), "{err}");
+    assert!(err.contains("required: none"), "{err}");
     assert!(err.contains("optional: project"), "{err}");
     assert!(err.contains("example: {\"workItemId\""), "{err}");
 
@@ -3183,6 +3363,28 @@ async fn whoami_reports_the_engine_authenticated_origin() {
     assert_eq!(me["authenticated"], false);
 }
 
+/// C31: whoami lists only tools the caller's role catalog has, and a Worker or
+/// Verifier note does not offer create_chat or mast_manage.
+#[tokio::test]
+async fn whoami_lists_only_the_roles_tools() {
+    let verifier = tools(sibling_world(Some("verifier")), Some(BETA_TOKEN));
+    let me = verifier.call("whoami", json!({})).await.unwrap();
+    let outline = me["workOutlineTools"].as_array().unwrap();
+    assert!(outline.contains(&json!(agent_tool_names::READ_CURRENT)), "{outline:?}");
+    assert!(!outline.contains(&json!(agent_tool_names::CREATE_USER_ACTION_REQUEST)), "{outline:?}");
+    assert!(!me["artifactTools"].as_array().unwrap().contains(&json!(agent_tool_names::ARTIFACT_PUBLISH)));
+    let note = me["note"].as_str().unwrap();
+    assert!(!note.contains("create_chat") && !note.contains("mast_manage"), "{note}");
+    let worker = tools(sibling_world(Some("worker")), Some(BETA_TOKEN));
+    let me = worker.call("whoami", json!({})).await.unwrap();
+    assert!(me["workOutlineTools"].as_array().unwrap().contains(&json!(agent_tool_names::CREATE_USER_ACTION_REQUEST)));
+    assert!(!me["workOutlineTools"].as_array().unwrap().contains(&json!(agent_tool_names::READ_SUBTREE)));
+    let manager = tools(sibling_world(Some("manager")), Some(BETA_TOKEN));
+    let me = manager.call("whoami", json!({})).await.unwrap();
+    assert!(me["workOutlineTools"].as_array().unwrap().contains(&json!(agent_tool_names::READ_SUBTREE)));
+    assert!(me["note"].as_str().unwrap().contains("create_chat"));
+}
+
 /// F18: whoami keeps `personalAssistant` and adds `mastManager`.
 #[tokio::test]
 async fn whoami_reports_mast_manager() {
@@ -3195,6 +3397,29 @@ async fn whoami_reports_mast_manager() {
     assert_eq!(me["mastManager"], json!({ "enabled": false, "designated": false }));
     let me = tools(world, None).call("whoami", json!({})).await.unwrap();
     assert_eq!(me["mastManager"], Value::Null);
+}
+
+#[test]
+fn whoami_says_when_run_command_will_refuse() {
+    let config = |auto_approve: bool, approval_rules: bool, sandbox: mast_proto::SandboxLevel| mast_proto::ChatConfig {
+        harness: mast_proto::HarnessId::ClaudeCode,
+        model: None,
+        reasoning: None,
+        model_options: Default::default(),
+        sandbox,
+        auto_approve,
+        approval_rules,
+    };
+    use mast_proto::SandboxLevel::{ReadOnly, WorkspaceWrite};
+    let ask = run_command_access(Some(&config(false, false, WorkspaceWrite)));
+    assert_eq!(ask["available"], false);
+    assert!(ask["note"].as_str().unwrap().contains("harness shell"), "{ask}");
+    let rules = run_command_access(Some(&config(false, true, WorkspaceWrite)));
+    assert_eq!(rules["available"], true);
+    assert!(rules["note"].as_str().unwrap().contains("Rules mode"), "{rules}");
+    assert_eq!(run_command_access(Some(&config(true, false, WorkspaceWrite)))["available"], true);
+    assert_eq!(run_command_access(Some(&config(true, false, ReadOnly)))["available"], false);
+    assert_eq!(run_command_access(None), Value::Null);
 }
 
 #[tokio::test]
@@ -3554,4 +3779,21 @@ fn context_window_shorthand_means_the_same_on_every_harness() {
             assert_eq!(resolve_context_window(asked, &choices), None, "{asked} on {harness}");
         }
     }
+}
+
+#[tokio::test]
+async fn whoami_names_the_callers_own_chat() {
+    let worker = tools(sibling_world(Some("worker")), Some(BETA_TOKEN));
+    for key in ["whoami", " WhoAmI "] {
+        let own = worker.call("read_chat", json!({ "chat": key })).await.unwrap();
+        assert_eq!(own["chatId"], "chat-beta-2", "{key}");
+        let chat = worker.call("get_chat", json!({ "chat": key })).await.unwrap();
+        assert_eq!(chat["id"], "chat-beta-2", "{key}: {chat}");
+    }
+    // A tool that never targets the caller says so instead of "no chat matches".
+    let error = worker
+        .call("send_message", json!({ "chat": "whoami", "text": "hi" }))
+        .await
+        .unwrap_err();
+    assert!(error.contains("your own chat (chat-beta-2)"), "{error}");
 }
