@@ -397,14 +397,6 @@ fn service(rig: &Rig) -> WorkItemLaunchService {
     )
 }
 
-/// Wait until the harness has a turn whose prompt contains `text`. A chat
-/// shows a turn in flight before the harness has its prompt, so a test that
-/// changes `hold_matching` or calls `release` after only `turn_in_flight`
-/// can do it before the turn is held (and leave the release for a later turn).
-async fn wait_for_prompt(rig: &Rig, text: &str, what: &str) {
-    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains(text)), what).await;
-}
-
 async fn wait_for(mut predicate: impl FnMut() -> bool, what: &str) {
     // Only a failure bound: every caller waits on a condition, never a duration. It is
     // wide because a loaded run starves background tasks (the hand-off watcher retries on
