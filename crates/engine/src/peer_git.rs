@@ -551,9 +551,11 @@ fn survey_peer_worktrees(
                 Some("used in the last hour")
             } else if merged.is_none() && age < policy.idle_age {
                 Some("not merged and used recently")
-            } else if !git(path, &["status", "--porcelain", "--ignored"]).is_ok_and(|s| s.is_empty()) {
+            } else if !git(path, &["status", "--porcelain", "--ignored=traditional", "--untracked-files=all", "--ignore-submodules=none"]).is_ok_and(|s| s.is_empty()) {
                 // `worktree remove` deletes ignored files even without
                 // --force, so local-only files such as `.env` keep it too.
+                // The flags are explicit so repository config such as
+                // status.showUntrackedFiles=no cannot hide those files.
                 Some("uncommitted changes or ignored files")
             } else if busy(path) {
                 Some("a live chat, a waiting or running build job, or a process uses it")
@@ -1178,6 +1180,13 @@ mod tests {
         run(&repo, &["worktree", "add", "-q", "-b", "peer/peerone/clean", clean.to_str().unwrap()]);
         std::fs::write(kept.join("secret.env"), "TOKEN=local\n").unwrap();
         assert!(git(&kept, &["status", "--porcelain"]).unwrap().is_empty(), "plain status does not see it");
+        // Config that hides untracked and ignored files from a bare
+        // `status --ignored` must not let the prune delete them.
+        run(&repo, &["config", "status.showUntrackedFiles", "no"]);
+        assert!(
+            git(&kept, &["status", "--porcelain", "--ignored"]).unwrap().is_empty(),
+            "the config hides the ignored file from a bare status --ignored"
+        );
         let owned = vec![
             (kept.clone(), "refs/heads/peer/peerone/kept".to_owned()),
             (clean.clone(), "refs/heads/peer/peerone/clean".to_owned()),

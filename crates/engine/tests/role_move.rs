@@ -277,6 +277,35 @@ async fn a_move_whose_save_fails_after_rotation_still_tells_the_target_and_a_ret
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_retry_with_another_key_replays_nothing_and_sends_no_second_notice() {
+    let (rig, _tmp) = host().await;
+    chat(&rig, "target");
+    rig.core.workspace.set_fail_registry_save(true);
+    move_role(&rig, json!({"targetChat":"target","summary":"First call.","idempotencyKey":"move-first"})).await.unwrap_err();
+    rig.core.workspace.set_fail_registry_save(false);
+    until("the move notice runs on the target", || {
+        rig.runs.lock().unwrap().iter().any(|prompt| prompt.contains("moved its") && prompt.contains("First call."))
+    }).await;
+
+    // The source is superseded, so only the call that moved the role may
+    // replay it: another key (with another summary) is refused.
+    let error = move_role(&rig, json!({"targetChat":"target","summary":"Second call.","idempotencyKey":"move-second"}))
+        .await
+        .unwrap_err();
+    assert!(error.contains("handed off to chat target"), "{error}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let notices = rig.runs.lock().unwrap().iter().filter(|prompt| prompt.contains("moved its")).count();
+    assert_eq!(notices, 1, "no second notice: {:?}", rig.runs.lock().unwrap());
+    assert!(!rig.runs.lock().unwrap().iter().any(|prompt| prompt.contains("Second call.")));
+
+    // The original key still replays.
+    let again = move_role(&rig, json!({"targetChat":"target","summary":"First call.","idempotencyKey":"move-first"}))
+        .await
+        .expect("the original key replays");
+    assert_eq!(again["replayed"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_archived_target_is_refused() {
     let (rig, _tmp) = host().await;
     chat(&rig, "old");

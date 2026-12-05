@@ -22,6 +22,9 @@ const MAX_CHAIN: usize = 64;
 
 /// Field on a chat row naming the chat a terminal hand-off made out of it.
 const HANDED_OFF_TO: &str = "handedOffTo";
+/// The operation of the `move_standing_role` call that gave the chat its
+/// role, so a retry can be bound to that call.
+const ROLE_MOVE_OPERATION: &str = "roleMoveOperationId";
 
 /// Field on a handed-off chat's row, set once its turn and everything the turn
 /// started were confirmed stopped. Until then the successor's turns wait.
@@ -891,6 +894,33 @@ impl RegistryDoc {
         }
     }
 
+    /// [`Self::rotate_standing_role_for_chat`] for a role move: the move's
+    /// `operation` is recorded on `to` in the same batch as the rotation.
+    pub fn rotate_standing_role_for_move(
+        &mut self,
+        from: &str,
+        to: &str,
+        operation: &str,
+    ) -> Result<Option<StandingRole>, String> {
+        match self.plan_standing_role_hand_off(from, to, None)? {
+            None => Ok(None),
+            Some((role, true)) => Ok(Some(role)),
+            Some((role, false)) => self
+                .rotate_standing_role_with(role.role, &role.scope_item_id, from, to, Some(operation))
+                .map(|(role, _)| Some(role)),
+        }
+    }
+
+    /// The operation of the role move that gave `chat` its role, if a move
+    /// did.
+    pub fn role_move_operation(&self, chat: &str) -> Option<String> {
+        self.row(KIND_CHATS, chat)?
+            .fields
+            .get(ROLE_MOVE_OPERATION)?
+            .as_str()
+            .map(str::to_owned)
+    }
+
     /// Move the role from `from` to `to`, archiving and hiding `from` in the
     /// same batch. Returns the role and whether this was a replay (the role
     /// already named `to`). Callers create `to` and move workers first; this
@@ -901,6 +931,17 @@ impl RegistryDoc {
         scope_item_id: &str,
         from: &str,
         to: &str,
+    ) -> Result<(StandingRole, bool), String> {
+        self.rotate_standing_role_with(role, scope_item_id, from, to, None)
+    }
+
+    fn rotate_standing_role_with(
+        &mut self,
+        role: StandingRoleKind,
+        scope_item_id: &str,
+        from: &str,
+        to: &str,
+        move_operation: Option<&str>,
     ) -> Result<(StandingRole, bool), String> {
         let id = standing_role_id(role, scope_item_id);
         let mut record = self.standing_role_by_id(&id).ok_or("role does not exist")?;
@@ -924,7 +965,13 @@ impl RegistryDoc {
             KIND_CHATS,
             to.to_owned(),
             OpKind::Update,
-            fields([("agentHandOffCompleted", json!(true))]),
+            match move_operation {
+                Some(operation) => fields([
+                    ("agentHandOffCompleted", json!(true)),
+                    (ROLE_MOVE_OPERATION, json!(operation)),
+                ]),
+                None => fields([("agentHandOffCompleted", json!(true))]),
+            },
         ));
         self.commit_rows(rows)?;
         Ok((record, false))

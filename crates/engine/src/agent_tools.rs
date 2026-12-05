@@ -2051,7 +2051,7 @@ impl AgentToolsService {
         let Some(successor) = self.workspace.superseded_by(chat_id) else {
             return Ok(());
         };
-        if call.is_some_and(|call| Self::replays_hand_off(chat_id, &successor, call)) {
+        if call.is_some_and(|call| self.replays_hand_off(chat_id, &successor, call)) {
             return Ok(());
         }
         let message = match self.workspace.chat(&successor) {
@@ -2061,26 +2061,31 @@ impl AgentToolsService {
         Err(AgentToolError::refused(AgentToolErrorCode::Forbidden, message))
     }
 
-    /// Whether `call` repeats the caller's own hand-off whose successor is
-    /// `recorded` (the same idempotency key, no `sourceChat`).
-    fn replays_hand_off(chat_id: &str, recorded: &str, call: &AgentToolCallParams) -> bool {
-        // A repeated `move_standing_role` to the chat that took the role
-        // returns the recorded move.
-        if call.tool == mast_proto::agent_tools::tools::MOVE_STANDING_ROLE {
-            return call.arguments.get("targetChat").and_then(Value::as_str).map(str::trim)
-                .is_some_and(|target| target.len() >= 6 && recorded.starts_with(target));
-        }
-        if call.tool != mast_proto::agent_tools::tools::HAND_OFF_ORCHESTRATOR {
+    /// Whether `call` repeats the caller's own hand-off or role move whose
+    /// successor is `recorded`: the same idempotency key (and, for a move, the
+    /// same target), no `sourceChat`.
+    fn replays_hand_off(&self, chat_id: &str, recorded: &str, call: &AgentToolCallParams) -> bool {
+        let tool: &str = &call.tool;
+        let is_move = tool == mast_proto::agent_tools::tools::MOVE_STANDING_ROLE;
+        if !is_move && tool != mast_proto::agent_tools::tools::HAND_OFF_ORCHESTRATOR {
             return false;
         }
-        let delegated = call.arguments.get("sourceChat").and_then(Value::as_str).is_some_and(|source| !source.trim().is_empty());
         let key = call.arguments.get("idempotencyKey").and_then(Value::as_str);
         let Ok(key) = agent_tools::validate_idempotency_key(key) else {
             return false;
         };
         let operation = agent_tools::operation_id(chat_id, key);
-        !delegated
-            && mast_proto::work_outline::derive_id(&operation, mast_proto::work_outline::roles::CHAT) == recorded
+        if is_move {
+            // Only the move that gave the target its role replays: the same
+            // key to the same chat.
+            return call.arguments.get("targetChat").and_then(Value::as_str).map(str::trim)
+                .is_some_and(|target| target.len() >= 6 && recorded.starts_with(target))
+                && self.workspace.role_move_operation(recorded).as_deref() == Some(operation.as_str());
+        }
+        let delegated = call.arguments.get("sourceChat").and_then(Value::as_str).is_some_and(|source| !source.trim().is_empty());
+        // The successor is the operation's own chat, or the chat of a fresh
+        // attempt the same key ran after an earlier successor died.
+        !delegated && hand_off_successors(&operation).any(|chat| chat == recorded)
     }
 
     /// The project a manager chat manages right now: its role's scope item,
@@ -5473,6 +5478,15 @@ pub struct OrchestratorSuccessor {
 }
 
 /// An authorized `move_standing_role` call.
+/// Every chat a hand-off with `operation` can make: its own successor and
+/// the successor of each fresh attempt a same-key retry may run (see
+/// `WorkOutlineLaunch::live_hand_off_attempt`).
+pub(crate) fn hand_off_successors(operation: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(operation.to_owned())
+        .chain((1..=crate::work_outline_launch::MAX_HAND_OFF_ATTEMPTS).map(move |n| derive_id(operation, &format!("hand-off-attempt-{n}"))))
+        .map(|attempt| derive_id(&attempt, roles::CHAT))
+}
+
 pub(crate) struct RoleMove {
     pub source: String,
     pub target: String,

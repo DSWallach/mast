@@ -1613,6 +1613,20 @@ impl WorkspaceHost {
         self.mutate(|doc| doc.rotate_standing_role_for_chat(from, to))
     }
 
+    /// [`Self::rotate_standing_role_for_chat`] for `move_standing_role`: the
+    /// move's operation is recorded on `to` with the rotation.
+    pub(crate) fn rotate_standing_role_for_move(&self, from: &str, to: &str, operation: &str) -> Result<Option<mast_proto::StandingRole>, String> {
+        if self.inner.fail_role_rotation.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("injected role rotation failure".into());
+        }
+        self.mutate(|doc| doc.rotate_standing_role_for_move(from, to, operation))
+    }
+
+    /// The operation of the role move that gave `chat` its role, if one did.
+    pub(crate) fn role_move_operation(&self, chat: &str) -> Option<String> {
+        self.read(|doc| doc.role_move_operation(chat))
+    }
+
     pub(crate) fn rotate_standing_role_for_handoff(
         &self,
         from: &str,

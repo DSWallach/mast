@@ -54,6 +54,8 @@ pub struct ReviewDispatcher {
     verdict_tool: bool,
     /// The doc debt ledger: a spec audit is refused while the project owes documents.
     living_docs: Option<Arc<crate::living_docs::LivingDocStore>>,
+    /// Test hook: sending a review round to an existing reviewer fails.
+    fail_review_round: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What a review prompt says about the verdict tool when the engine has it. It never makes the
@@ -212,6 +214,7 @@ impl ReviewDispatcher {
             launching: Arc::new(Mutex::new(Default::default())),
             verdict_tool: false,
             living_docs: None,
+            fail_review_round: Arc::default(),
         }
     }
 
@@ -233,6 +236,13 @@ impl ReviewDispatcher {
     #[doc(hidden)]
     pub fn test_is_launching(&self, operation_id: &str) -> bool {
         lock(&self.launching).contains(operation_id)
+    }
+
+    /// Make sending a review round to an existing reviewer fail until cleared.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_fail_review_round(&self, fail: bool) {
+        self.fail_review_round.store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Put a dispatch record in place without launching anything, for tool-level tests of what
@@ -312,7 +322,7 @@ impl ReviewDispatcher {
             record.kind == DispatchKind::Review
                 && record.work_item_id == work_item_id
                 && match &record.state {
-                    DispatchState::Started { chat_id: reviewer } => reviewer == chat_id,
+                    DispatchState::Started { chat_id: reviewer } | DispatchState::Sending { chat_id: reviewer } => reviewer == chat_id,
                     // The first turn can run before dispatch records Started,
                     // including after recovery from a partly completed launch.
                     DispatchState::Claimed =>
@@ -478,7 +488,7 @@ impl ReviewDispatcher {
                 // whatever state a later report left it: a reviewer whose
                 // turn was queued before its launch failed is still one.
                 match &record.state {
-                    DispatchState::Started { chat_id } => chat_id == worker_chat_id,
+                    DispatchState::Started { chat_id } | DispatchState::Sending { chat_id } => chat_id == worker_chat_id,
                     _ if record.launch.is_some() => {
                         mast_proto::work_outline::derive_id(
                             &record.operation_id,
@@ -508,16 +518,22 @@ impl ReviewDispatcher {
                     if let Some(line) = replay_blocked_line(&blocked, &manager, record) {
                         return Ok(Some((line, None)));
                     }
-                    // A round sent to a reviewer that already existed has no
-                    // launch: send its message again (it is sent once by id).
-                    if record.launch.is_none()
-                        && let DispatchState::Started { chat_id } = &record.state
-                    {
-                        round = Some(self.review_round(&records, record, chat_id));
-                        Some((None, record.clone()))
-                    } else {
-                        return Ok(report(started_line(record), record.clone()));
+                    return Ok(report(started_line(record), record.clone()));
+                }
+                // A round queued to an existing reviewer whose delivery was
+                // not confirmed: send it again (it is sent once by id) while
+                // that reviewer is live. An archived or deleted one cannot
+                // take it, so the review is chosen again below.
+                Some(record)
+                    if matches!(&record.state, DispatchState::Sending { chat_id } if self.live_reviewer(chat_id)) =>
+                {
+                    if let Some(line) = replay_blocked_line(&blocked, &manager, record) {
+                        return Ok(Some((line, None)));
                     }
+                    if let DispatchState::Sending { chat_id } = &record.state {
+                        round = Some(self.review_round(&records, record, chat_id));
+                    }
+                    Some((None, record.clone()))
                 }
                 // Only a half-made chat needs its original launch back, because
                 // the launch inputs include the parent. With no chat yet,
@@ -603,7 +619,8 @@ impl ReviewDispatcher {
                         launch: None,
                         reviewer: previous.reviewer.clone(),
                         pointers: earlier.as_ref().map_or_else(|| completion.pointers(), |e| e.pointers.clone()),
-                        state: DispatchState::Started { chat_id: chat_id.clone() },
+                        // Started only once the round is queued.
+                        state: DispatchState::Sending { chat_id: chat_id.clone() },
                         updated_at: now_ms(),
                     };
                     records.insert(operation_id.clone(), record.clone());
@@ -689,11 +706,26 @@ impl ReviewDispatcher {
                 "Review sent to the existing reviewer chat {chat_id} on commit {} (operation {}).",
                 claimed.commit_sha, claimed.operation_id
             );
-            if let Err(error) = self.launch.queue_review_round(chat_id, &round.message_id, &round.text).await {
-                line = format!(
-                    "Review not sent yet to reviewer chat {chat_id} ({error}). It is retried when this report is delivered again."
-                );
-            }
+            let sent = if self.fail_review_round.load(std::sync::atomic::Ordering::SeqCst) {
+                Err("injected review round failure".to_owned())
+            } else {
+                self.launch.queue_review_round(chat_id, &round.message_id, &round.text).await
+            };
+            let claimed = match sent {
+                Ok(()) => {
+                    let (record, unsaved) = self.set_state(&operation_id, DispatchState::Started { chat_id: chat_id.clone() });
+                    if let Some(error) = unsaved {
+                        line.push_str(&format!(" The record was not saved ({error}); a restart may send it again."));
+                    }
+                    record.unwrap_or(claimed)
+                }
+                Err(error) => {
+                    line = format!(
+                        "Review not sent yet to reviewer chat {chat_id} ({error}). It is retried when this report is delivered again."
+                    );
+                    claimed
+                }
+            };
             return Ok(report(line, claimed));
         }
         let Some(launch) = launch else {
@@ -975,6 +1007,15 @@ impl ReviewDispatcher {
             .and_then(|role| role.current_chat_id)
     }
 
+    /// Whether `chat_id` can take a review round: it exists, is not archived
+    /// or handed off, and runs on this device.
+    fn live_reviewer(&self, chat_id: &str) -> bool {
+        let here = self.workspace.device_id();
+        self.workspace.chat(chat_id).ok().flatten().is_some_and(|chat| {
+            !chat.archived && !chat.is_standing_role_predecessor() && chat.device_id == here
+        })
+    }
+
     /// The reviewer of an earlier commit of `item` that can take `sha` too:
     /// the latest started review of another commit whose chat is still live,
     /// not archived, and on this device. Archiving it starts a fresh one.
@@ -984,7 +1025,6 @@ impl ReviewDispatcher {
         item: &str,
         sha: &str,
     ) -> Option<(DispatchRecord, String)> {
-        let here = self.workspace.device_id();
         records
             .values()
             .filter(|record| record.kind == DispatchKind::Review && record.work_item_id == item && record.commit_sha != sha)
@@ -993,11 +1033,7 @@ impl ReviewDispatcher {
                 _ => None,
             })
             .max_by_key(|(record, _)| record.updated_at)
-            .filter(|(_, chat_id)| {
-                self.workspace.chat(chat_id).ok().flatten().is_some_and(|chat| {
-                    !chat.archived && !chat.is_standing_role_predecessor() && chat.device_id == here
-                })
-            })
+            .filter(|(_, chat_id)| self.live_reviewer(chat_id))
             .map(|(record, chat_id)| (record.clone(), chat_id))
     }
 

@@ -276,6 +276,9 @@ fn scheduled_item_payload(
 
 /// Branch prefix of worker worktrees. Not `mast/`, so `is_owned_branch` is false.
 const WORK_BRANCH_PREFIX: &str = "work/";
+/// How many fresh attempts a same-key hand-off retry runs after dead
+/// successors before it reuses the last one.
+pub(crate) const MAX_HAND_OFF_ATTEMPTS: u32 = 32;
 
 /// Rename a new worker worktree's branch `<slug>` to `work/<slug>`.
 fn move_to_work_branch(worktree: &Path, slug: &str) -> Result<(), String> {
@@ -1520,10 +1523,13 @@ impl WorkItemLaunchService {
             })
         };
         if let Some(next) = self.workspace.superseded_by(source) {
-            if next == target {
+            // Only the call that made the move replays it: a different key,
+            // or a target that took the role by a hand-off, changes nothing.
+            if next == target && self.workspace.role_move_operation(target).as_deref() == Some(operation_id) {
                 // A retry after the rotation: finish what an earlier attempt
                 // may have left undone (registry save, notices, wake release).
-                // Every step is keyed by the operation, so none repeats.
+                // Every step is keyed by the recorded operation, so none
+                // repeats.
                 let role = self.workspace.standing_role_of_chat(target);
                 let workers = self.workspace.hand_off_workers(source, target).unwrap_or_default();
                 if let Some(role) = &role {
@@ -1648,7 +1654,7 @@ impl WorkItemLaunchService {
                 return Err(conflict(detail));
             }
         };
-        let rotated = self.workspace.rotate_standing_role_for_chat(source, target).map_err(|detail| {
+        let rotated = self.workspace.rotate_standing_role_for_move(source, target, operation_id).map_err(|detail| {
             // The registry still names the source: give it back exactly the
             // workers (and any paired peer Lead) this move took, clear the
             // hand-off recorded on the target, then return the target's item
@@ -4191,9 +4197,8 @@ No active workers.");
     /// the dead attempt. Dead attempts are skipped in order, so the same key
     /// always finds its newest live attempt.
     fn live_hand_off_attempt(&self, source: &str, reserved: Option<&str>, operation_id: &str) -> String {
-        const MAX_ATTEMPTS: u32 = 32;
         let mut attempt = operation_id.to_owned();
-        for n in 1..=MAX_ATTEMPTS {
+        for n in 1..=MAX_HAND_OFF_ATTEMPTS {
             let chat = derive_id(&attempt, roles::CHAT);
             // Used: claimed, reserved, or made. An unused attempt is fresh.
             let used = self.operation_claimed(&attempt)
