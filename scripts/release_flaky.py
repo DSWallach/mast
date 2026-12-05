@@ -6,10 +6,13 @@ load flake does not throw away a whole run, but every flaky pass is listed (FLAK
 recorded in the perf-gate stamp. A test that fails every attempt still fails the run.
 
   release_flaky.py junit   JUNIT_XML LIST          add nextest's flaky passes (from the JUnit report)
-  release_flaky.py libtest LIST SUITE RETRIES -- CARGO_TEST_ARGS... -- [LIBTEST_ARGS...]
+  release_flaky.py libtest LIST SUITE RETRIES TIMEOUT -- CARGO_TEST_ARGS... -- [LIBTEST_ARGS...]
                                                    run a cargo test (libtest) command; when it fails,
                                                    rerun each failed test alone, up to RETRIES more
-                                                   times, and add the ones that then pass to LIST
+                                                   times, and add the ones that then pass to LIST.
+                                                   TIMEOUT (seconds) is one deadline for the run and
+                                                   all its retries; on expiry the whole process group
+                                                   is killed and the step fails (exit 124), never retried
   release_flaky.py report  LIST MAX                print the FLAKY: section; exit 1 when more than
                                                    MAX tests were flaky (the run is then a failure)
   release_flaky.py json    LIST                    the list as a JSON array (for the stamp)
@@ -23,8 +26,11 @@ profile sets retries = 0 for them, so that means the config drifted).
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
+import time
 import xml.etree.ElementTree as ET
 
 FLAKY_TAGS = ("flakyFailure", "flakyError")
@@ -83,28 +89,90 @@ def libtest_failures(text):
     return names
 
 
-def run(cmd):
-    """Run cmd, streaming its output, and return (exit code, output)."""
+TIMED_OUT = 124
+KILL_GRACE = 5  # seconds between SIGTERM and SIGKILL for the process group
+_running = []   # the process group being run, killed when this helper is told to stop
+
+
+def kill_group(proc):
+    """Terminate cmd and every descendant (they share its process group)."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return
+        if sig == signal.SIGTERM:
+            try:
+                proc.wait(KILL_GRACE)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def run(cmd, deadline):
+    """Run cmd in its own process group, streaming its output, and return (exit code, output,
+    timed out). The run ends at the deadline even if a descendant still holds stdout open: the
+    whole group is killed and timed out is True. A run that timed out is a hard failure."""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            errors="replace")
+                            errors="replace", start_new_session=True)
+    _running[:] = [proc]
     chunks = []
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        chunks.append(line)
-    return proc.wait(), "".join(chunks)
+
+    def pump():
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            chunks.append(line)
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    timed_out = False
+    try:
+        proc.wait(max(0.0, deadline - time.monotonic()))
+        # Output is complete only when every holder of the pipe has closed it.
+        reader.join(max(0.0, deadline - time.monotonic()))
+        timed_out = reader.is_alive()
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    if timed_out:
+        kill_group(proc)
+        reader.join(KILL_GRACE)
+    else:
+        # Reap anything the command left behind in its group.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    _running.clear()
+    return proc.wait(), "".join(chunks), timed_out
+
+
+def stop(signum, _frame):
+    """Killed or interrupted: take the running test process group down too."""
+    for proc in list(_running):
+        kill_group(proc)
+    sys.exit(128 + signum)
 
 
 def cmd_libtest(argv):
-    if len(argv) < 4 or argv[3] != "--" or "--" not in argv[4:]:
-        sys.exit("usage: release_flaky.py libtest LIST SUITE RETRIES -- CARGO_TEST_ARGS... -- [LIBTEST_ARGS...]")
+    if len(argv) < 5 or argv[4] != "--" or "--" not in argv[5:]:
+        sys.exit("usage: release_flaky.py libtest LIST SUITE RETRIES TIMEOUT -- CARGO_TEST_ARGS... -- [LIBTEST_ARGS...]")
     list_path, suite, retries = argv[0], argv[1], int(argv[2])
-    rest = argv[4:]
+    deadline = time.monotonic() + float(argv[3])
+    rest = argv[5:]
     split = rest.index("--")
     cargo, test_args = rest[:split], rest[split + 1:]
-    code, text = run(cargo + ["--"] + test_args)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, stop)
+    code, text, timed_out = run(cargo + ["--"] + test_args, deadline)
+    if timed_out:
+        print(f"{suite}: timed out after {argv[3]}s; the step fails and is not retried",
+              file=sys.stderr)
+        return TIMED_OUT
     if code == 0:
         return 0
+    if code < 0:
+        print(f"{suite}: killed by signal {-code}; not retrying", file=sys.stderr)
+        return 128 - code
     failed = libtest_failures(text)
     if not failed:
         # A build error, a crash or a timeout: nothing to retry test by test.
@@ -123,7 +191,11 @@ def cmd_libtest(argv):
     for name in failed:
         for attempt in range(2, retries + 2):
             print(f"\n{suite}: RETRY {attempt - 1}/{retries} {name}", flush=True)
-            rcode, rtext = run(cargo + ["--"] + flags + ["--exact", name])
+            rcode, rtext, timed_out = run(cargo + ["--"] + flags + ["--exact", name], deadline)
+            if timed_out:
+                print(f"{suite}: timed out during the retries of {name}; the suite deadline is "
+                      "shared by the run and its retries, so the step fails", file=sys.stderr)
+                return TIMED_OUT
             # Exit 0 alone is not enough: a filter that matched nothing also exits 0.
             if rcode == 0 and re.search(rf"^test {re.escape(name)} \.\.\. ok$", rtext, re.M):
                 flaky.append({"suite": suite, "name": name, "attempts": attempt})

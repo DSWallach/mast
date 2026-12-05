@@ -64,11 +64,13 @@ out="$(H report "$tmp/none" 3 2>&1)"
 has "$out" "FLAKY: 0 test(s)" "report: an empty run says so"
 
 # --- libtest retries with a fake test command.
-# MODE: pass | flaky | hard | crash | nomatch | twobin | midcrash | prebanner | budget.
+# MODE: pass | flaky | hard | crash | nomatch | twobin | midcrash | prebanner | budget |
+#       stuck | hang | signaled | slowretry (every run takes 2 s, the retries fail).
 cat > "$tmp/faketest" <<'SH'
 #!/usr/bin/env bash
 # faketest MODE -- [libtest args]; a retry is "-- ... --exact NAME".
 mode="$1"; shift; shift
+case "$mode" in slowretry) sleep 2 ;; esac
 case " $* " in *" --exact "*)
   all="$*"; name="${all##* --exact }"; name="${name%% *}"
   echo "running 1 test"
@@ -90,12 +92,18 @@ case "$mode" in
   midcrash) printf "$bin1"; R first_run; printf 'running 4 tests\ntest first_run::boots ... ok\nerror: test failed (signal: 11, SIGSEGV)\n'; exit 101 ;;
   # The second binary exits during start-up, before its banner (a fallible pre-harness constructor).
   prebanner) printf "$bin1"; R first_run; echo "error: test failed, to rerun pass \`--test first_run\`"; exit 101 ;;
+  # A complete failing summary, but a descendant keeps stdout open past the deadline.
+  stuck) printf "$bin1"; ( exec sleep 30 ) & echo $! > "$FAKE_PIDFILE"; exit 101 ;;
+  # A complete failing summary, then the run itself hangs.
+  hang) printf "$bin1"; sleep 30; exit 101 ;;
+  # A complete failing summary, then the run is killed by a signal (e.g. an outer alarm).
+  signaled) printf "$bin1"; kill -ALRM $$ ;;
   budget) R unittests; printf 'running 1 test\ntest ui::change_request_retries_stay_within_a_budget ... FAILED\n\nfailures:\n    ui::change_request_retries_stay_within_a_budget\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n'; exit 101 ;;
   *) printf "$bin1"; exit 101 ;;
 esac
 SH
 chmod +x "$tmp/faketest"
-L() { local mode="$1" list="$2"; H libtest "$list" ui 2 -- "$tmp/faketest" "$mode" -- --test-threads=1; }
+L() { local mode="$1" list="$2"; H libtest "$list" ui 2 "${3:-60}" -- "$tmp/faketest" "$mode" -- --test-threads=1; }
 out="$(L pass "$tmp/lp" 2>&1)" && ok "libtest: a clean run passes" || bad "libtest clean"
 [ ! -s "$tmp/lp" ] && ok "libtest: a clean run records nothing" || bad "libtest clean recorded"
 out="$(L flaky "$tmp/lf" 2>&1)" && ok "libtest: a test that passes on retry passes the step" || bad "libtest flaky: $out"
@@ -125,6 +133,22 @@ out="$(L budget "$tmp/lb" 2>&1)"; code=$?
 [ $code = 101 ] && ok "libtest: a failed budget test fails the step" || bad "libtest budget exit $code"
 lacks "$out" "RETRY" "libtest: budget tests are never retried"
 [ ! -s "$tmp/lb" ] && ok "libtest: a budget failure is not recorded as flaky" || bad "libtest budget recorded"
+export FAKE_PIDFILE="$tmp/stuck.pid"
+start=$SECONDS; out="$(L stuck "$tmp/ls" 2 2>&1)"; code=$?; took=$((SECONDS - start))
+[ $code = 124 ] && ok "libtest: a descendant holding stdout past the deadline is a timeout" || bad "libtest stuck exit $code"
+[ $took -lt 15 ] && ok "libtest: the deadline holds while a descendant keeps stdout open (${took}s)" || bad "libtest stuck took ${took}s"
+lacks "$out" "RETRY" "libtest: a timed-out run is not retried"
+kill -0 "$(cat "$FAKE_PIDFILE")" 2>/dev/null && bad "libtest: the stuck descendant survived" || ok "libtest: the whole process group is killed on timeout"
+[ ! -s "$tmp/ls" ] && ok "libtest: a timed-out run records nothing" || bad "libtest stuck recorded"
+start=$SECONDS; out="$(L hang "$tmp/lhg" 2 2>&1)"; code=$?; took=$((SECONDS - start))
+[ $code = 124 ] && [ $took -lt 15 ] && ok "libtest: a hung run times out (${took}s)" || bad "libtest hang exit $code after ${took}s"
+lacks "$out" "RETRY" "libtest: a hung run is not retried"
+out="$(L signaled "$tmp/lsg" 2>&1)"; code=$?
+[ $code = 142 ] && ok "libtest: a run killed by a signal fails the step" || bad "libtest signaled exit $code"
+lacks "$out" "RETRY" "libtest: a run killed by a signal is not retried"
+out="$(L slowretry "$tmp/lsr" 5 2>&1)"; code=$?
+[ $code = 124 ] && ok "libtest: one deadline covers the run and its retries" || bad "libtest slowretry exit $code"
+has "$out" "timed out during the retries of a::two" "libtest: says the retries ran out of time"
 
 # --- End to end: run_release_tests.sh --all in a throwaway repo with a mock cargo.
 repo="$tmp/repo"; mkdir -p "$repo/scripts/tests" "$repo/crates/core" "$repo/bin"

@@ -168,8 +168,9 @@ nextest_junit_config=(--tool-config-file "mast-release-gate:$junit_dir/nextest-j
 # Usage: libtest_retry SUITE CARGO_ARGS... -- LIBTEST_ARGS...
 libtest_retry() {
   local suite="$1"; shift
-  python3 -I "$flaky_helper" libtest "$flaky_list" "$suite" 2 -- \
-    perl -e 'alarm shift; exec @ARGV' "$suite_timeout" "$@"
+  # The helper owns the time limit: one deadline for the run and its retries, the whole process
+  # group killed on expiry, and a timeout is a failure (never retried).
+  python3 -I "$flaky_helper" libtest "$flaky_list" "$suite" 2 "$suite_timeout" -- "$@"
 }
 if [ "$run_build" = 1 ]; then
   ( MAST_USAGE_BUILD_REVISION="$(sh scripts/build-revision.sh)" \

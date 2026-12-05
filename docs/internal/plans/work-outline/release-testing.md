@@ -103,7 +103,10 @@ One load flake used to throw away a whole ~25 minute gate run. Now the release g
   rerun counts as a pass only when it prints `test NAME ... ok`. The `mast` suite runs with
   `--no-fail-fast`, so a failure in the `mast` binary cannot skip `first_run`. Retries happen only when
   every test binary Cargo launched (`Running ...`) printed its banner and summary and the named failures account for every failed count;
-  a crash, a binary killed mid-run or a build error is not retried. A test that fails only after other tests ran in the same process shows up
+  a crash, a binary killed mid-run or a build error is not retried. The suite time limit (`--timeout`)
+  is one deadline for the run and all its retries, enforced by the helper: on expiry it kills the whole
+  process group (descendants holding the output pipe included) and the step fails with exit 124. A
+  timed-out run or one killed by a signal is never retried. A test that fails only after other tests ran in the same process shows up
   as flaky, which is what it is.
 - **Budget tests are never retried**: a budget that passes only on retry is a failure. The release
   profile sets `retries = 0` for `test(/budget/)`, the budget step runs with `--retries 0`, libtest
