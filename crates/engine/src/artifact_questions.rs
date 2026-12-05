@@ -54,6 +54,7 @@ struct Pass {
     chats: Option<std::collections::HashMap<String, mast_proto::Chat>>,
     requests: RefCell<std::collections::HashMap<String, Rc<Vec<UserActionRequestView>>>>,
 }
+
 // Test and bench hooks. They exist only in test builds (the `test-hooks`
 // feature, which this crate's own tests enable), never in a release binary.
 /// Enable pass diagnostics for the ignored load benchmark.
