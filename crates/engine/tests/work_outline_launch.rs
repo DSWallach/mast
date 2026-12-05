@@ -9461,6 +9461,28 @@ async fn leads_hold_disjoint_subtree_leases_and_carved_budgets() {
     rig.core.shutdown().await;
 }
 
+// A dispatched reviewer (launched as a Reviewer, with no standing role) is
+// not admitted against the Lead's Worker slots, so it does not take one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dispatched_reviewer_under_a_lead_takes_no_worker_slot() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    for n in 0..5 {
+        let item = lead_item(&rig, &format!("Leaf {n}"), Some(&slice), json!({})).await;
+        start_worker(&rig, &item, &format!("leaf-{n}"), &lead).await.unwrap();
+    }
+    let reviewer = "dispatched-reviewer";
+    rig.core.workspace.create_chat_with_parent(reviewer, Some(SPACE), Some(DEVICE), None, None, Some(lead.clone())).unwrap();
+    assert!(rig.core.workspace.set_chat_launch_role_if_absent(reviewer, mast_proto::LaunchRole::Reviewer).unwrap());
+    let sixth = lead_item(&rig, "Leaf 5", Some(&slice), json!({})).await;
+    start_worker(&rig, &sixth, "leaf-5", &lead).await.expect("the reviewer leaves the sixth slot free");
+    let seventh = lead_item(&rig, "Leaf 6", Some(&slice), json!({})).await;
+    let refused = start_worker(&rig, &seventh, "leaf-6", &lead).await.unwrap_err();
+    assert!(refused.message.contains("already has 6 Workers"), "{}", refused.message);
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lead_runs_six_workers_and_depth_three_is_refused() {
     let (rig, manager) = lead_rig().await;
