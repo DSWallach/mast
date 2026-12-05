@@ -226,11 +226,23 @@ impl Shell {
                 cx.notify();
             }
         });
+        // The tab root keeps the panel's focus, so `t` here opens the Tracker.
+        let focus = self.team_panel_focus(cx);
+        let tracked = focus.clone();
         div()
             .id("details-tab")
             .debug_selector(|| "details-tab".into())
             .size_full()
             .min_w_0()
+            .track_focus(&focus)
+            .key_context("TeamPanel")
+            .on_action(cx.listener(move |this, _: &OpenTeamTabFromPanel, window, cx| {
+                if tracked.is_focused(window) {
+                    this.open_team_tab(cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .child(details)
             .into_any_element()
     }

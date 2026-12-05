@@ -18,6 +18,9 @@ use crate::work_outline::details_panel::{ChainEdit, edit_fallback_chain, fallbac
 use crate::work_outline::hints::{HintKey, WithHint};
 use crate::work_outline::model::OutlineChat;
 
+/// Text size of the header's Chat info button and its card.
+const CHAT_INFO_TEXT_SIZE: f32 = 12.0;
+
 /// Height of the breadcrumb/title row the new header adds above the chips; the
 /// transcript's top fade clears it.
 pub(super) const CHAT_HEADER_TITLE_ROW_CLEARANCE: f32 = 28.0;
@@ -616,7 +619,7 @@ impl Shell {
             .py(px(2.0))
             .rounded(px(5.0))
             .cursor_pointer()
-            .text_size(crate::typography::ui_rems(12.0))
+            .text_size(crate::typography::ui_rems(CHAT_INFO_TEXT_SIZE))
             .text_color(theme.text_muted)
             .hover(|el| el.bg(theme.element_hover).text_color(theme.text))
             .child(crate::icons::icon(crate::icons::INFO_CIRCLE).size(px(14.0)))
@@ -693,7 +696,7 @@ impl Shell {
             .flex_col()
             .gap(px(8.0))
             .p(px(12.0))
-            .text_size(crate::typography::ui_rems(12.0))
+            .text_size(crate::typography::ui_rems(CHAT_INFO_TEXT_SIZE))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_chat_info(cx)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())

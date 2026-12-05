@@ -495,8 +495,11 @@ fn the_chat_info_button_opens_the_chats_facts(cx: &mut TestAppContext) {
         assert!(!has(vcx, gone), "{gone}");
     }
     shell.update(vcx, |shell, cx| shell.toggle_chat_info(cx));
-    wait(vcx, 400);
-    assert!(!has(vcx, "chat-info-card"), "the key closes it again");
+    draw(vcx);
+    // The exit fade runs on the wall clock, so check the popup's state.
+    shell.read_with(vcx, |shell, _| {
+        assert!(shell.chat_info_menu.as_open().is_none(), "the key closes it again")
+    });
 }
 
 #[gpui::test]

@@ -181,6 +181,7 @@ impl WorkItemDetails {
         let actions = self.render_action_bar(item, snapshot, theme, cx);
         let (space_id, item_id) = (self.space_id.clone(), item.id.clone());
         let open_page = crate::work_outline::hints::details_button("details-tab-open-item", "Open item page", theme)
+            .debug_selector(|| "details-tab-open-item".into())
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.emit(DetailsEvent::OpenItem { space_id: space_id.clone(), item_id: item_id.clone() })
             }));

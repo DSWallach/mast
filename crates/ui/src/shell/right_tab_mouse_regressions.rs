@@ -183,6 +183,7 @@ fn tab_dropped_past_add_button_moves_to_last_slot(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn add_button_shows_on_item_tab_without_surface_tabs(cx: &mut TestAppContext) {
+    use crate::work_outline::store::{fixture_ids::CHAT_API, fixture_snapshot};
     let (shell, cx) = setup(cx);
     shell.update(cx, |shell, cx| {
         shell.subagent_tabs.clear();
@@ -193,7 +194,20 @@ fn add_button_shows_on_item_tab_without_surface_tabs(cx: &mut TestAppContext) {
         cx.debug_bounds("right-surface-add").is_none(),
         "the picker already offers every surface"
     );
+    // The Item tab needs a chat with a work item: the fixture's CHAT_API.
     shell.update(cx, |shell, cx| {
+        shell.state.update(cx, |state, _| {
+            state.set_work_outline_for_test(fixture_snapshot("s1"));
+            let mut chat: mast_proto::Chat = serde_json::from_value(serde_json::json!({
+                "id": CHAT_API, "deviceId": "device", "archived": false,
+                "createdAt": "2026-01-01T00:00:00Z", "spaceId": "s1",
+            }))
+            .unwrap();
+            chat.space_id = Some("s1".into());
+            state.chats = vec![chat];
+            state.selected_chat = Some(CHAT_API.into());
+        });
+        shell.active_chat = CHAT_API.into();
         shell.set_right_active(RightSurface::Item, cx)
     });
     cx.update(|window, cx| window.draw(cx).clear());

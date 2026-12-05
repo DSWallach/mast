@@ -17,7 +17,9 @@ use crate::work_outline::store::fixture_ids::*;
 fn admin_requests(wire: &mut Wire) -> Vec<(String, serde_json::Value)> {
     wire.sent()
         .into_iter()
-        .filter(|(method, _)| method != methods::WATCH_WORKSPACE_SEARCH_FILES && method != methods::WATCH_WORKSPACE_SYMBOLS)
+        // Opening Chat info also loads the branch review target; only admin
+        // calls count here.
+        .filter(|(method, _)| method == methods::GRANT_ADMIN || method == methods::REVOKE_ADMIN)
         .collect()
 }
 
@@ -172,9 +174,13 @@ fn the_badge_shows_for_live_grants_only_and_revoke_sends_revoke_admin(cx: &mut T
     let (mut wire, engine, _guard) = Wire::new();
     let (shell, vcx) = mount(cx, CHAT_API, true, |_| {});
     prepare(&shell, vcx, Some(engine));
-    draw(vcx);
+    let open_info = |shell: &Entity<Shell>, vcx: &mut VisualTestContext| {
+        shell.update(vcx, |shell, cx| shell.open_chat_info(cx));
+        draw(vcx);
+    };
+    open_info(&shell, vcx);
     assert!(!has(vcx, "chat-header-admin-badge") && !has(vcx, "chat-item-admin-badge"));
-    // The Item tab offers the grant either way.
+    // Chat info offers the grant either way.
     assert!(has(vcx, "chat-item-admin-grant"));
 
     // Another chat's grant, and an expired one, show nothing here.
@@ -189,6 +195,10 @@ fn the_badge_shows_for_live_grants_only_and_revoke_sends_revoke_admin(cx: &mut T
     assert!(has(vcx, "chat-header-admin-revoke") && has(vcx, "chat-item-admin-revoke"));
     assert!(admin_requests(&mut wire).is_empty());
 
+    // Close Chat info (at once; its fade runs on the wall clock) so it does
+    // not cover the header.
+    shell.update(vcx, |shell, _| shell.chat_info_menu = Default::default());
+    draw(vcx);
     click(vcx, "chat-header-admin-revoke");
     let sent = admin_requests(&mut wire);
     assert_eq!(sent.len(), 1, "{sent:?}");
@@ -197,9 +207,10 @@ fn the_badge_shows_for_live_grants_only_and_revoke_sends_revoke_admin(cx: &mut T
     assert!(!has(vcx, "chat-header-admin-badge"), "gone at once");
     assert!(!has(vcx, "chat-item-admin-badge"));
 
-    // "Until revoked" shows too, and the Item tab's Revoke works as well.
+    // "Until revoked" shows too, and Chat info's Revoke works as well.
     set_grants(&shell, vcx, vec![grant_for(CHAT_API, None)]);
     assert!(has(vcx, "chat-header-admin-badge"));
+    open_info(&shell, vcx);
     click(vcx, "chat-item-admin-revoke");
     assert_eq!(admin_requests(&mut wire)[0].0, methods::REVOKE_ADMIN);
     assert!(!has(vcx, "chat-header-admin-badge"));
