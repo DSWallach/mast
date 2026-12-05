@@ -326,6 +326,10 @@ struct DocHostInner {
     /// stamp of the snapshot it was read from (bug daf1a2fd): wake checks
     /// read this instead of decoding the whole snapshot every time.
     queue_hints: Mutex<HashMap<String, (mast_sync::SnapshotStamp, bool)>>,
+    /// Predecessors whose queue forward waits for a successor's pending first
+    /// command, by successor: the successor's next command drain kicks them,
+    /// so the rows move when it runs, not on the next backoff tick.
+    forward_waiters: Mutex<HashMap<String, HashSet<String>>>,
     /// Absorbed side-chat rows still in a main chat's queue, by side chat.
     side_absorbs: Mutex<HashMap<String, crate::side_chat::PendingAbsorb>>,
     /// Serialize cold opens without blocking access to already-live handles.
@@ -1437,6 +1441,7 @@ impl DocHost {
                 handles: Mutex::new(HashMap::new()),
                 evicting: Mutex::new(HashMap::new()),
                 queue_hints: Mutex::new(HashMap::new()),
+                forward_waiters: Mutex::new(HashMap::new()),
                 side_absorbs: Mutex::new(HashMap::new()),
                 opening: Mutex::new(()),
                 seeding: Mutex::new(HashSet::new()),
@@ -1763,6 +1768,9 @@ impl DocHost {
         let chats = workspace.watch_chats();
         if self.inner.workspace.set(workspace).is_ok() {
             self.spawn_cutover_watcher(chats);
+            if let Some(workspace) = self.workspace() {
+                self.spawn_unarchive_watcher(workspace.watch_chats());
+            }
             self.spawn_migration_sweep();
             self.spawn_handoff_queue_sweep();
         }
@@ -1832,6 +1840,36 @@ impl DocHost {
     /// the chat2 adopt path. A handle with a LIVE local writer (a running
     /// turn's doc ref) is left alone — the host never flips mid-run, and a
     /// racing writer must never lose its doc out from under it.
+    /// Drain a chat when it is un-archived: worker work issued before an
+    /// explicit archive waited for this (see `explicit_archive_time`).
+    fn spawn_unarchive_watcher(&self, mut chats: watch::Receiver<Vec<mast_proto::Chat>>) {
+        let host = self.clone();
+        let archived_ids = |chats: &[mast_proto::Chat]| -> HashSet<String> {
+            chats.iter().filter(|c| c.archived).map(|c| c.id.clone()).collect()
+        };
+        let mut archived = archived_ids(chats.borrow_and_update().as_slice());
+        self.spawn_worker(async move {
+            loop {
+                if chats.changed().await.is_err() {
+                    return; // workspace host gone (shutdown)
+                }
+                let now = archived_ids(chats.borrow_and_update().as_slice());
+                let restored: Vec<Arc<ChatDocHandle>> = {
+                    let handles = lock(&host.inner.handles);
+                    archived
+                        .difference(&now)
+                        .filter_map(|chat_id| handles.get(chat_id).cloned())
+                        .collect()
+                };
+                archived = now;
+                for handle in restored {
+                    let drain = host.clone();
+                    host.spawn_worker(async move { drain.drain_commands(&handle).await });
+                }
+            }
+        });
+    }
+
     fn spawn_cutover_watcher(&self, mut chats: watch::Receiver<Vec<mast_proto::Chat>>) {
         let host = self.clone();
         self.spawn_worker(async move {
@@ -3535,6 +3573,9 @@ impl DocHost {
         let _target = if target != chat_id { Some(target_handle.drain_lock.lock().await) } else { None };
         if self.committed_handoff_chain(chat_id)? != chain { return Err(EngineError::Other("Manager handoff changed during send; retry".into())); }
         if target != chat_id && matches!(&payload, SessionCommandPayload::Steer { .. }) {
+            if self.workspace().and_then(|workspace| crate::credit_fallback::worker_swap_completed_to(workspace, chat_id)).is_some() {
+                return Err(EngineError::Other(format!("This worker was replaced by chat {target}; send the message to it instead")));
+            }
             return Err(EngineError::Other("The Manager changed during steering; send the message to the successor instead".into()));
         }
         if let Some(id) = command_id {
@@ -3580,9 +3621,11 @@ impl DocHost {
                 if chain.len() == 1 { break; }
                 return Err(EngineError::Other("Manager handoff destination is unavailable; retry".into()));
             };
-            // A standing role's successor, or the one a terminal hand-off of
-            // any other chat recorded on the chat itself.
-            let marker = chat.standing_role_successor.clone().or_else(|| workspace.superseded_by(current));
+            // A standing role's successor, the one a terminal hand-off of any
+            // other chat recorded on the chat itself, or the worker a
+            // successful swap started in its place.
+            let marker = chat.standing_role_successor.clone().or_else(|| workspace.superseded_by(current))
+                .or_else(|| crate::credit_fallback::worker_swap_completed_to(workspace, current));
             let Some(next) = marker.as_deref() else { break; };
             if chain.iter().any(|id| id == next) { return Err(EngineError::Other("Manager handoff chain is cyclic".into())); }
             let successor = chats.iter().find(|candidate| candidate.id == next)
@@ -3607,6 +3650,10 @@ impl DocHost {
     /// A row held for an open edit or a review is left alone (it fails closed
     /// exactly as on any chat) and the successor is told it exists.
     ///
+    /// A worker a swap replaced counts as handed off once the swap succeeded
+    /// (its successor started): its rows follow the work the same way. Before
+    /// that, or after a refused, cancelled or failed swap, it keeps its queue.
+    ///
     /// Call with `handle`'s drain lock held. `delivered` is `Some` only for the
     /// owner of a credit hand-off's intent: those ids already went into the
     /// successor's first prompt, so they are dropped, not forwarded again.
@@ -3616,10 +3663,15 @@ impl DocHost {
         let source = handle.chat_id.as_str();
         // Every drain of every chat passes here: one row lookup rules out the
         // chats no role ever left before the chain is read.
+        let mut swapped = false;
         let superseded = self.workspace().is_some_and(|workspace| {
             workspace.superseded_by(source).is_some()
                 || workspace.chat(source).ok().flatten()
                     .is_some_and(|chat| chat.is_standing_role_predecessor() && chat.standing_role_provisional().is_none())
+                || {
+                    swapped = crate::credit_fallback::worker_swap_completed_to(workspace, source).is_some();
+                    swapped
+                }
         });
         if !superseded {
             return QueueForward::NotHandedOff;
@@ -3643,13 +3695,20 @@ impl DocHost {
             let owned = delivered.is_none()
                 && tokens.pending_handoffs.automatic_intents().iter().any(|intent| intent.source == source);
             if owned || tokens.manager_status().test_hook("handoff_queue_forward", source) {
+                tracing::debug!(chat = %source, rows = mine.len(), "queue forward held by a pending automatic hand-off");
                 return QueueForward::Held;
             }
         }
         // A superseded chat has a successor even when the registry cannot show
         // it yet, so a broken chain waits (rows stay visible and queued).
-        let Ok(chain) = self.committed_handoff_chain(source) else { return QueueForward::Retry };
-        let Some(target) = chain.last().filter(|_| chain.len() > 1) else { return QueueForward::Retry };
+        let Ok(chain) = self.committed_handoff_chain(source) else {
+            tracing::debug!(chat = %source, "queue forward retries: the hand-off chain cannot be read");
+            return QueueForward::Retry;
+        };
+        let Some(target) = chain.last().filter(|_| chain.len() > 1) else {
+            tracing::debug!(chat = %source, "queue forward retries: no committed successor yet");
+            return QueueForward::Retry;
+        };
         let Ok(target_handle) = self.open(target) else { return QueueForward::Retry };
         // Source before successor: the order every send across a hand-off takes.
         let _target = target_handle.drain_lock.lock().await;
@@ -3658,6 +3717,9 @@ impl DocHost {
         if target_handle.doc.read_commands()
             .map_or(true, |commands| commands.iter().any(|command| command.status == SessionCommandStatus::Pending))
         {
+            lock(&self.inner.forward_waiters).entry(target.clone()).or_default().insert(source.to_owned());
+            tracing::debug!(chat = %source, successor = %target, "queue forward waits for the successor's pending command");
+            self.test_hook("queue_forward_waits", source);
             return QueueForward::Retry;
         }
         // The queue may have changed (a synced edit, a new gate) while this
@@ -3676,6 +3738,7 @@ impl DocHost {
                 return QueueForward::Retry;
             }
         };
+        let previous = if swapped { "worker this chat replaced" } else { "previous Manager" };
         let mut outcome = QueueForward::Done;
         // Some id moved here is the successor's own (written now, or by an
         // earlier attempt or a client retry that may not be saved yet).
@@ -3706,7 +3769,7 @@ impl DocHost {
             if row.delivery_gate.is_some() {
                 let notice = mast_proto::derive_id(&format!("{source}:{}", row.id), "handoff-queue-held");
                 let text = format!(
-                    "[Mast system message: a message queued for the previous Manager (chat {source}) is waiting on an open edit or review there, so it was not sent here. It is sent here once that is finished there.]");
+                    "[Mast system message: a message queued for the {previous} (chat {source}) is waiting on an open edit or review there, so it was not sent here. It is sent here once that is finished there.]");
                 if let Err(error) = target_handle.write_system_notice(&notice, &text, now_ms()) {
                     tracing::warn!(chat = %source, %error, "could not tell the successor about a held message");
                 }
@@ -3716,7 +3779,7 @@ impl DocHost {
             let legacy = mast_proto::derive_id(&format!("{source}:{}", row.id), "credit-fallback-carry");
             if !reached.contains(&row.id) && !reached.contains(&legacy) {
                 let mut text = format!(
-                    "A message was sent to the previous Manager (chat {source}) and it never read it. Answer it now:\n{}",
+                    "A message was sent to the {previous} (chat {source}) and it never read it. Answer it now:\n{}",
                     row.text);
                 if !row.attachments.is_empty() {
                     text.push_str(&format!(
@@ -3743,6 +3806,7 @@ impl DocHost {
             tracing::warn!(chat = %source, %error, "the successor could not save a forwarded message yet");
             return QueueForward::Retry;
         }
+        tracing::debug!(chat = %source, successor = %target, moved = ?moved, "queue forwarded to the successor");
         for id in moved {
             if let Err(error) = self.remove_queued_row(handle, &id) {
                 tracing::warn!(chat = %source, %error, "a forwarded message could not be removed from the previous chat yet");
@@ -4066,12 +4130,18 @@ impl DocHost {
     /// Try the forward again after a message could not be moved: one pending
     /// retry per chat, waiting 1s, 2s, 4s and so on up to a minute while it
     /// keeps failing (the row stays queued and visible meanwhile).
+    /// The fallback when no kick comes (`forward_waiters`): capped low, so a
+    /// lost kick delays the rows by seconds and never strands them.
     fn retry_queue_forward_later(&self, handle: &Arc<ChatDocHandle>) {
-        if handle.forward_retry_armed.swap(true, Ordering::AcqRel) {
+        const MAX_DELAY_SECS: u64 = 8;
+        if self.test_hook("no_forward_backoff", &handle.chat_id)
+            || handle.forward_retry_armed.swap(true, Ordering::AcqRel)
+        {
             return;
         }
-        let attempt = handle.forward_failures.fetch_add(1, Ordering::AcqRel).min(6);
-        let delay = std::time::Duration::from_secs((1u64 << attempt).min(60));
+        let attempt = handle.forward_failures.fetch_add(1, Ordering::AcqRel).min(3);
+        let delay = std::time::Duration::from_secs((1u64 << attempt).min(MAX_DELAY_SECS));
+        tracing::debug!(chat = %handle.chat_id, ?delay, "queue forward retry armed");
         let host = self.clone();
         let handle = handle.clone();
         self.spawn_worker(async move {
@@ -5568,7 +5638,7 @@ impl DocHost {
             ));
         }
         let sessions = self.sessions().ok_or_else(|| EngineError::Other("sessions engine not wired".into()))?;
-        let _dispatch = sessions.reserve_dispatch(chat_id).await.ok_or(EngineError::WorkerSwapInProgress)?;
+        let _dispatch = sessions.reserve_queue_dispatch(chat_id).await.ok_or(EngineError::WorkerSwapInProgress)?;
         let pin = handle.doc.queued_instructions(id);
         let confirmed = handle.doc.queued_context_reset_confirmed(id);
         self.note_dispatching(&handle.chat_id, id);
@@ -5658,7 +5728,7 @@ impl DocHost {
                 crate::sessions::TURN_BOUNDARY_MESSAGE.into(),
             ));
         }
-        let _dispatch = sessions.reserve_dispatch(chat_id).await.ok_or(EngineError::WorkerSwapInProgress)?;
+        let _dispatch = sessions.reserve_queue_dispatch(chat_id).await.ok_or(EngineError::WorkerSwapInProgress)?;
         let confirmed = handle.doc.queued_context_reset_confirmed(id);
         self.note_dispatching(&handle.chat_id, id);
         let taken = self.take_queue_row_for_delivery(&handle, id);
@@ -5873,8 +5943,23 @@ impl DocHost {
         // lock next re-reads the queue and the status, so a drain that became
         // unnecessary while it waited simply finds nothing to do.
         let _drain = handle.drain_lock.lock().await;
+        // An archived side chat stops for good. Archiving interrupts its turn
+        // at once, and that turn's end kicks this drain before the reaper
+        // (`retire_side_chat`) takes the lock to drop the queue: read under
+        // the lock, so no row starts a turn in between.
+        if self.workspace().and_then(|workspace| workspace.chat(&handle.chat_id).ok().flatten())
+            .is_some_and(|chat| chat.is_side_chat() && chat.archived)
+        {
+            return;
+        }
+        // Test seam: a drain held after it read the chat as live, so the
+        // archive (and its interrupt) can land before it dispatches.
+        while sessions.agent_tokens().manager_status().test_hook("queue_drain_after_archive_check", &handle.chat_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let _delivery = handle.delivery_lock.lock().await;
         if !self.recover_queued_steers(handle, &sessions) {
+            tracing::debug!(chat = %handle.chat_id, "queue drain stopped: a queued steer could not be recovered");
             return;
         }
         self.recover_interrupted_deliveries(handle);
@@ -5986,7 +6071,7 @@ impl DocHost {
             {
                 return;
             }
-            let Some(_dispatch) = sessions.reserve_dispatch(&handle.chat_id).await else { return; };
+            let Some(_dispatch) = sessions.reserve_queue_dispatch(&handle.chat_id).await else { return; };
             let send = QueueSend::NextTurn;
             let pin = handle.doc.queued_instructions(&head.id);
             let confirmed = handle.doc.queued_context_reset_confirmed(&head.id);
@@ -7291,6 +7376,29 @@ impl DocHost {
         command.status == SessionCommandStatus::Pending && Self::command_has_worker_work(&command.payload)
     }
 
+    /// When the user archived `chat_id`, if they did: an explicit archive
+    /// (setChatArchived, archive_chat) is their stop signal, so worker work
+    /// issued before it waits for an un-archive instead of reviving the chat.
+    /// `None` for a live chat and for archives that are not a stop: a side
+    /// chat (retired for good elsewhere), a hand-off's predecessor
+    /// (`superseded_by`, forwards to the successor), a swapped-out worker
+    /// (`worker_swap_completed_to`, forwards likewise), a final hand-back
+    /// (restored by new work), and an archive with no stamp of its own
+    /// (standing-role rotation, or a backfilled time).
+    fn explicit_archive_time(&self, chat_id: &str) -> Option<i64> {
+        let workspace = self.workspace()?;
+        let chat = workspace.chat(chat_id).ok().flatten()?;
+        if !chat.archived
+            || chat.is_side_chat()
+            || workspace.superseded_by(chat_id).is_some()
+            || crate::credit_fallback::worker_swap_completed_to(workspace, chat_id).is_some()
+            || workspace.chat_archived_by_final_handback(chat_id)
+        {
+            return None;
+        }
+        workspace.chat_archived_since(chat_id)
+    }
+
     fn command_has_worker_work(payload: &SessionCommandPayload) -> bool {
         matches!(
             payload,
@@ -7345,6 +7453,30 @@ impl DocHost {
     /// Drain pending commands (host-only): evaluate → mark processed BEFORE execute →
     /// execute → write the outcome as the sole outcome writer.
     pub async fn drain_commands(&self, handle: &Arc<ChatDocHandle>) {
+        self.drain_commands_inner(handle).await;
+        self.kick_forward_waiters(handle);
+    }
+
+    /// Once `handle`'s chat has no pending command, drain the predecessors whose
+    /// queue forward waited for it (see `forward_waiters`).
+    fn kick_forward_waiters(&self, handle: &ChatDocHandle) {
+        if self.test_hook("drop_forward_kick", &handle.chat_id) {
+            return;
+        }
+        if !lock(&self.inner.forward_waiters).contains_key(&handle.chat_id)
+            || handle.doc.read_commands().map_or(true, |commands| {
+                commands.iter().any(|command| command.status == SessionCommandStatus::Pending)
+            })
+        {
+            return;
+        }
+        let waiting = lock(&self.inner.forward_waiters).remove(&handle.chat_id).unwrap_or_default();
+        for chat in waiting {
+            self.forward_handed_off_queue_soon(&chat);
+        }
+    }
+
+    async fn drain_commands_inner(&self, handle: &Arc<ChatDocHandle>) {
         let Some(sessions) = self.sessions() else {
             return; // executor not wired yet (or retired); the set_sessions kick re-drains
         };
@@ -7372,6 +7504,11 @@ impl DocHost {
                     return;
                 }
             };
+            // Each pass, after the read: a drain already running when a test
+            // holds the chat must not run a command queued after the hold.
+            if self.test_hook("hold_command_drain", &handle.chat_id) {
+                return;
+            }
             if commands.iter().any(Self::pending_worker_command) {
                 self.restore_final_archived_worker(&handle.chat_id);
             }
@@ -7448,12 +7585,26 @@ impl DocHost {
             {
                 return;
             }
+            // Worker work issued before an explicit archive waits, pending
+            // and with no quota hold, until the chat is un-archived; the
+            // un-archive drains it. Work issued after the archive (a peer's
+            // send) revives the chat as a send does, and the earlier work
+            // then runs in order.
+            let paused_before = self.explicit_archive_time(&handle.chat_id).filter(|archived_at| {
+                !commands.iter().any(|c| Self::pending_worker_command(c) && c.issued_at >= *archived_at)
+            });
+            let paused = |c: &SessionCommandEntry| {
+                paused_before.is_some_and(|archived_at| {
+                    Self::command_has_worker_work(&c.payload) && c.issued_at < archived_at
+                })
+            };
             let Some(entry) = commands
                 .iter()
                 .find(|c| {
                     c.status == SessionCommandStatus::Pending
                         && !skipped.contains(&c.id)
                         && !is_processed(&c.id)
+                        && !paused(c)
                         && (!quota_blocks_delivery || matches!(
                             c.payload,
                             SessionCommandPayload::Interrupt {} | SessionCommandPayload::RespondLiveInput { .. }
@@ -8579,14 +8730,17 @@ impl DocHost {
             ws.claim_chat(chat_id, Some(&request.cwd))?;
             // Do not reattach a chat the user explicitly removed from its item.
             // The spaceless Mast Manager is not tied to a Space: it gets no
-            // Personal Space and no work item, like a Space Manager.
+            // Personal Space and no work item, like a Space Manager. That
+            // holds for a chat that handed the designation on before its
+            // first turn ran, too: its successor's hand-off needs both
+            // chats spaceless.
             let spaceless_mast_manager = || {
                 ws.chat(chat_id).ok().flatten().is_some_and(|chat| {
+                    let tokens = sessions.agent_tokens();
+                    let store = tokens.personal_assistant();
                     chat.space_id.as_deref().is_none_or(str::is_empty)
-                        && sessions
-                            .agent_tokens()
-                            .personal_assistant()
-                            .is_assistant(&chat, || ws.read_chats().unwrap_or_default())
+                        && (store.designates_or_handed_off(&chat.id)
+                            || store.is_assistant(&chat, || ws.read_chats().unwrap_or_default()))
                 })
             };
             if ws.registry_row_state(mast_doc::KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id) == mast_doc::RowState::Absent

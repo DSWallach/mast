@@ -114,6 +114,10 @@ fn start_inner(
         // change to what the judgement reads (a role adopted, a worker started
         // or archived, the Space limit) clears it; session heartbeats do not.
         let mut roleless_judged: HashMap<String, String> = HashMap::new();
+        // The turn each chat was told it reported no context window for. The
+        // turn stays unjudged: usage can settle after the turn ends, and the
+        // recheck judges it once usage arrives (the notice is written once).
+        let mut unmeasured: HashMap<String, String> = HashMap::new();
         let mut judged_generation = workspace.coordinator_judgement_generation();
         loop {
             if stopped.is_cancelled() { break; }
@@ -333,11 +337,14 @@ fn start_inner(
                 let Some(turn) = session.last_completed_turn.as_deref() else {
                     continue;
                 };
-                if session.status != SessionStatus::Idle
-                    || old.and_then(|value| value.as_deref()) == Some(turn)
-                {
+                if old.and_then(|value| value.as_deref()) == Some(turn) {
                     continue;
                 }
+                if session.status != SessionStatus::Idle {
+                    tracing::trace!(chat = %session.chat_id, %turn, status = ?session.status, "automatic hand-off waits for an idle session");
+                    continue;
+                }
+                tracing::debug!(chat = %session.chat_id, %turn, rescan_all, "automatic hand-off checks a completed turn");
                 let roles = roles_by_chat.get_or_insert_with(|| {
                     workspace.standing_roles().into_iter()
                         .filter_map(|role| Some((role.current_chat_id.clone()?, role)))
@@ -382,6 +389,7 @@ fn start_inner(
                 };
                 if role.current_chat_id.as_deref() != Some(session.chat_id.as_str()) {
                     deferred.remove(&session.chat_id);
+                    tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check skipped: the role moved on");
                     continue;
                 }
                 // A coordinating chat that did not propose a directive David's
@@ -393,31 +401,29 @@ fn start_inner(
                 deferred.insert(session.chat_id.clone());
                 let manager_reserved = role.role == StandingRoleKind::Manager
                     && role.state == StandingRoleState::HandingOff;
-                if role.state != StandingRoleState::Idle && !manager_reserved { continue; }
-                let Ok(source_handle) = host.open(&session.chat_id) else { continue; };
+                if role.state != StandingRoleState::Idle && !manager_reserved { tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check skipped: the role is handing off"); continue; }
+                let Ok(source_handle) = host.open(&session.chat_id) else { tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check skipped: the chat doc did not open"); continue; };
                 // A drain can have removed a user row but not yet started its
                 // turn. Hold the same gate through the role rotation so a
                 // composer send cannot land on the predecessor in between.
                 // Do not let one busy Manager's queue stall every other role.
                 // The deferred set retries this candidate on the next tick.
-                let Ok(_source_queue) = source_handle.drain_lock.try_lock() else { continue; };
+                let Ok(_source_queue) = source_handle.drain_lock.try_lock() else {
+                    tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check waits for the queue drain");
+                    continue;
+                };
                 // The role may have changed while waiting for the queue gate.
                 if !coordinator
                     && workspace.standing_role_of_chat(&session.chat_id).as_ref() != Some(&role)
                     && !(role.role == StandingRoleKind::Lead && workspace.peer_lead_item(&session.chat_id).is_some())
-                {
-                    continue;
-                }
-                let Some(chat) = workspace.chat(&session.chat_id).ok().flatten() else {
-                    continue;
-                };
+                { tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check skipped: the role changed while it waited"); continue; }
+                let Some(chat) = workspace.chat(&session.chat_id).ok().flatten() else { tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check skipped: no chat row"); continue; };
                 if chat.device_id != workspace.device_id() || chat.archived {
                     deferred.remove(&session.chat_id);
+                    tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check skipped: archived or hosted elsewhere");
                     continue;
                 }
-                let Some(space) = chat.space_id.as_deref() else {
-                    continue;
-                };
+                let Some(space) = chat.space_id.as_deref() else { tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check skipped: no Space"); continue; };
                 let manager = role.role == StandingRoleKind::Manager;
                 // A Manager and any other coordinator hand off from a status
                 // they were asked to publish; a Lead or assistant hands off
@@ -473,6 +479,8 @@ fn start_inner(
                 if verdict.warn
                     && !crate::coordinator_handoff::at_quiet_point(&sessions, &wakes, &source_handle, verdict.critical)
                 {
+                    tracing::debug!(chat = %session.chat_id, %turn, turn_in_flight = sessions.turn_in_flight(&session.chat_id),
+                        report_in_flight = wakes.report_in_flight(&session.chat_id), "automatic hand-off deferred to a quiet point");
                     // Tells a test that the gate held this chat back.
                     tokens.manager_status().test_hook("handoff_deferred", &session.chat_id);
                     continue;
@@ -498,6 +506,7 @@ fn start_inner(
                     continue;
                 }
                 if usage.is_none() && !verdict.warn {
+                    if unmeasured.get(&session.chat_id).is_some_and(|noticed| noticed == turn) { continue; }
                     let id = mast_proto::derive_id(&session.chat_id, &format!("{}-context-window-unavailable", role.role.as_str()));
                     let label = match role.role {
                         _ if coordinator => "coordinator",
@@ -515,10 +524,13 @@ fn start_inner(
                         tracing::warn!(chat = %session.chat_id, %error, "could not report missing context window");
                         continue;
                     }
-                    deferred.remove(&session.chat_id);
-                    previous.insert(session.chat_id.clone(), Some(turn.into()));
+                    tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off waits for the turn's context usage");
+                    // Kept deferred and unjudged: a usage report that settles
+                    // after the turn ended is judged on the next recheck.
+                    unmeasured.insert(session.chat_id.clone(), turn.into());
                     continue;
                 }
+                unmeasured.remove(&session.chat_id);
                 // The request was for a context near its limit. Usage is judged
                 // at the session's peak, so only a fresh harness session (which
                 // clears the peak) falls below the threshold; then a newer
@@ -592,6 +604,8 @@ fn start_inner(
                     }
                     deferred.remove(&session.chat_id);
                     previous.insert(session.chat_id.clone(), Some(turn.into()));
+                    tracing::debug!(chat = %session.chat_id, %turn, warn = verdict.warn, critical, usage = ?usage,
+                        "automatic hand-off judged not ready");
                     // Tells a test that this completion has been judged and
                     // found not ready, so it can assert what did not happen.
                     tokens.manager_status().test_hook("manager_handoff_evaluated", &session.chat_id);

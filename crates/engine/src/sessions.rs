@@ -907,6 +907,19 @@ impl SessionsEngine {
         Some(DispatchReservation { inner: self.inner.clone(), chat: chat.to_owned() })
     }
 
+    /// [`Self::reserve_dispatch`] for a queued row. A worker a completed swap
+    /// replaced runs none: the swap's queue forward moves its rows to the
+    /// successor. A drain that read the chat before the swap ended can reach
+    /// here after it, and nothing else stops the old worker then. The swap
+    /// cannot finish while the reservation is held, and a finished swap stays
+    /// finished, so the check after the lock is sound.
+    pub(crate) async fn reserve_queue_dispatch(&self, chat: &str) -> Option<DispatchReservation> {
+        let reservation = self.reserve_dispatch(chat).await?;
+        let replaced = self.inner.workspace()
+            .is_some_and(|workspace| crate::credit_fallback::worker_swap_completed_to(&workspace, chat).is_some());
+        (!replaced).then_some(reservation)
+    }
+
     /// Read while holding the source dispatch lock.
     pub(crate) fn dispatch_reserved(&self, chat: &str) -> bool {
         lock(&self.inner.dispatch_reservations).contains_key(chat)
@@ -1724,7 +1737,13 @@ impl SessionsEngine {
                 return Err(EngineError::Other(format!(
                     "this chat was handed off to chat {successor}; only the successor can act")));
             }
-            if workspace.chat(chat_id)?.is_some_and(|chat| chat.archived) {
+            if let Some(chat) = workspace.chat(chat_id)? && chat.archived {
+                // An archived side chat stops for good (`retire_side_chat`):
+                // a queued row or resume that raced the archive is refused,
+                // never started, and never un-archives it.
+                if chat.is_side_chat() {
+                    return Err(EngineError::Other("this side chat was archived; it does not run again".into()));
+                }
                 workspace.set_chat_archived(chat_id, false)?;
             }
         }
@@ -2232,6 +2251,12 @@ impl SessionsEngine {
             approval: Some(approval_rx),
         };
 
+        // A fresh harness session starts a fresh context usage and peak. Cleared
+        // before the run is published as active: a usage report written once
+        // the chat shows a turn in flight then belongs to this run and is kept.
+        if request.resume.is_none() {
+            let _ = handle.doc().clear_context_usage();
+        }
         {
             let transition = self.inner.transition(chat_id);
             let mut latest = lock(&transition);
@@ -5176,9 +5201,6 @@ async fn drive_run(
     let harness_id = harness.id();
     let user_prompt = request.prompt.clone();
     let run_cwd = request.cwd.clone();
-    if request.resume.is_none() {
-        let _ = doc.clear_context_usage();
-    }
     // Kept whole for the startup-crash retry (same user entry; dispatch
     // re-injects the stored resume id). Option so the retry branch (inside
     // the event loop) can take ownership.

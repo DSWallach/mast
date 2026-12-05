@@ -32,8 +32,8 @@ use crate::sessions::SessionsEngine;
 /// session loop.
 pub(crate) trait DrainQuota: Send + Sync {
     /// The used share of the provider `harness` runs on (launch reservations
-    /// included) and its hard cap; `None` when the harness has no provider
-    /// or nothing is read yet.
+    /// included) and its hard cap; `None` when the harness has no provider,
+    /// nothing is read yet, or the policy pins work to its provider.
     fn used_and_cap(&self, harness: HarnessId) -> Option<(Option<f64>, Option<f64>)>;
 }
 

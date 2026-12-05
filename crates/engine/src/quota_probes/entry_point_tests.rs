@@ -265,6 +265,13 @@ impl Fixture {
         policy: ProviderQuotaPolicy,
         peers: &[crate::peer_outbound::SavedPeer],
     ) -> Self {
+        // Opt-in engine logs for a flaky run: MAST_TEST_LOG=mast_engine=debug.
+        if let Ok(filter) = std::env::var("MAST_TEST_LOG") {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+                .with_test_writer()
+                .try_init();
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let data = root.join("engine");
@@ -572,6 +579,24 @@ impl Fixture {
         .unwrap_or_else(|_| panic!("fewer than {count} fake harness submissions for {prompt:?}"));
     }
 
+    /// Read the current windows and wake held work until `prompt` starts. The
+    /// fixture's own poll skips a source a background poll is still reading
+    /// (perhaps from before the windows changed), and on the frozen clock a
+    /// source that poll just read is not due again, so nothing else would wake.
+    async fn poll_until_start(&self, prompt: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while self.starts(prompt).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no fake harness submission for {prompt:?} once every window had room"
+            );
+            self.broker.set_orchestration_active(true);
+            self.broker.poll_source_now(Provider::ClaudeCode, &Source::Default);
+            self._quota.notify_fresh_headroom(&self.broker, vec![(Provider::ClaudeCode, Source::Default)]);
+            let _ = tokio::time::timeout(Duration::from_millis(200), self.submissions.changed.notified()).await;
+        }
+    }
+
     async fn wait_for_first_completion(&self, chat: &str) {
         let mut sessions = self.core.sessions.watch_sessions();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -614,6 +639,19 @@ impl Fixture {
         })
         .await
         .unwrap_or_else(|_| panic!("attempt {attempt:?} did not reach {verdict:?}"))
+    }
+
+    /// The dispatch that wrote a held verdict stays registered as a run until
+    /// it unwinds, and a registered run keeps quota polling active. Wait for
+    /// that before checking what a later change leaves active.
+    async fn wait_for_held_unwind(&self, chat_id: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.core.sessions.has_live_run(chat_id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the held dispatch on {chat_id} did not unwind"));
     }
 
     /// The turn's own reservation, once a title turn's brief one is released.
@@ -967,7 +1005,6 @@ async fn active_worker_keeps_queued_continuation_until_every_window_has_headroom
         "the other limiting window still holds"
     );
 
-    fixture.clock.advance(Duration::from_secs(90));
     fixture.windows(
         Provider::ClaudeCode,
         &[
@@ -975,8 +1012,8 @@ async fn active_worker_keeps_queued_continuation_until_every_window_has_headroom
             ("Week", 0.10, Some(week)),
         ],
     );
-    fixture.poll();
-    fixture.wait_for_start(prompt).await;
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll_until_start(prompt).await;
     fixture
         .client
         .call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, followup)
@@ -2134,6 +2171,19 @@ async fn a_claude_or_codex_probe_error_still_holds_and_a_title_is_deferred() {
     fixture.core.shutdown().await;
 }
 
+/// Polling stays alive while a hold or any run is live: a run of the chat's own
+/// (its title turn) can still be finishing on a loaded host, so wait for it.
+/// A hold that was not dropped keeps this true, which fails the wait.
+async fn wait_for_no_activity(activity: &crate::quota_probes::Activity) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while activity() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("polling activity outlived the hold and every run");
+}
+
 async fn assert_polling_stops_after_hold(fixture: &Fixture) {
     let store = fixture.core.doc_host.quota_store();
     let activity = fixture.core.sessions.quota_activity(store.clone());
@@ -2170,6 +2220,7 @@ async fn a_cancelled_command_drops_its_hold_and_stops_polling_and_redrain() {
     fixture
         .wait_for_verdict(&held.command_id, "reading_missing")
         .await;
+    fixture.wait_for_held_unwind(&held.chat_id).await;
     assert!(held_attempts(&fixture));
     let store = fixture.core.doc_host.quota_store();
     assert_eq!(store.quota_held_sources().unwrap().len(), 1);
@@ -2207,6 +2258,93 @@ async fn archiving_a_chat_drops_its_holds() {
         .set_chat_archived(&held.chat_id, true)
         .unwrap();
     assert_polling_stops_after_hold(&fixture).await;
+    fixture.core.shutdown().await;
+}
+
+/// Archive the chat holding `prompt`'s command and wait until its hold and
+/// polling are gone, then give the provider room.
+async fn archive_held(fixture: &Fixture, operation: &str, prompt: &str) -> CreateChatForWorkItemReply {
+    let held = fixture.submit(operation, prompt, None).await;
+    fixture.wait_for_verdict(&held.command_id, "reading_missing").await;
+    fixture.core.workspace.set_chat_archived(&held.chat_id, true).unwrap();
+    let activity = fixture.core.sessions.quota_activity(fixture.core.doc_host.quota_store());
+    wait_for_no_activity(&activity).await;
+    assert!(!held_attempts(fixture));
+    fixture.reading(Provider::ClaudeCode, 0.10);
+    fixture.poll();
+    held
+}
+
+fn chat_archived(fixture: &Fixture, chat_id: &str) -> bool {
+    fixture.core.workspace.chat(chat_id).unwrap().unwrap().archived
+}
+
+#[tokio::test]
+async fn a_command_held_when_the_chat_is_archived_runs_once_when_it_is_unarchived() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let prompt = "quota fixture paused by the archive";
+    let held = archive_held(&fixture, "archive-pause", prompt).await;
+
+    // Room and a drain do not bring the archived chat back.
+    let commands = fixture.drain(&held.chat_id).await;
+    let command = commands.iter().find(|command| command.id == held.command_id).unwrap();
+    assert_eq!(command.status, SessionCommandStatus::Pending, "the command waits");
+    assert!(chat_archived(&fixture, &held.chat_id), "the archive stands");
+    assert!(fixture.starts(prompt).is_empty());
+    assert!(!held_attempts(&fixture), "a paused command takes no quota hold");
+
+    // Un-archiving runs it, once. The un-archive's drain either starts it or,
+    // when the room reading has not landed yet, holds it again; the wake that
+    // reading brings reaches only a held command, so a start still shows the
+    // un-archive drained the chat.
+    fixture.core.workspace.set_chat_archived(&held.chat_id, false).unwrap();
+    fixture.poll_until_start(prompt).await;
+    fixture.drain(&held.chat_id).await;
+    fixture.core.doc_host.kick_drains();
+    fixture.drain(&held.chat_id).await;
+    assert_eq!(fixture.starts(prompt).len(), 1);
+    fixture.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_send_to_a_chat_archived_with_a_held_command_revives_it() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    let prompt = "quota fixture archived before a send";
+    let held = archive_held(&fixture, "archive-send", prompt).await;
+
+    let later = "quota fixture sent after the archive";
+    let request: RunRequest = serde_json::from_value(json!({
+        "prompt": later, "model": null, "reasoning": null, "cwd": "/tmp",
+        "sandbox": "workspace-write", "resume": null
+    }))
+    .unwrap();
+    fixture
+        .core
+        .doc_host
+        .queue_command_from_sender(
+            &held.chat_id,
+            "after-archive",
+            mast_doc::SessionCommandPayload::Run { request, message_id: "after-archive-message".into() },
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+    assert!(!chat_archived(&fixture, &held.chat_id), "the send revives the chat");
+    // The un-archive watcher, the send's own drain and any other drain race:
+    // each command still starts once, the older first.
+    fixture.core.doc_host.kick_drains();
+    tokio::join!(fixture.drain(&held.chat_id), fixture.drain(&held.chat_id));
+    fixture.poll_until_start(prompt).await;
+    fixture.poll_until_start(later).await;
+    fixture.core.doc_host.kick_drains();
+    fixture.drain(&held.chat_id).await;
+    assert_eq!(fixture.starts(prompt).len(), 1, "the paused command starts once");
+    assert_eq!(fixture.starts(later).len(), 1, "the send starts once");
+    let order: Vec<usize> = [prompt, later]
+        .iter()
+        .map(|p| lock(&fixture.submissions.prompts).iter().position(|(_, sent)| sent.contains(p)).unwrap())
+        .collect();
+    assert!(order[0] < order[1], "the paused command runs before the send: {order:?}");
     fixture.core.shutdown().await;
 }
 
@@ -2772,6 +2910,24 @@ async fn antigravity_model_group_gating_wakes_reset_group_without_starvation_or_
     fixture.core.shutdown().await;
 }
 
+/// The hard-cap drain moves a worker only under failover. Pinned work freezes
+/// on its own provider, so there the drain has no cap to act on.
+#[tokio::test]
+async fn the_hard_cap_drain_leaves_pinned_work_on_its_provider() {
+    use crate::worker_swap::DrainQuota;
+    for (policy, drains) in [
+        (ProviderQuotaPolicy::BalancedFailover, true),
+        (ProviderQuotaPolicy::PinnedFreeze, false),
+    ] {
+        let fixture = Fixture::new(policy).await;
+        fixture.windows(Provider::ClaudeCode, &[("Session", 0.96, None), ("Week", 0.10, None)]);
+        fixture.poll();
+        let reading = QuotaView::new(fixture._quota.clone()).used_and_cap(HarnessId::ClaudeCode);
+        assert_eq!(reading.is_some_and(|(used, _)| used.is_some()), drains, "{policy:?}: {reading:?}");
+        fixture.core.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_queued_message_delivers_across_transient_rate_limit_within_max_age() {
     let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
@@ -2934,6 +3090,7 @@ async fn claude_already_held_row_recovers_once_after_usage_throttling() {
         let reply = fixture.create(&Fixture::args("claude-cold-throttle", prompt)).await.unwrap();
         fixture.drain(&reply.chat_id).await;
         fixture.wait_for_verdict(&reply.command_id, "reading_missing").await;
+        fixture.wait_for_held_unwind(&reply.chat_id).await;
         assert!(fixture.starts(prompt).is_empty());
 
         // Populate a valid observation without notifying the held-row waker.
