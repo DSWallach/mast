@@ -154,10 +154,10 @@ impl RegistryDoc {
     pub fn standing_roles_by_holder(&self) -> std::collections::HashMap<String, StandingRole> {
         let mut holders = std::collections::HashMap::new();
         for raw in self.read_kind::<RawStandingRole>(KIND_STANDING_ROLES) {
-            if let Some(holder) = raw.holder() {
-                if !holders.contains_key(holder) {
-                    holders.insert(holder.to_owned(), StandingRole::from(raw));
-                }
+            if let Some(holder) = raw.holder()
+                && !holders.contains_key(holder)
+            {
+                holders.insert(holder.to_owned(), StandingRole::from(raw));
             }
         }
         holders
