@@ -2677,7 +2677,7 @@ fn outline_fingerprint_ignores_chat_and_session_writes_the_outline_cannot_see() 
     let mark = |doc: &RegistryDoc| {
         (
             doc.work_outline_structure_generation(),
-            doc.work_outline_chat_session_fingerprint("space-1"),
+            doc.work_outline_chat_session_fingerprint(),
         )
     };
     let start = mark(&doc);
@@ -2690,11 +2690,23 @@ fn outline_fingerprint_ignores_chat_and_session_writes_the_outline_cannot_see() 
     // Archiving a chat is visible.
     doc.set_chat_archived("chat-1", true).unwrap();
     assert_ne!(mark(&doc), start);
-    // A chat in another Space does not move this Space's marker.
+    // A chat in another Space moves it too: an assignment here may name it.
     let after = mark(&doc);
     let mut other = chat("chat-2", "dev-a");
     other.space_id = Some("space-2".into());
     doc.upsert_chat(&other).unwrap();
+    assert_ne!(mark(&doc), after);
+    // Becoming a standing role's predecessor hides a chat: visible.
+    let after = mark(&doc);
+    let mut replaced = other.clone();
+    replaced.standing_role_successor = Some("chat-1".into());
+    doc.upsert_chat(&replaced).unwrap();
+    assert_ne!(mark(&doc), after);
+    // A message preview is not.
+    let after = mark(&doc);
+    let mut previewed = replaced.clone();
+    previewed.last_message_preview = Some("hello".into());
+    doc.upsert_chat(&previewed).unwrap();
     assert_eq!(mark(&doc), after);
 }
 
