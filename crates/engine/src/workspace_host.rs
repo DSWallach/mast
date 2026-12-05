@@ -1276,6 +1276,12 @@ impl WorkspaceHost {
         self.read(|doc| doc.chat_was_space_manager(chat_id))
     }
 
+    /// Every chat's held role and Space Manager standing, in one registry
+    /// read (see [`mast_doc::RegistryDoc::chat_role_flags`]).
+    pub fn chat_role_flags(&self) -> mast_doc::ChatRoleFlags {
+        self.read(|doc| doc.chat_role_flags())
+    }
+
     /// The Space `chat_id` administers as its Space Manager right now.
     pub fn space_manager_space_of_chat(&self, chat_id: &str) -> Option<String> {
         self.read(|doc| doc.space_manager_space_of_chat(chat_id))

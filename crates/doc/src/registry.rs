@@ -73,7 +73,8 @@ mod sidebar_pins;
 mod sidebar_sections;
 mod standing_roles;
 pub use standing_roles::{
-    KIND_STANDING_ROLES, MAX_SPACE_MANAGER_OPERATION_ID_LEN, SpaceManagerDisablePending, SpaceManagerToggle,
+    ChatRoleFlags, KIND_STANDING_ROLES, MAX_SPACE_MANAGER_OPERATION_ID_LEN, SpaceManagerDisablePending,
+    SpaceManagerToggle,
 };
 pub mod work_outline;
 pub use work_outline::{

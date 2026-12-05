@@ -2689,23 +2689,20 @@ impl OrchestratorWakes {
         let now = self.now();
         let mut recorded: HashSet<String> = HashSet::new();
         let mut archived = Vec::new();
+        // One registry read for every chat's role, not four per chat: this
+        // runs on every chat-list change (each message), over every chat.
+        let roles = self.inner.workspace.chat_role_flags();
         let leads: HashSet<&str> = chats
             .iter()
             .filter(|chat| {
-                self.inner
-                    .workspace
-                    .standing_role_of_chat(&chat.id)
-                    .is_some_and(|role| crate::coordination_tier::is_item_role(role.role))
+                roles.held.get(&chat.id).is_some_and(|role| crate::coordination_tier::is_item_role(*role))
                     || self.inner.workspace.peer_lead_item(&chat.id).is_some()
             })
             .map(|chat| chat.id.as_str())
             .collect();
         let space_managers: HashSet<&str> = chats
             .iter()
-            .filter(|chat| {
-                self.inner.workspace.chat_is_space_manager(&chat.id)
-                    || self.inner.workspace.chat_was_space_manager(&chat.id)
-            })
+            .filter(|chat| roles.space_managers.contains(&chat.id))
             .map(|chat| chat.id.as_str())
             .collect();
         {

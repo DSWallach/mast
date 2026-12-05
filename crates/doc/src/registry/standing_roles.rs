@@ -8,7 +8,7 @@ mod space_manager;
 #[cfg(test)]
 #[path = "standing_roles/check_role_tests.rs"]
 mod check_role_tests;
-pub use space_manager::{MAX_SPACE_MANAGER_OPERATION_ID_LEN, SpaceManagerDisablePending, SpaceManagerToggle};
+pub use space_manager::{ChatRoleFlags, MAX_SPACE_MANAGER_OPERATION_ID_LEN, SpaceManagerDisablePending, SpaceManagerToggle};
 use space_manager::FORMER_SPACE_MANAGER;
 
 pub const KIND_STANDING_ROLES: &str = "standingRoles";

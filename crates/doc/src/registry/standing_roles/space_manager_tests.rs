@@ -392,3 +392,71 @@ fn the_snapshot_carries_the_space_manager_and_its_bulk_choice() {
     doc.set_space_manager_skip_bulk_confirmation(SPACE, false, "skip-2").unwrap();
     assert!(!doc.work_outline_snapshot(SPACE, true).skips_bulk_confirmation(&id));
 }
+
+/// `chat_role_flags` reads every chat's role at once for chat ingest; it
+/// must agree with the per-chat reads it replaces for every kind of chat.
+#[test]
+fn chat_role_flags_match_the_per_chat_reads() {
+    let ids = [
+        "sm-first", "sm-holder", "sm-next", "lead", "reviewer", "verifier", "plain", "other-old",
+        "other-new", "provisional", "replaced",
+    ];
+    let (mut doc, item) = crate::registry::tests::role_doc(&ids[..7]);
+    for id in ["other-old", "other-new"] {
+        let mut row = chat(id, "dev-a");
+        row.space_id = Some("other-space".into());
+        doc.upsert_chat(&row).unwrap();
+    }
+    let mut provisional = chat("provisional", "dev-a");
+    provisional.space_id = Some(SPACE.into());
+    provisional.standing_role_successor =
+        Some(mast_proto::standing_role_provisional_tag(StandingRoleKind::SpaceManager, SPACE));
+    doc.upsert_chat(&provisional).unwrap();
+    // An ordinary successor marker is not a provisional start.
+    let mut replaced = chat("replaced", "dev-a");
+    replaced.space_id = Some(SPACE.into());
+    replaced.standing_role_successor = Some("plain".into());
+    doc.upsert_chat(&replaced).unwrap();
+
+    // On, handed on once (so `sm-first` is a former holder), with a reserved
+    // successor.
+    doc.set_space_manager_enabled(SPACE, true, "on-1").unwrap();
+    doc.adopt_standing_role(StandingRoleKind::SpaceManager, SPACE, "sm-first", &[]).unwrap();
+    doc.rotate_standing_role_for_chat("sm-first", "sm-holder").unwrap();
+    doc.reserve_standing_role_hand_off("sm-holder", "sm-next", "hand-off-1", Some(SPACE)).unwrap();
+    // Off, with a chain.
+    doc.set_space_manager_enabled("other-space", true, "on-2").unwrap();
+    doc.adopt_standing_role(StandingRoleKind::SpaceManager, "other-space", "other-old", &[]).unwrap();
+    doc.rotate_standing_role_for_chat("other-old", "other-new").unwrap();
+    doc.set_space_manager_enabled("other-space", false, "off-2").unwrap();
+    // Item roles.
+    doc.adopt_standing_role(StandingRoleKind::Lead, &item, "lead", &[]).unwrap();
+    doc.adopt_standing_role(StandingRoleKind::Reviewer, &item, "reviewer", &[]).unwrap();
+    doc.adopt_standing_role(StandingRoleKind::Verifier, &item, "verifier", &[]).unwrap();
+
+    let check = |doc: &RegistryDoc| {
+        let flags = doc.chat_role_flags();
+        for id in ids {
+            assert_eq!(flags.held.get(id).copied(), doc.standing_role_of_chat(id).map(|role| role.role), "{id}");
+            assert_eq!(
+                flags.space_managers.contains(id),
+                doc.chat_is_space_manager(id) || doc.chat_was_space_manager(id),
+                "{id}"
+            );
+        }
+        flags
+    };
+    let flags = check(&doc);
+    // The fixture reaches every case.
+    assert_eq!(flags.held.get("sm-holder"), Some(&StandingRoleKind::SpaceManager));
+    assert_eq!(flags.held.get("lead"), Some(&StandingRoleKind::Lead));
+    for id in ["sm-first", "sm-holder", "sm-next", "other-old", "other-new", "provisional"] {
+        assert!(flags.space_managers.contains(id), "{id}");
+    }
+    for id in ["lead", "reviewer", "verifier", "plain", "replaced"] {
+        assert!(!flags.space_managers.contains(id), "{id}");
+    }
+
+    doc.set_space_manager_enabled(SPACE, false, "off-1").unwrap();
+    check(&doc);
+}
