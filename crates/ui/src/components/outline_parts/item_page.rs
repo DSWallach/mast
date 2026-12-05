@@ -235,17 +235,43 @@ pub fn item_path_line(text: String, theme: &Theme) -> Div {
         .child(SharedString::from(text))
 }
 
+/// The side column's width.
+pub const SIDE_COLUMN_WIDTH: f32 = 300.0;
+/// The narrowest the page body may get beside the side column; the sections'
+/// tables (Living docs, Chats) need about this much to stay readable.
+pub const SIDE_COLUMN_MAIN_MIN: f32 = 420.0;
+
+/// Whether a content area `width` px wide fits the side column beside the
+/// sections: the column, the gap between them and `SIDE_COLUMN_MAIN_MIN`.
+pub fn side_column_fits(width: f32, theme: &Theme) -> bool {
+    width >= SIDE_COLUMN_WIDTH + 14.0 * super::layout_spacing(theme) + SIDE_COLUMN_MAIN_MIN
+}
+
 /// The page body (its sections) beside a side column of cards.
 pub fn page_with_side_column(
     main: Vec<gpui::AnyElement>,
     rail: Vec<gpui::AnyElement>,
     theme: &Theme,
 ) -> Div {
+    page_with_side_cards(main, rail, true, theme)
+}
+
+/// The page body with its side cards: beside the sections when `beside`,
+/// else stacked full width below them, so a narrow page keeps every card
+/// without squeezing the sections.
+pub fn page_with_side_cards(
+    main: Vec<gpui::AnyElement>,
+    rail: Vec<gpui::AnyElement>,
+    beside: bool,
+    theme: &Theme,
+) -> Div {
     let scale = super::layout_spacing(theme);
+    let grid = theme.ui_style.tokens.grid.unwrap_or(12.0);
     div()
         .flex()
-        .items_start()
-        .gap(px(14.0 * scale))
+        .when(beside, |el| el.items_start())
+        .when(!beside, |el| el.flex_col())
+        .gap(px(if beside { 14.0 } else { grid } * scale))
         .w_full()
         .child(
             div()
@@ -258,9 +284,10 @@ pub fn page_with_side_column(
         )
         .child(
             div()
-                .debug_selector(|| "page-side-column".into())
+                .debug_selector(move || if beside { "page-side-column" } else { "page-side-stacked" }.into())
                 .flex_none()
-                .w(px(300.0))
+                .when(beside, |el| el.w(px(SIDE_COLUMN_WIDTH)))
+                .when(!beside, |el| el.w_full())
                 .flex()
                 .flex_col()
                 .gap(px(8.0 * scale))

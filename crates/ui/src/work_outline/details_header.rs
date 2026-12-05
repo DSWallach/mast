@@ -212,6 +212,48 @@ impl WorkItemDetails {
             .into_any_element()
     }
 
+    /// The item page's sections with the glance rail placed: beside them when
+    /// the body is wide enough (`side_column_fits`), else stacked below them
+    /// so a narrow Item tab keeps the sections readable and every card
+    /// reachable. A paint probe records the body width; a change redraws.
+    /// Before the first paint the rail sits beside, as on wide pages.
+    pub(super) fn place_glance_rail(&self, sections: Vec<AnyElement>, rail: Option<Vec<AnyElement>>, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(rail) = rail else { return sections };
+        let seen = self.glance_width;
+        let beside = seen.is_none_or(|width| crate::components::side_column_fits(width, theme));
+        let details = cx.entity().downgrade();
+        let probe = gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, _, cx| {
+                let width = f32::from(bounds.size.width);
+                if seen.is_some_and(|seen| (seen - width).abs() < 0.5) {
+                    return;
+                }
+                let details = details.clone();
+                cx.defer(move |cx| {
+                    let _ = details.update(cx, |this, cx| {
+                        if this.glance_width != Some(width) {
+                            this.glance_width = Some(width);
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        vec![
+            div()
+                .relative()
+                .w_full()
+                .child(crate::components::page_with_side_cards(sections, rail, beside, theme))
+                .child(probe)
+                .into_any_element(),
+        ]
+    }
+
     /// The glance rail beside the item page's sections (R12), on a page shown
     /// as a tab in a layout with a side column: where the item stands, its
     /// latest chat activity and (Guided) its keys. `None` elsewhere.

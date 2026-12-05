@@ -1,0 +1,1 @@
+- UI: on a narrow item page (the Item tab beside the outline, or a narrow right pane), the At a glance, Activity and Keys cards move below the sections instead of squeezing them into a thin strip. Wide pages keep the cards beside the sections, and Compact is unchanged.

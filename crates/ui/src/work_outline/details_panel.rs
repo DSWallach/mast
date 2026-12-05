@@ -333,6 +333,9 @@ pub(crate) fn parse_reference(raw: &str) -> Option<ParsedReference> {
 pub(crate) struct WorkItemDetails {
     /// Paint the right-sidebar panel surface (like every other right tab) instead of the page surface.
     pub(crate) panel_surface: bool,
+    /// The page body's width at the last paint (`None` before the first),
+    /// which sets the glance rail beside the sections or below them.
+    pub(super) glance_width: Option<f32>,
     state: Entity<AppState>,
     shell: WeakEntity<Shell>,
     /// Space settings → Roles → Space Manager: the card, made on first draw
@@ -776,6 +779,7 @@ impl WorkItemDetails {
             #[cfg(test)]
             captured_folder_pick: None,
             panel_surface: false,
+            glance_width: None,
         }
     }
 
@@ -1460,10 +1464,7 @@ impl Render for WorkItemDetails {
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
-        let sections = match rail {
-            Some(rail) => vec![crate::components::page_with_side_column(sections, rail, &theme).into_any_element()],
-            None => sections,
-        };
+        let sections = self.place_glance_rail(sections, rail, &theme, cx);
         shell_frame.child(header).child(
             crate::components::outline_details_body(&theme)
                 .children(path_line)
