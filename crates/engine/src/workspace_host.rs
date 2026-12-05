@@ -374,7 +374,15 @@ struct WorkspaceHostInner {
     /// generation: each walks every row of its kind, so it is reused until
     /// one of those rows changes. Lock order: `reg` before this.
     outline_fingerprint: Mutex<OutlineFingerprints>,
+    /// Who holds which standing role, with the role rows' generation it was
+    /// built at: every agent call looks its chat up here, so the rows are
+    /// decoded once per change, not once per lookup. Lock order: `reg`
+    /// before this.
+    role_holders: Mutex<Option<RoleHolders>>,
 }
+
+/// `(standing role rows' generation, holder chat id → role)`.
+type RoleHolders = (u64, Arc<std::collections::HashMap<String, mast_proto::StandingRole>>);
 
 /// Change marker of one Space's Work Outline inputs: `(generation of the
 /// outline row kinds, fingerprint of the Chat and session fields the outline
@@ -707,6 +715,7 @@ impl WorkspaceHost {
                 fail_reparent: std::sync::atomic::AtomicBool::new(false),
                 outline_cache: Mutex::new(std::collections::HashMap::new()),
                 outline_fingerprint: Mutex::new(OutlineFingerprints::default()),
+                role_holders: Mutex::new(None),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -1322,9 +1331,36 @@ impl WorkspaceHost {
         self.read(|doc| doc.chat_role_flags())
     }
 
+    /// [`Self::chat_role_flags`] for these chats only, from per-chat reads:
+    /// cheaper than the full pass when a caller looks at a handful.
+    pub fn chat_role_flags_of<'a>(&self, chat_ids: impl IntoIterator<Item = &'a str>) -> mast_doc::ChatRoleFlags {
+        self.read(|doc| {
+            let holders = self.role_holders(doc);
+            let mut flags = mast_doc::ChatRoleFlags::default();
+            for id in chat_ids {
+                if let Some(role) = holders.get(id) {
+                    flags.held.insert(id.to_owned(), role.role);
+                }
+                if doc.chat_is_space_manager(id) || doc.chat_was_space_manager(id) {
+                    flags.space_managers.insert(id.to_owned());
+                }
+            }
+            flags
+        })
+    }
+
     /// The Space `chat_id` administers as its Space Manager right now.
     pub fn space_manager_space_of_chat(&self, chat_id: &str) -> Option<String> {
-        self.read(|doc| doc.space_manager_space_of_chat(chat_id))
+        self.read(|doc| {
+            let role = self.role_holders(doc).get(chat_id).cloned()?;
+            doc.space_manager_space_of_role(chat_id, &role)
+        })
+    }
+
+    /// [`Self::space_manager_space_of_chat`] for a chat whose role the
+    /// caller already read.
+    pub fn space_manager_space_of_role(&self, chat_id: &str, role: &mast_proto::StandingRole) -> Option<String> {
+        self.read(|doc| doc.space_manager_space_of_role(chat_id, role))
     }
 
     /// The Space Manager's instruction entries (built-in role text, then the
@@ -1412,7 +1448,22 @@ impl WorkspaceHost {
 
     /// The role `chat_id` holds right now; a superseded chat holds none.
     pub fn standing_role_of_chat(&self, chat_id: &str) -> Option<mast_proto::StandingRole> {
-        self.read(|doc| doc.standing_role_of_chat(chat_id))
+        self.read(|doc| self.role_holders(doc).get(chat_id).cloned())
+    }
+
+    /// The holder index at `doc`'s current role rows, rebuilt only when a
+    /// role row changed since it was last built.
+    fn role_holders(&self, doc: &RegistryDoc) -> Arc<std::collections::HashMap<String, mast_proto::StandingRole>> {
+        let generation = doc.kinds_generation(&[mast_doc::KIND_STANDING_ROLES]);
+        let mut memo = lock(&self.inner.role_holders);
+        match memo.as_ref() {
+            Some((at, holders)) if *at == generation => holders.clone(),
+            _ => {
+                let holders = Arc::new(doc.standing_roles_by_holder());
+                *memo = Some((generation, holders.clone()));
+                holders
+            }
+        }
     }
 
     pub fn adopt_standing_role(

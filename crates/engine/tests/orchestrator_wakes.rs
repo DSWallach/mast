@@ -1235,6 +1235,12 @@ async fn an_unassigned_chats_turn_end_reads_no_outline() {
     auto_continue_finish(&rig, "assigned-worker").await;
     assert_eq!(rig.wakes.test_worker_ready_outline_reads(), 1);
     assert!(rig.nudge_issued("assigned-worker").await, "the assigned worker is still continued");
+    // Only the worker's row and its parent's are re-read, not every chat.
+    let mut expected = vec!["assigned-worker".to_owned()];
+    if rig.core.workspace.chat(ORCH).unwrap().is_some() {
+        expected.push(ORCH.to_owned());
+    }
+    assert_eq!(rig.wakes.test_worker_ready_ingested(), expected);
     rig.core.shutdown().await;
 }
 
