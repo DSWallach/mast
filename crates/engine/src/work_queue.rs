@@ -424,6 +424,7 @@ impl WorkQueueDispatcher {
                     }
                     let workspace = this.workspace.clone();
                     let space_id = space.id.clone();
+                    let started = std::time::Instant::now();
                     let Ok((marker, snapshot)) = tokio::task::spawn_blocking(move || {
                         let (marker, inputs) = workspace.work_outline_inputs_marked(&space_id);
                         (marker, mast_doc::materialize_work_outline(&space_id, &inputs))
@@ -432,6 +433,9 @@ impl WorkQueueDispatcher {
                     else {
                         continue;
                     };
+                    if crate::artifact_questions::BENCH_DIAGNOSTICS.load(std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("artifact-sync-bench listener=work_queue elapsed_ms={}", started.elapsed().as_millis());
+                    }
                     markers.insert(space.id.clone(), marker);
                     this.evaluate(&snapshot).await;
                 }

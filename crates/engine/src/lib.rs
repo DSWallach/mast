@@ -62,6 +62,7 @@ pub mod execution_scope;
 pub mod external_import;
 pub mod friction_import;
 pub mod git_gate;
+mod github_batch;
 mod http_error;
 pub mod instance_lock;
 mod approval_proposals;
