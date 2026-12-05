@@ -21,18 +21,17 @@ steps:
   - key: "mod-r"
     caption: Open the right pane explicitly.
   - expect:
-      visible: "#right-surface-details-tab"
+      visible: "#right-surface-item-tab"
     criterion: REQ-28.tab.dark
-    caption: The right pane's strip leads with the Details tab.
+    caption: The right pane's strip leads with the Item tab.
   - expect:
       visible: "#details-tab-header"
     criterion: REQ-27.dark
-    caption: Details is the tab the pane opens on, with the header strip in the Lead's colour.
+    caption: Item is the tab the pane opens on, showing the item's Details.
   - expect:
-      visible: "#right-surface-item-tab"
-      text: "Chat"
+      not_visible: "#right-surface-details-tab"
     criterion: REQ-28.labels.dark
-    caption: The old Item tab now reads Chat.
+    caption: There is no separate Chat tab; the chat's facts live in the header's Chat info.
   # Details C: what needs attention opens, the rest folds to one line.
   - expect:
       visible: "#required-actions-resolve-*"
@@ -68,14 +67,16 @@ steps:
       text: "Open chat, Manager:"
     criterion: DET-C-3.dark
     caption: The role tree (Manager, Lead, and the Reviewer, Verifier and Coordinator under the Lead, three levels deep) is reachable by keyboard; the Manager node is a focused button that opens its chat.
-  - click: "button[name='Chat']"
-    caption: Switch to the Chat tab.
+  - click: "#right-surface-add"
+    caption: Open the '+' menu.
+  - click: "#right-plus-settings-row"
+    caption: Switch to Settings.
   - expect:
-      visible: "#chat-item-tab"
+      visible: "#chat-settings"
     criterion: REQ-28.switch.dark
-    caption: The Chat tab opens, with no question since nothing was edited.
-  - click: "#right-surface-details-tab"
-    caption: Back to the Details tab.
+    caption: Settings opens, with no question since nothing was edited.
+  - click: "#right-surface-item-tab"
+    caption: Back to the Item tab.
   - scroll: { at: "#details-tab", dy: -2400 }
     caption: Scroll down to Coordination.
   - expect:
@@ -93,8 +94,10 @@ steps:
     caption: Add an instruction.
   - type: { into: "#work-item-instruction-editor", text: "Keep the sidebar filter." }
     caption: Start an instruction edit without saving it.
-  - click: "#right-surface-item-tab"
-    caption: Try to switch to the Chat tab.
+  - click: "#right-surface-add"
+    caption: Open the '+' menu.
+  - click: "#right-plus-settings-row"
+    caption: Try to switch to Settings.
   - expect:
       visible: "#work-outline-confirm-cancel"
     criterion: DET-GUARD-1.dark
@@ -104,18 +107,20 @@ steps:
   - expect:
       visible: "#details-tab"
     criterion: REQ-30.keep.dark
-    caption: The Details tab stays, with the edit in place.
-  - click: "#right-surface-item-tab"
-    caption: Try the Chat tab again.
+    caption: The Item tab stays, with the edit in place.
+  - click: "#right-surface-add"
+    caption: Open the '+' menu.
+  - click: "#right-plus-settings-row"
+    caption: Try Settings again.
   - click: "#work-outline-confirm-accept"
     caption: Discard.
   - expect:
-      visible: "#chat-item-tab"
+      visible: "#chat-settings"
     criterion: REQ-30.discard.dark
-    caption: The edit is dropped and the Chat tab opens.
+    caption: The edit is dropped and Settings opens.
   # Resolve the Required Action from the tab.
-  - click: "#right-surface-details-tab"
-    caption: Back to the Details tab.
+  - click: "#right-surface-item-tab"
+    caption: Back to the Item tab.
   - scroll: { at: "#details-tab", dy: 2400 }
     caption: Scroll to the top, where Required Actions is.
   - click: "#required-actions-resolve-*"

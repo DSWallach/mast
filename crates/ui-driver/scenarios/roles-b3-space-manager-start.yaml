@@ -2,7 +2,7 @@
 # engine. The space-manager-start world seeds roles-rows with Features and Bugs as projects and the Space
 # Manager off and never started. Every step is a UI action: turn it on in Space settings → Roles, see the placeholder
 # on the outline, click it to start the chat (startSpaceManager, then the chat opens), ("starting" is covered by the gpui test clicking_the_space_manager_placeholder_starts_it_once_and_opens_the_chat), and
-# open the chat's Details tab, which shows the Space Manager (Required Actions first, then the projects it watches). roles-b3-space-manager-start-dark.yaml repeats this in Dark.
+# open the chat's Item tab, which shows the Space Manager (Required Actions first, then the projects it watches). roles-b3-space-manager-start-dark.yaml repeats this in Dark.
 name: roles-b3-space-manager-start
 world: { preset: space-manager-start, seed: 1 }
 screenshot: every-step
@@ -55,7 +55,7 @@ steps:
       visible: "#space-manager-details-header"
       timeout_ms: 10000
     criterion: SM-C-3.details.light
-    caption: The new chat's Details tab shows the Space Manager, Required Actions first.
+    caption: The new chat's Item tab shows the Space Manager, Required Actions first.
   - expect:
       visible: "#detail-section-space-manager-projects-summary"
       within: "#detail-section-space-manager-projects-toggle"

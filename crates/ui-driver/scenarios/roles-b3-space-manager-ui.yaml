@@ -35,7 +35,7 @@ steps:
       visible: "#space-manager-details-header"
       timeout_ms: 10000
     criterion: SM-C-3.adopted-details.light
-    caption: The chat's Details tab shows the Space Manager, then Required Actions and the instructions.
+    caption: The chat's Item tab shows the Space Manager, then Required Actions and the instructions.
   - expect:
       visible: "#detail-section-space-manager-projects-summary"
       within: "#detail-section-space-manager-projects-toggle"

@@ -1,0 +1,4 @@
+- Simplified the right pane: one Item tab shows the chat's work item, the same for worker and role chats in every layout. The Chat tab, the header hover card and the '+' menu's Work item entry are gone.
+- The chat header has a Chat info button (⌥⌘I) that opens a card with the chat's facts: reports to, where it runs, model, account, instructions and identifiers. The header chips open it too.
+- A work item's pull requests, from the item and from its chats, show once in the Item tab instead of the chat header.
+- Running subagents are listed in the Tracker.

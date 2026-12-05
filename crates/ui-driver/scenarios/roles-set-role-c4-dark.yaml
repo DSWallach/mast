@@ -81,7 +81,7 @@ steps:
       timeout_ms: 10000
     criterion: SR-C-4.outline.dark
     caption: The outline shows a Reviewer row and a Verifier row, each with its rail and label.
-  # DET-C-5: the Manager's Details tab draws the standing Reviewer and Verifier as leaves in the role
+  # DET-C-5: the Manager's Item tab draws the standing Reviewer and Verifier as leaves in the role
   # tree, level with where a Lead on "Export transcript" would sit, in their role colours.
   - scroll: { at: "#outline-rail-reviewer", dy: 2400 }
     caption: Scroll the outline back up to the Manager's row.
@@ -89,8 +89,8 @@ steps:
     caption: Open the Manager's chat.
   - key: "mod-r"
     caption: Open the right pane.
-  - click: "#right-surface-details-tab"
-    caption: Choose the Details tab.
+  - click: "#right-surface-item-tab"
+    caption: Choose the Item tab.
   - scroll: { at: "#details-tab", dy: -2400 }
     caption: Scroll down to Coordination, the last section.
   - click: "#detail-section-coordination-toggle"

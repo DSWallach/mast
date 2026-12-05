@@ -1,0 +1,62 @@
+# Right pane option D: one Item tab and the header's Chat info.
+# Verifies:
+# 1. A chat with a work item has an Item tab showing that item's Details, with a way to open the item page.
+# 2. There is no separate Chat tab and the '+' menu has no "Work item" entry.
+# 3. The chat header's Chat info button opens a card with the chat's facts.
+# 4. A chat without a work item has no Item tab; Chat info still opens.
+name: right-sidebar-item-tab
+world: { preset: small, seed: 1 }
+screenshot: every-step
+steps:
+  - open: { chat: "Review the workspace" }
+    caption: Open Review the workspace (assigned to Add search to the sidebar).
+  - key: "mod-r"
+    caption: Open the right pane.
+  - click: "#right-surface-item-tab"
+    caption: Choose the Item tab.
+  - expect:
+      visible: "#details-tab"
+    criterion: right-sidebar-item-tab.details
+    caption: The Item tab shows the chat's work item Details.
+  - expect:
+      visible: "#details-tab-open-item"
+    caption: The tab offers Open item page.
+  - expect:
+      not_visible: "#right-surface-details-tab"
+    criterion: right-sidebar-item-tab.no-chat-tab
+    caption: There is no separate Chat tab.
+  - click: "#right-surface-add"
+    caption: Open the right pane's '+' menu.
+  - expect:
+      visible: "#right-plus-settings-row"
+    caption: The '+' menu offers Settings.
+  - expect:
+      not_visible: "#right-plus-work-item-row"
+    criterion: right-sidebar-item-tab.no-work-item-entry
+    caption: The '+' menu has no Work item entry; the Item tab already shows the item.
+  - key: "escape"
+    caption: Close the menu.
+  - click: "#chat-header-info"
+    caption: Open Chat info from the chat header.
+  - expect:
+      visible: "#chat-info-card"
+    criterion: right-sidebar-item-tab.chat-info
+    caption: Chat info lists the chat's facts.
+  - expect:
+      visible: "#chat-info-runs-in"
+    caption: Including where the chat runs.
+  - key: "escape"
+    caption: Close Chat info.
+  - scroll: { at: "button[name='Review the workspace']", dy: -1800 }
+    caption: Scroll to the unassigned chats.
+  - click: "button[name='Fresh chat']"
+    caption: Switch to Fresh chat, which has no work item.
+  - expect:
+      not_visible: "#right-surface-item-tab"
+    criterion: right-sidebar-item-tab.hidden-when-unassigned
+    caption: A chat without a work item has no Item tab.
+  - click: "#chat-header-info"
+    caption: Open Chat info for Fresh chat.
+  - expect:
+      visible: "#chat-info-card"
+    caption: Chat info still opens for a chat without a work item.
