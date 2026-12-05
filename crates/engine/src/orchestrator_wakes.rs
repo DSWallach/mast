@@ -1340,11 +1340,7 @@ impl OrchestratorWakes {
                     let space_id = space.id.clone();
                     let Ok((marker, snapshot)) = tokio::task::spawn_blocking(move || {
                         let _span = crate::perf_probe::span("wakes.outline_poll.materialize");
-                        let (marker, inputs) = workspace.work_outline_inputs_marked(&space_id);
-                        (
-                            marker,
-                            mast_doc::materialize_work_outline(&space_id, &inputs),
-                        )
+                        workspace.work_outline_snapshot_marked(&space_id)
                     })
                     .await
                     else {
@@ -2516,7 +2512,7 @@ impl OrchestratorWakes {
         self.ingest_chats(&chats).await;
         let workspace = self.inner.workspace.clone();
         let Ok(snapshot) = tokio::task::spawn_blocking(move || {
-            mast_doc::materialize_work_outline(&space_id, &workspace.work_outline_inputs(&space_id))
+            workspace.work_outline_snapshot_shared(&space_id)
         })
         .await
         else {

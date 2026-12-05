@@ -427,8 +427,7 @@ impl WorkQueueDispatcher {
                     let started = std::time::Instant::now();
                     let Ok((marker, snapshot)) = tokio::task::spawn_blocking(move || {
                         let _span = crate::perf_probe::span("work_queue.materialize");
-                        let (marker, inputs) = workspace.work_outline_inputs_marked(&space_id);
-                        (marker, mast_doc::materialize_work_outline(&space_id, &inputs))
+                        workspace.work_outline_snapshot_marked(&space_id)
                     })
                     .await
                     else {

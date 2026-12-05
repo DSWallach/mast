@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Engine: much lower idle and steady CPU use with many chats. Every Work Outline reader (outline subscriptions, the work queue, orchestrator wakes, directive cards and worker hand-off) now shares one cached outline per Space instead of each materializing its own. The cache is rebuilt only when something the outline reads changes. Message previews, titles, session heartbeats and transcript appends no longer trigger a rebuild. Applying a chat-list change reads every chat's role in one registry pass instead of four reads per chat.
+
 ## [0.3.33]
 
 - Work Outline subscriptions reuse the last unchanged snapshot for the same Space. Cold reads avoid copying unrelated instruction and configuration rows. Chat launch reads the Space’s MCP setting directly.

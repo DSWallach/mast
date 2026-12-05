@@ -610,26 +610,34 @@ impl RegistryDoc {
     }
 
     /// Hash of exactly the Chat and session fields [`Self::work_outline_inputs`]
-    /// reads for `space_id`: the Space's Chats' `(id, spaceId, archived)` and
-    /// every reported `executionSession`. Heartbeats, transcript appends,
-    /// titles and `lastSeenAt` leave it unchanged. Equal fingerprint and
-    /// [`Self::work_outline_structure_generation`] ⇒ equal inputs.
-    pub fn work_outline_chat_session_fingerprint(&self, space_id: &str) -> u64 {
+    /// reads. Every Chat counts, not only one Space's: assignments may name a
+    /// Chat in another Space, and a scheduled run is hidden by its newer runs.
+    /// Per Chat: `id`, `spaceId`, `archived`, whether it names a standing-role
+    /// successor, and for a scheduled run its `scheduledTaskInfo`, `deviceId`
+    /// and `createdAt` (which run is newest). Per session: its
+    /// `executionSession` report. Heartbeats, transcript appends, titles,
+    /// message previews and `lastSeenAt` leave it unchanged. Equal fingerprint
+    /// and [`Self::work_outline_structure_generation`] ⇒ equal inputs for
+    /// every Space.
+    pub fn work_outline_chat_session_fingerprint(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        // Scheduled-run identity decides which runs the outline hides.
-        let mut chats: Vec<(String, bool, String)> = Vec::new();
+        let mut chats: Vec<(String, Option<String>, bool, bool, String)> = Vec::new();
         self.visit_rows(KIND_CHATS, |row| {
-            if row.fields.get("spaceId").and_then(Value::as_str) == Some(space_id) {
-                let archived = row.fields.get("archived").and_then(Value::as_bool);
-                let run = row
-                    .fields
-                    .get("scheduledTaskInfo")
-                    .filter(|v| v.is_object())
-                    .map(|v| format!("{}{v}", row.fields.get("deviceId").unwrap_or(&Value::Null)))
-                    .unwrap_or_default();
-                chats.push((row.id.clone(), archived.unwrap_or(false), run));
-            }
+            let field = |name: &str| row.fields.get(name).unwrap_or(&Value::Null);
+            let run = row
+                .fields
+                .get("scheduledTaskInfo")
+                .filter(|v| !v.is_null())
+                .map(|v| format!("{}|{}|{v}", field("deviceId"), field("createdAt")))
+                .unwrap_or_default();
+            chats.push((
+                row.id.clone(),
+                field("spaceId").as_str().map(str::to_owned),
+                field("archived").as_bool().unwrap_or(false),
+                !field("standingRoleSuccessor").is_null(),
+                run,
+            ));
         });
         chats.sort();
         chats.hash(&mut hasher);

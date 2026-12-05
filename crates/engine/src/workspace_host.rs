@@ -364,6 +364,30 @@ struct WorkspaceHostInner {
     briefing_writes: std::sync::atomic::AtomicBool,
     /// Test hook: `reparent_chat_children` fails while set.
     fail_reparent: std::sync::atomic::AtomicBool,
+    /// Each Space's materialized Work Outline, shared by every reader (see
+    /// [`WorkspaceHost::work_outline_snapshot_marked`]). A Space's slot is
+    /// held while it is recomputed, so concurrent readers wait for that one
+    /// materialization instead of running their own. Lock order: a slot
+    /// before `reg`.
+    outline_cache: Mutex<std::collections::HashMap<String, Arc<Mutex<Option<OutlineCacheEntry>>>>>,
+    /// `(chat and session generation, fingerprint)` last computed: the
+    /// fingerprint walks every Chat and session row, so it is reused until
+    /// one of those rows changes. Lock order: `reg` before this.
+    outline_fingerprint: Mutex<Option<(u64, u64)>>,
+}
+
+/// Change marker of one Space's Work Outline inputs: `(generation of the
+/// outline row kinds, fingerprint of the Chat and session fields the outline
+/// reads, registry synced)`. Equal markers ⇒ equal inputs.
+pub type OutlineMarker = (u64, u64, bool);
+
+struct OutlineCacheEntry {
+    /// `work_outline_inputs_generation` when the marker was last confirmed:
+    /// unchanged ⇒ no row the outline reads changed, so the marker is not
+    /// recomputed.
+    inputs_generation: u64,
+    marker: OutlineMarker,
+    snapshot: Arc<mast_proto::WorkOutlineSnapshot>,
 }
 
 /// The refusal for any briefing row write while this build does not
@@ -673,6 +697,8 @@ impl WorkspaceHost {
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
                 briefing_writes: std::sync::atomic::AtomicBool::new(mast_proto::capabilities::briefing_enabled()),
                 fail_reparent: std::sync::atomic::AtomicBool::new(false),
+                outline_cache: Mutex::new(std::collections::HashMap::new()),
+                outline_fingerprint: Mutex::new(None),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -2068,25 +2094,6 @@ impl WorkspaceHost {
         self.read(|doc| doc.keep_user_mast_servers(space_id))
     }
 
-    /// On a watch cache miss, sample the key and copy inputs under the same
-    /// registry lock. Use the full generation here: a new subscriber must see
-    /// cross-Space repairs and hidden-run changes as well as local edits.
-    pub(super) fn outline_inputs_since(
-        &self,
-        space_id: &str,
-        previous: Option<(u64, bool)>,
-    ) -> Option<((u64, bool), (u64, u64, bool), mast_doc::WorkOutlineInputs)> {
-        let synced = self.registry_synced();
-        self.read(|doc| {
-            let key = (doc.generation(), synced);
-            (Some(key) != previous).then(|| (
-                key,
-                Self::outline_marker(doc, space_id, synced),
-                doc.work_outline_inputs(space_id, synced),
-            ))
-        })
-    }
-
     /// Clone the Work Outline inputs of one Space under the registry lock;
     /// the caller materializes after the lock is released (the lock also
     /// guards sync-frame application).
@@ -2096,23 +2103,33 @@ impl WorkspaceHost {
         self.read(|doc| doc.work_outline_inputs(space_id, synced))
     }
 
-    /// Cheap change marker of the Work Outline inputs of one Space:
-    /// `(generation of the outline row kinds, fingerprint of the Chat and
-    /// session fields the outline reads, registry synced)`. Equal markers ⇒
-    /// equal inputs; chat/session writes the outline cannot see (heartbeats,
-    /// transcript appends, titles) leave it unchanged.
+    /// Cheap change marker of the Work Outline inputs of one Space (see
+    /// [`OutlineMarker`]). Equal markers ⇒ equal inputs; chat/session writes
+    /// the outline cannot see (heartbeats, transcript appends, titles,
+    /// message previews) leave it unchanged.
     #[track_caller]
-    pub fn work_outline_inputs_marker(&self, space_id: &str) -> (u64, u64, bool) {
+    pub fn work_outline_inputs_marker(&self, space_id: &str) -> OutlineMarker {
         let synced = self.registry_synced();
-        self.read(|doc| Self::outline_marker(doc, space_id, synced))
+        self.read(|doc| self.outline_marker(doc, space_id, synced))
     }
 
-    fn outline_marker(doc: &mast_doc::RegistryDoc, space_id: &str, synced: bool) -> (u64, u64, bool) {
-        (
-            doc.work_outline_structure_generation(),
-            doc.work_outline_chat_session_fingerprint(space_id),
-            synced,
-        )
+    /// The marker is the same for every Space today: the structure
+    /// generation and the Chat fingerprint are both registry-wide (an
+    /// outline reads items and Chats beyond its own Space).
+    fn outline_marker(&self, doc: &RegistryDoc, _space_id: &str, synced: bool) -> OutlineMarker {
+        let generation = doc.kinds_generation(&[mast_doc::KIND_CHATS, mast_doc::KIND_SESSIONS]);
+        let fingerprint = {
+            let mut memo = lock(&self.inner.outline_fingerprint);
+            match *memo {
+                Some((at, fingerprint)) if at == generation => fingerprint,
+                _ => {
+                    let fingerprint = doc.work_outline_chat_session_fingerprint();
+                    *memo = Some((generation, fingerprint));
+                    fingerprint
+                }
+            }
+        };
+        (doc.work_outline_structure_generation(), fingerprint, synced)
     }
 
     /// [`Self::work_outline_inputs`] with the marker read under the same
@@ -2122,14 +2139,58 @@ impl WorkspaceHost {
     pub fn work_outline_inputs_marked(
         &self,
         space_id: &str,
-    ) -> ((u64, u64, bool), mast_doc::WorkOutlineInputs) {
+    ) -> (OutlineMarker, mast_doc::WorkOutlineInputs) {
         let synced = self.registry_synced();
-        self.read(|doc| {
-            (
-                Self::outline_marker(doc, space_id, synced),
-                doc.work_outline_inputs(space_id, synced),
-            )
-        })
+        self.read(|doc| (self.outline_marker(doc, space_id, synced), doc.work_outline_inputs(space_id, synced)))
+    }
+
+    /// The materialized Work Outline of one Space, shared by every reader:
+    /// recomputed only when the Space's inputs marker moved since the last
+    /// materialization, and by one caller at a time. The marker is read under
+    /// the same registry lock as the inputs it describes. Blocking: call it
+    /// off the async runtime where a recompute would stall other tasks.
+    pub fn work_outline_snapshot_marked(
+        &self,
+        space_id: &str,
+    ) -> (OutlineMarker, Arc<mast_proto::WorkOutlineSnapshot>) {
+        let slot = lock(&self.inner.outline_cache).entry(space_id.to_owned()).or_default().clone();
+        let mut entry = lock(&slot);
+        let synced = self.registry_synced();
+        let known = entry.as_ref().map(|entry| (entry.inputs_generation, entry.marker));
+        let (generation, marker, inputs) = self.read(|doc| {
+            let generation = doc.work_outline_inputs_generation();
+            if let Some((at, marker)) = known
+                && at == generation
+                && marker.2 == synced
+            {
+                return (generation, marker, None);
+            }
+            let marker = self.outline_marker(doc, space_id, synced);
+            if known.is_some_and(|(_, known)| known == marker) {
+                return (generation, marker, None);
+            }
+            (generation, marker, Some(doc.work_outline_inputs(space_id, synced)))
+        });
+        if let Some(cached) = entry.as_mut()
+            && inputs.is_none()
+        {
+            crate::perf_probe::count("work_outline.cache_hit", 0);
+            cached.inputs_generation = generation;
+            return (marker, cached.snapshot.clone());
+        }
+        let snapshot = {
+            let _span = crate::perf_probe::span("work_outline.materialize");
+            // A miss always read inputs; the fallback is never taken.
+            let inputs = inputs.unwrap_or_else(|| self.work_outline_inputs(space_id));
+            Arc::new(mast_doc::materialize_work_outline(space_id, &inputs))
+        };
+        *entry = Some(OutlineCacheEntry { inputs_generation: generation, marker, snapshot: snapshot.clone() });
+        (marker, snapshot)
+    }
+
+    /// [`Self::work_outline_snapshot_marked`] without the marker.
+    pub fn work_outline_snapshot_shared(&self, space_id: &str) -> Arc<mast_proto::WorkOutlineSnapshot> {
+        self.work_outline_snapshot_marked(space_id).1
     }
 
     /// Apply one Work Outline mutation as one registry write. On success the
@@ -5870,6 +5931,10 @@ mod snapshot_save_tests;
 #[cfg(test)]
 #[path = "workspace_host/snapshot_bench.rs"]
 mod snapshot_bench;
+
+#[cfg(test)]
+#[path = "workspace_host/outline_cache_tests.rs"]
+mod outline_cache_tests;
 
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)] // moving the module would conflict with open branches
