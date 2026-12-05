@@ -2912,7 +2912,7 @@ pub mod agent_tools {
 
         #[test]
         fn import_propose_derives_its_key_per_turn() {
-            let call = || json!({ "path": "/home/u/.claude/CLAUDE.md", "startLine": 3, "endLine": 4, "contentHash": "h", "target": "mastGlobal", "text": "x" });
+            let call = || serde_json::json!({ "path": "/home/u/.claude/CLAUDE.md", "startLine": 3, "endLine": 4, "contentHash": "h", "target": "mastGlobal", "text": "x" });
             let key = |run: &str| {
                 let mut args = call();
                 fill_turn_idempotency_key(tools::IMPORT_PROPOSE, "c", run, &mut args).expect("derived");
@@ -2923,9 +2923,9 @@ pub mod agent_tools {
             assert_ne!(key("r1"), key("r2"));
             // An explicit key wins.
             let mut args = call();
-            args["idempotencyKey"] = json!("mine");
+            args["idempotencyKey"] = serde_json::json!("mine");
             fill_turn_idempotency_key(tools::IMPORT_PROPOSE, "c", "r1", &mut args);
-            assert_eq!(args["idempotencyKey"], json!("mine"));
+            assert_eq!(args["idempotencyKey"], serde_json::json!("mine"));
         }
 
         #[test]
