@@ -1218,6 +1218,27 @@ async fn auto_continue_finish(rig: &Rig, chat: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unassigned_chats_turn_end_reads_no_outline() {
+    let rig = Rig::new().await;
+    auto_continue_worker(&rig, "assigned-worker", "active");
+    rig.core
+        .workspace
+        .create_chat_with_parent("loose-worker", Some("space-auto"), None, None, None, Some(ORCH.into()))
+        .unwrap();
+    rig.core.workspace.rename_chat("loose-worker", "loose-worker").unwrap();
+    rig.wakes.set_settings(ORCH, WakeSettings { auto_continue: true, ..Default::default() }).await;
+
+    auto_continue_finish(&rig, "loose-worker").await;
+    assert_eq!(rig.wakes.test_worker_ready_outline_reads(), 0, "no assignment, no outline read");
+    assert!(!rig.nudge_issued("loose-worker").await);
+
+    auto_continue_finish(&rig, "assigned-worker").await;
+    assert_eq!(rig.wakes.test_worker_ready_outline_reads(), 1);
+    assert!(rig.nudge_issued("assigned-worker").await, "the assigned worker is still continued");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_side_chat_never_gets_auto_continue_but_its_worker_does() {
     let rig = Rig::new().await;
     let space = "space-side";
