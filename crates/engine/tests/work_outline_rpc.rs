@@ -255,6 +255,66 @@ async fn frame_within(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn resubscribing_observes_unwatched_changes_per_space() {
+    let tmp = tempfile::tempdir().unwrap();
+    let core = assemble(&tmp.path().join("data"));
+    let client = mast_rpc::memory_client(core.rpc_service());
+    for space in ["space-a", "space-b"] {
+        client.call(methods::MUTATE, json!({
+            "op": "createSpace", "spaceId": space, "deviceId": "dev-a", "path": tmp.path().join(space)
+        })).await.unwrap();
+        mutate(&client, json!({
+            "op": "createWorkItem", "spaceId": space, "title": space,
+            "operationId": format!("create-{space}")
+        })).await.unwrap();
+    }
+    let a = derive_id("create-space-a", roles::ITEM);
+    let b = derive_id("create-space-b", roles::ITEM);
+
+    let mut first = client.subscribe(methods::WATCH_WORK_OUTLINE, json!({"spaceId": "space-a"})).await.unwrap();
+    let mut second = client.subscribe(methods::WATCH_WORK_OUTLINE, json!({"spaceId": "space-a"})).await.unwrap();
+    let mut other = client.subscribe(methods::WATCH_WORK_OUTLINE, json!({"spaceId": "space-b"})).await.unwrap();
+    for stream in [&mut first, &mut second] {
+        let frame = frame_until(stream, |_| true).await;
+        assert_eq!(frame.revision, 1);
+        assert_eq!(frame.item(&a).unwrap().title, "space-a");
+        assert!(frame.item(&b).is_none());
+    }
+    let frame = frame_until(&mut other, |_| true).await;
+    assert_eq!(frame.revision, 1);
+    assert_eq!(frame.item(&b).unwrap().title, "space-b");
+    assert!(frame.item(&a).is_none());
+
+    mutate(&client, json!({"op": "updateWorkItem", "workItemId": a,
+        "changes": {"title": "Watched"}, "operationId": "rename-watched"})).await.unwrap();
+    for stream in [&mut first, &mut second] {
+        let frame = frame_until(stream, |s| s.item(&a).is_some_and(|i| i.title == "Watched")).await;
+        assert_eq!(frame.revision, 2);
+    }
+    drop(first);
+    drop(second);
+    drop(other);
+
+    mutate(&client, json!({"op": "updateWorkItem", "workItemId": a,
+        "changes": {"title": "Unwatched"}, "operationId": "rename-unwatched"})).await.unwrap();
+    for space in ["space-b", "space-a", "space-a"] {
+        let mut stream = client.subscribe(methods::WATCH_WORK_OUTLINE, json!({"spaceId": space})).await.unwrap();
+        // Inspect the first frame directly: waiting for a matching frame could
+        // hide a stale cached snapshot delivered on subscription.
+        let frame = frame_until(&mut stream, |_| true).await;
+        assert_eq!(frame.revision, 1);
+        if space == "space-a" {
+            assert_eq!(frame.item(&a).unwrap().title, "Unwatched");
+            assert!(frame.item(&b).is_none());
+        } else {
+            assert_eq!(frame.item(&b).unwrap().title, "space-b");
+            assert!(frame.item(&a).is_none());
+        }
+    }
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn watch_and_mutate_round_trip_over_rpc() {
     let tmp = tempfile::tempdir().unwrap();
     let core = assemble(&tmp.path().join("data"));
