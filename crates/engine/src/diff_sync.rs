@@ -1585,26 +1585,111 @@ struct WatchRoute {
 struct SharedWatch {
     watcher: crate::watch_budget::Watcher,
     routes: Arc<Mutex<HashMap<u64, WatchRoute>>>,
-    paths: HashMap<PathBuf, usize>,
+    paths: HashMap<PathBuf, WatchedPath>,
     next_id: u64,
+}
+/// Holders of one watched path; `recursive` of them asked for a recursive watch.
+#[derive(Clone, Copy, Debug, Default)]
+struct WatchedPath {
+    count: usize,
+    recursive: usize,
+}
+impl WatchedPath {
+    fn mode(self) -> notify::RecursiveMode {
+        if self.recursive > 0 { notify::RecursiveMode::Recursive } else { notify::RecursiveMode::NonRecursive }
+    }
+}
+impl SharedWatch {
+    /// Adds one holder of `path`, upgrading a non-recursive watch when a
+    /// recursive one is asked for. Returns the mode actually held, or `None`
+    /// when the path could not be watched.
+    fn acquire(&mut self, path: &Path, mode: notify::RecursiveMode) -> Option<notify::RecursiveMode> {
+        let recursive = mode == notify::RecursiveMode::Recursive;
+        match self.paths.get(path).copied() {
+            Some(held) if recursive && held.recursive == 0 => {
+                if self.rewatch(path, notify::RecursiveMode::Recursive) {
+                    self.paths.insert(path.to_path_buf(), WatchedPath { count: held.count + 1, recursive: 1 });
+                    Some(notify::RecursiveMode::Recursive)
+                } else {
+                    self.rewatch(path, notify::RecursiveMode::NonRecursive);
+                    None
+                }
+            }
+            Some(held) => {
+                self.paths.insert(path.to_path_buf(), WatchedPath {
+                    count: held.count + 1,
+                    recursive: held.recursive + usize::from(recursive),
+                });
+                Some(mode)
+            }
+            None => {
+                self.watcher.watch(path, mode).ok()?;
+                self.paths.insert(path.to_path_buf(), WatchedPath { count: 1, recursive: usize::from(recursive) });
+                Some(mode)
+            }
+        }
+    }
+
+    /// Drops one holder of `path`. The last holder unwatches it; the last
+    /// recursive holder downgrades it to a non-recursive watch.
+    fn release(&mut self, path: &Path, mode: notify::RecursiveMode) {
+        let Some(held) = self.paths.get_mut(path) else { return };
+        held.count -= 1;
+        let was_recursive = mode == notify::RecursiveMode::Recursive;
+        if was_recursive {
+            held.recursive -= 1;
+        }
+        let held = *held;
+        if held.count == 0 {
+            self.paths.remove(path);
+            let _ = self.watcher.unwatch(path);
+            self.restore_nested(path);
+        } else if was_recursive && held.recursive == 0 && !self.rewatch(path, notify::RecursiveMode::NonRecursive) {
+            warn_watch_fallback();
+        }
+    }
+
+    /// Replaces the native watch on `path` with one in `mode`.
+    fn rewatch(&mut self, path: &Path, mode: notify::RecursiveMode) -> bool {
+        let _ = self.watcher.unwatch(path);
+        let watched = self.watcher.watch(path, mode).is_ok();
+        self.restore_nested(path);
+        watched
+    }
+
+    /// notify's inotify backend drops every watch under a recursive path it
+    /// unwatches, including ones registered separately on the same instance
+    /// (a linked worktree's git dir under the main checkout, `refs` under the
+    /// common dir). Re-add the paths other holders still need, parents first.
+    fn restore_nested(&mut self, parent: &Path) {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let mut nested: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|(path, _)| path.as_path() != parent && path.starts_with(parent))
+            .map(|(path, held)| (path.clone(), held.mode()))
+            .collect();
+        nested.sort_by_key(|(path, _)| path.components().count());
+        for (path, mode) in nested {
+            if self.watcher.watch(&path, mode).is_err() {
+                warn_watch_fallback();
+            }
+        }
+    }
 }
 struct WatchSubscription {
     shared: Arc<Mutex<SharedWatch>>,
     id: u64,
-    paths: Vec<PathBuf>,
+    paths: Vec<(PathBuf, notify::RecursiveMode)>,
 }
 impl Drop for WatchSubscription {
     fn drop(&mut self) {
         let mut shared = lock(&self.shared);
         lock(&shared.routes).remove(&self.id);
-        for path in &self.paths {
-            if let Some(count) = shared.paths.get_mut(path) {
-                *count -= 1;
-                if *count == 0 {
-                    shared.paths.remove(path);
-                    let _ = shared.watcher.unwatch(path);
-                }
-            }
+        for (path, mode) in &self.paths {
+            shared.release(path, *mode);
         }
     }
 }
@@ -1690,18 +1775,9 @@ fn build_watchers_with_limit(identity: &CheckoutIdentity, kick_tx: &Kicker, near
             requested.push((common.clone(), notify::RecursiveMode::NonRecursive));
         }
         for (target, mode) in requested {
-            if state.paths.contains_key(&target) {
-                *state.paths.get_mut(&target).unwrap() += 1;
+            if let Some(held) = state.acquire(&target, mode) {
                 root_watched |= target == identity.root;
-                paths.push(target);
-            } else if state
-                .watcher
-                .watch(&target, mode)
-                .is_ok()
-            {
-                state.paths.insert(target.clone(), 1);
-                root_watched |= target == identity.root;
-                paths.push(target);
+                paths.push((target, held));
             } else {
                 all_watched = false;
                 warn_watch_fallback();
@@ -4534,6 +4610,99 @@ mod shared_watcher_tests {
                 assert_eq!(native_counts().1, before.1, "watcher instance did not close");
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn route_into(shared: &Arc<Mutex<SharedWatch>>, root: &Path, git_dir: &Path) -> mpsc::UnboundedReceiver<()> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut state = lock(shared);
+        let id = state.next_id;
+        state.next_id += 1;
+        lock(&state.routes).insert(id, WatchRoute {
+            root: root.to_path_buf(),
+            git_dir: git_dir.to_path_buf(),
+            kick: Kicker { tx, sent: Arc::new(AtomicU64::new(0)) },
+        });
+        rx
+    }
+
+    /// Waits for a kick after `write` runs, draining earlier ones first.
+    #[cfg(target_os = "linux")]
+    fn kicked_by(rx: &mut mpsc::UnboundedReceiver<()>, write: impl FnOnce()) -> bool {
+        std::thread::sleep(Duration::from_millis(100));
+        while rx.try_recv().is_ok() {}
+        write();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if rx.try_recv().is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Unwatching the main checkout's recursive root must not silence the
+    /// linked worktree git dirs and refs nested under it on the same instance.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn releasing_a_recursive_parent_keeps_nested_watches() {
+        use notify::RecursiveMode::{NonRecursive, Recursive};
+        let temp = tempfile::tempdir().unwrap();
+        let main = std::fs::canonicalize(temp.path()).unwrap().join("main");
+        let common = main.join(".git");
+        let sibling_dirs = [common.join("worktrees/1"), common.join("worktrees/2")];
+        for dir in &sibling_dirs {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::create_dir_all(common.join("refs/heads")).unwrap();
+        let shared = shared_watch(&common).unwrap();
+        {
+            let mut state = lock(&shared);
+            assert_eq!(state.acquire(&main, Recursive), Some(Recursive));
+            for dir in &sibling_dirs {
+                assert_eq!(state.acquire(dir, Recursive), Some(Recursive));
+            }
+            assert_eq!(state.acquire(&common.join("refs"), Recursive), Some(Recursive));
+            assert_eq!(state.acquire(&common, NonRecursive), Some(NonRecursive));
+        }
+        let mut sibling = route_into(&shared, &temp.path().join("linked-2"), &sibling_dirs[1]);
+        // The main checkout goes away, then so does one linked worktree.
+        lock(&shared).release(&main, Recursive);
+        lock(&shared).release(&sibling_dirs[0], Recursive);
+        assert!(kicked_by(&mut sibling, || std::fs::write(sibling_dirs[1].join("HEAD"), "ref: refs/heads/x\n").unwrap()),
+            "the remaining linked worktree no longer hears its HEAD");
+        assert!(kicked_by(&mut sibling, || std::fs::write(common.join("refs/heads/x"), "0\n").unwrap()),
+            "refs under the released root are no longer watched");
+    }
+
+    /// A recursive request on a path held non-recursively upgrades the native
+    /// watch, and dropping the last recursive holder downgrades it again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recursive_request_upgrades_a_non_recursive_watch() {
+        use notify::RecursiveMode::{NonRecursive, Recursive};
+        let temp = tempfile::tempdir().unwrap();
+        let common = std::fs::canonicalize(temp.path()).unwrap().join("common");
+        let module = common.join("modules/sub");
+        std::fs::create_dir_all(&module).unwrap();
+        let shared = shared_watch(&common).unwrap();
+        let mut rx = route_into(&shared, &temp.path().join("root"), &common);
+        assert_eq!(lock(&shared).acquire(&common, NonRecursive), Some(NonRecursive));
+        assert!(!kicked_by(&mut rx, || std::fs::write(module.join("HEAD"), "a\n").unwrap()),
+            "a non-recursive watch should not see modules/*/HEAD");
+        assert_eq!(lock(&shared).acquire(&common, Recursive), Some(Recursive));
+        let held = lock(&shared).paths[&common];
+        assert_eq!((held.count, held.recursive), (2, 1));
+        assert!(kicked_by(&mut rx, || std::fs::write(module.join("HEAD"), "b\n").unwrap()),
+            "the upgraded watch misses the submodule HEAD");
+        lock(&shared).release(&common, Recursive);
+        let held = lock(&shared).paths[&common];
+        assert_eq!((held.count, held.recursive), (1, 0));
+        assert!(!kicked_by(&mut rx, || std::fs::write(module.join("HEAD"), "c\n").unwrap()),
+            "the downgraded watch still sees nested paths");
+        assert!(kicked_by(&mut rx, || std::fs::write(common.join("HEAD"), "d\n").unwrap()),
+            "the downgraded watch lost its own directory");
     }
 
     #[test]

@@ -63,6 +63,7 @@ impl Watcher {
 
 /// Engine-local inotify consumption. Other processes also consume the user's
 /// quota; kernel registration errors remain the final guard.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
 struct InotifyUsage {
     instances: usize,
@@ -71,6 +72,7 @@ struct InotifyUsage {
     max_watches: usize,
 }
 
+#[cfg(target_os = "linux")]
 impl InotifyUsage {
     fn near_limit(self) -> bool {
         self.instances.saturating_mul(10) >= self.max_instances.saturating_mul(9)
@@ -137,6 +139,7 @@ fn watcher_limit() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     #[test]
     fn injected_inotify_limits_trigger_fallback() {
         let mut usage = InotifyUsage { instances: 8, watches: 89, max_instances: 10, max_watches: 100 };
