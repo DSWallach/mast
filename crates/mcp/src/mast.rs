@@ -488,12 +488,21 @@ impl Mast {
         self.snapshot_as(methods::WATCH_SPACES, json!({})).await
     }
 
+    /// Every chat. `once` ends the engine's stream after the first frame, so
+    /// it does not serialize another full list on the next change.
     pub async fn chats(&self) -> anyhow::Result<Vec<Chat>> {
-        self.snapshot_as(methods::WATCH_CHATS, json!({})).await
+        self.snapshot_as(methods::WATCH_CHATS, json!({ "once": true })).await
+    }
+
+    /// The chats among `ids` (an engine that predates the filter sends every
+    /// chat, so callers must still match on id).
+    pub async fn chats_by_ids(&self, ids: &[&str]) -> anyhow::Result<Vec<Chat>> {
+        self.snapshot_as(methods::WATCH_CHATS, json!({ "ids": ids, "once": true }))
+            .await
     }
 
     pub async fn sessions(&self) -> anyhow::Result<Vec<Session>> {
-        self.snapshot_as(methods::WATCH_SESSIONS, json!({})).await
+        self.snapshot_as(methods::WATCH_SESSIONS, json!({ "once": true })).await
     }
 
     pub async fn harnesses(&self) -> anyhow::Result<Vec<HarnessInfo>> {
@@ -610,6 +619,12 @@ impl Mast {
         let key = key.trim();
         if key.is_empty() {
             bail!("chat is required");
+        }
+        // An exact id is the first rule, so the one row settles it.
+        if let Ok(rows) = self.chats_by_ids(&[key]).await {
+            if let Some(chat) = rows.into_iter().find(|c| c.id == key) {
+                return Ok(chat);
+            }
         }
         let chats = self.chats().await?;
         resolve_chat_in(&chats, key)

@@ -3060,3 +3060,69 @@ async fn real_image_generation_profile_smoke() {
     );
     core.sessions.shutdown().await;
 }
+
+/// `WatchChats` with `ids` sends only those chats, and `once` (on it and on
+/// `WatchSessions`) ends the stream after the first frame, so an agent tool's
+/// one-off read leaves no subscriber behind to serialize every later change.
+#[tokio::test]
+async fn watch_chats_narrows_to_ids_and_once_ends_the_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = assemble(dir.path(), Arc::new(MockHarness { script: mock_script() }));
+    for id in ["chat-w1", "chat-w2", "chat-w3"] {
+        core.workspace
+            .create_chat(id, None, Some(&core.device_id), None, Some("/tmp".into()))
+            .unwrap();
+    }
+    let client = mast_rpc::memory_client(core.rpc_service());
+    async fn next(rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>) -> Option<serde_json::Value> {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("a frame or the end")
+    }
+    let ids = |frame: &serde_json::Value| -> Vec<String> {
+        let mut ids: Vec<String> = frame
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    let mut narrowed = client
+        .subscribe(mast_rpc::methods::WATCH_CHATS, serde_json::json!({ "ids": ["chat-w3", "chat-w1", "missing"], "once": true }))
+        .await
+        .unwrap();
+    let first = next(&mut narrowed).await.unwrap();
+    assert_eq!(ids(&first), ["chat-w1", "chat-w3"]);
+    assert!(next(&mut narrowed).await.is_none(), "once ends the stream after the first frame");
+
+    let mut sessions = client
+        .subscribe(mast_rpc::methods::WATCH_SESSIONS, serde_json::json!({ "once": true }))
+        .await
+        .unwrap();
+    assert!(next(&mut sessions).await.is_some());
+    assert!(next(&mut sessions).await.is_none(), "once ends WatchSessions too");
+
+    // Without `once` the stream stays open and later frames keep the filter.
+    let mut live = client
+        .subscribe(mast_rpc::methods::WATCH_CHATS, serde_json::json!({ "ids": ["chat-w2", "chat-w4"] }))
+        .await
+        .unwrap();
+    assert_eq!(ids(&next(&mut live).await.unwrap()), ["chat-w2"]);
+    core.workspace
+        .create_chat("chat-w4", None, Some(&core.device_id), None, Some("/tmp".into()))
+        .unwrap();
+    assert_eq!(ids(&next(&mut live).await.unwrap()), ["chat-w2", "chat-w4"]);
+
+    // Without `ids`, every chat.
+    let mut all = client
+        .subscribe(mast_rpc::methods::WATCH_CHATS, serde_json::json!({ "once": true }))
+        .await
+        .unwrap();
+    assert_eq!(ids(&next(&mut all).await.unwrap()), ["chat-w1", "chat-w2", "chat-w3", "chat-w4"]);
+
+    let refused = client
+        .subscribe_checked(mast_rpc::methods::WATCH_CHATS, serde_json::json!({ "ids": "chat-w1" }))
+        .await;
+    assert!(refused.is_err(), "ids must be a list");
+}
