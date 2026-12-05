@@ -350,11 +350,17 @@ impl RegistryDoc {
     /// takes the rights away at the next call.
     pub fn space_manager_space_of_chat(&self, chat_id: &str) -> Option<String> {
         let role = self.standing_role_of_chat(chat_id)?;
+        self.space_manager_space_of_role(chat_id, &role)
+    }
+
+    /// [`Self::space_manager_space_of_chat`] given the role `chat_id` holds
+    /// (already looked up by the caller).
+    pub fn space_manager_space_of_role(&self, chat_id: &str, role: &StandingRole) -> Option<String> {
         if !role.is_enabled_space_manager() || !self.space_manager_enabled(&role.scope_item_id) {
             return None;
         }
         let chat = self.chat(chat_id).ok().flatten()?;
-        (chat.space_id.as_deref() == Some(role.scope_item_id.as_str())).then_some(role.scope_item_id)
+        (chat.space_id.as_deref() == Some(role.scope_item_id.as_str())).then(|| role.scope_item_id.clone())
     }
 
     /// The Space Manager turned off whose last chat `chat_id` was, if any.

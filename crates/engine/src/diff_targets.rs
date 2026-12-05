@@ -147,6 +147,10 @@ pub struct DiffTargets {
     /// `gh` for the PR lookups of "Diff branch / PR…" (tests point it at a
     /// fake).
     tools: crate::pr_review_launch::PrReviewTools,
+    /// Prune passes that took the registry lock (see
+    /// [`DiffTargets::test_prune_locks`]).
+    #[cfg(debug_assertions)]
+    prune_locks: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DiffTargets {
@@ -157,7 +161,16 @@ impl DiffTargets {
             device_id: device_id.into(),
             changes: Arc::new(watch::channel(0).0),
             tools: crate::pr_review_launch::PrReviewTools::default(),
+            #[cfg(debug_assertions)]
+            prune_locks: Arc::default(),
         }
+    }
+
+    /// How many prune passes took the registry lock.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_prune_locks(&self) -> u64 {
+        self.prune_locks.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Use `tools` (the `gh` executable) for PR lookups.
@@ -183,12 +196,32 @@ impl DiffTargets {
     /// Every stored row (diff-sync resolves them into views).
     pub fn rows(&self) -> Vec<ChatDiffTargetsRow> {
         let rows = self.workspace.all_chat_diff_targets().unwrap_or_default();
-        for row in &rows {
+        // Only a row with a missing path needs the registry lock; the paths
+        // are checked here, outside it.
+        let mut pruned = false;
+        for row in rows.iter().filter(|row| has_missing_target(row)) {
             if self.local_chat(&row.chat_id).is_ok() {
-                self.prune_missing(&row.chat_id);
+                pruned |= self.prune_missing(&row.chat_id);
             }
         }
-        self.workspace.all_chat_diff_targets().unwrap_or_default()
+        if pruned {
+            self.workspace.all_chat_diff_targets().unwrap_or_default()
+        } else {
+            rows
+        }
+    }
+
+    /// One chat's stored row, with its missing paths pruned (`None` when it
+    /// never bound a target). Reads and locks for that chat only.
+    pub fn row(&self, chat_id: &str) -> Option<ChatDiffTargetsRow> {
+        let row = self.workspace.chat_diff_targets(chat_id).ok().flatten()?;
+        if has_missing_target(&row)
+            && self.local_chat(chat_id).is_ok()
+            && self.prune_missing(chat_id)
+        {
+            return self.workspace.chat_diff_targets(chat_id).ok().flatten();
+        }
+        Some(row)
     }
 
     /// The chat's stored targets (empty when it never bound one).
@@ -411,8 +444,11 @@ impl DiffTargets {
         self.changes.send_modify(|count| *count += 1);
     }
 
-    fn prune_missing(&self, chat_id: &str) {
+    /// Drop the chat's targets whose path is gone. Returns whether it wrote.
+    fn prune_missing(&self, chat_id: &str) -> bool {
         let mut removed = Vec::new();
+        #[cfg(debug_assertions)]
+        self.prune_locks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let result = self.workspace.update_chat_diff_targets(chat_id, |row| {
             prune_missing_targets(row, &mut removed);
         });
@@ -422,9 +458,13 @@ impl DiffTargets {
                     tracing::info!(chat_id, path, "removed missing chat diff target");
                 }
                 self.bump();
+                true
             }
-            Ok(false) => {}
-            Err(error) => tracing::warn!(chat_id, %error, "failed to prune chat diff targets"),
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(chat_id, %error, "failed to prune chat diff targets");
+                false
+            }
         }
     }
 
@@ -443,9 +483,18 @@ impl DiffTargets {
     }
 }
 
+fn path_is_missing(path: &str) -> bool {
+    matches!(std::fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Whether any stored target path is gone (checked without the registry lock).
+fn has_missing_target(row: &ChatDiffTargetsRow) -> bool {
+    row.targets.iter().any(|target| path_is_missing(&target.path))
+}
+
 fn prune_missing_targets(row: &mut ChatDiffTargetsRow, removed: &mut Vec<String>) {
     row.targets.retain(|target| {
-        let missing = matches!(std::fs::metadata(&target.path), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+        let missing = path_is_missing(&target.path);
         if missing {
             removed.push(target.path.clone());
         }

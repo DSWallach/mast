@@ -467,6 +467,7 @@ impl ApprovedBuildHost for ApprovedHost<'_> {
             personal_assistant: false,
             manager_scope: None,
             role_scope: None,
+            standing_role: self.service.workspace.standing_role_of_chat(&owner),
             chat_title: chat.title.clone().unwrap_or_default(),
             chat_has_parent: chat.parent_chat_id.is_some(),
             publish_receipt: std::cell::Cell::new(None),

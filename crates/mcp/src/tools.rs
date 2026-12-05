@@ -2464,94 +2464,35 @@ impl Tools {
         };
         // Admin chats reach their whole Space for everything but interrupt/respond.
         let admin_ok = reach != Reach::Child;
-        let all = self.mast.chats().await?;
-        // The personal assistant reaches every chat of every Space (itself
-        // only where the reach allows it).
-        if origin.personal_assistant {
-            let chats: Vec<Chat> = all
+        let scope = self.reach_scope(origin, reach).await;
+        // An exact id is the first rule of `resolve_chat_in`, so when the key
+        // names a reachable chat the key's row and the caller's own (for its
+        // parent) settle it without reading every chat.
+        let ids: &[&str] = if key == origin.chat_id { &[key] } else { &[key, origin.chat_id.as_str()] };
+        if let Ok(rows) = self.mast.chats_by_ids(ids).await
+            && let Some(chat) = scope
+                .filter(origin, reach, allow_self, admin_ok, rows)
                 .into_iter()
-                .filter(|c| allow_self || c.id != origin.chat_id)
-                .collect();
+                .find(|c| c.id == key)
+        {
+            return Ok(chat);
+        }
+        let all = self.mast.chats().await?;
+        let chats = scope.filter(origin, reach, allow_self, admin_ok, all);
+        if matches!(scope, ReachScope::Everything) {
             return resolve_chat_in(&chats, key);
         }
-        // A project manager reaches the chats of its own project (and itself
-        // where the reach allows it), never a child or project route that
-        // points elsewhere. Archived ones only where that is the point
-        // (reading, listing, archiving and un-archiving). To message and read
-        // only, it also reaches the live Managers of the projects enclosing
-        // its own and its parent chat (never to archive, interrupt or
-        // respond), so manager-to-manager contact goes up the outline.
-        if origin.manager_scope_item_id.is_some() {
-            let up = matches!(reach, Reach::MessageScope | Reach::ReadScope);
-            let (managed, enclosing) = self.manager_reach(origin, up).await;
-            let archived_ok = matches!(reach, Reach::ReadScope | Reach::SelfOrChild | Reach::ArchiveScope);
-            let chats: Vec<Chat> = all
-                .into_iter()
-                .filter(|c| {
-                    (allow_self && c.id == origin.chat_id)
-                        || (managed.contains(&c.id) && (archived_ok || !c.archived))
-                        || (up
-                            && !c.archived
-                            && c.id != origin.chat_id
-                            && c.space_id.as_deref() == Some(origin.space_id.as_str())
-                            && enclosing.contains(&c.id))
-                })
-                .collect();
-            return resolve_chat_in(&chats, key).map_err(|_| {
-                if up {
+        resolve_chat_in(&chats, key).map_err(|_| {
+            if let ReachScope::Manager { up, .. } = scope {
+                return if up {
                     anyhow::anyhow!(
                         "no chat matches {key:?}: a project manager reaches only the chats of its own project, \
                          the Managers of the projects that enclose it, and its parent"
                     )
                 } else {
                     anyhow::anyhow!("no chat matches {key:?}: a project manager reaches only the chats of its own project")
-                }
-            });
-        }
-        let parent = (reach == Reach::MessageScope)
-            .then(|| {
-                all.iter()
-                    .find(|c| c.id == origin.chat_id)
-                    .and_then(|c| c.parent_chat_id.clone())
-            })
-            .flatten();
-        let mut handoff_sources: Vec<String> = Vec::new();
-        let project_chats: Vec<String> = if matches!(reach, Reach::CommunicationScope | Reach::MessageScope | Reach::ReadScope) {
-            self.project_scope()
-                .await
-                .and_then(|v| {
-                    handoff_sources = serde_json::from_value(v["handoffSourceChatIds"].clone()).unwrap_or_default();
-                    serde_json::from_value(v["chatIds"].clone()).ok()
-                })
-                .unwrap_or_default()
-        } else if reach == Reach::ArchiveScope {
-            self.archive_info(&[])
-                .await
-                .map(|info| info.into_keys().collect())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let chats: Vec<Chat> = all
-            .into_iter()
-            .filter(|c| {
-                if matches!(reach, Reach::CommunicationScope | Reach::MessageScope)
-                    && c.id == origin.chat_id
-                {
-                    return false;
-                }
-                reachable(origin, c, allow_self, admin_ok)
-                    || (reach == Reach::ArchiveScope && admin_reaches(origin, c))
-                    || (!c.archived
-                        && c.space_id.as_deref() == Some(origin.space_id.as_str())
-                        && parent.as_deref() == Some(c.id.as_str()))
-                    || (!c.archived && project_chats.contains(&c.id))
-                    || (reach == Reach::ReadScope
-                        && c.space_id.as_deref() == Some(origin.space_id.as_str())
-                        && handoff_sources.contains(&c.id))
-            })
-            .collect();
-        resolve_chat_in(&chats, key).map_err(|_| {
+                };
+            }
             if matches!(reach, Reach::CommunicationScope | Reach::MessageScope | Reach::ReadScope) {
                 let extra = match reach { Reach::MessageScope => ", and your parent", Reach::ReadScope => ", and your own chat", _ => "" };
                 return anyhow::anyhow!(
@@ -2573,6 +2514,37 @@ impl Tools {
                 }
             )
         })
+    }
+
+    /// What `reach_chat` needs from the engine besides the chat rows, read
+    /// once per call.
+    async fn reach_scope(&self, origin: &AgentOrigin, reach: Reach) -> ReachScope {
+        if origin.personal_assistant {
+            return ReachScope::Everything;
+        }
+        if origin.manager_scope_item_id.is_some() {
+            let up = matches!(reach, Reach::MessageScope | Reach::ReadScope);
+            let (managed, enclosing) = self.manager_reach(origin, up).await;
+            return ReachScope::Manager { up, managed, enclosing };
+        }
+        let mut handoff_sources: Vec<String> = Vec::new();
+        let project_chats: Vec<String> = if matches!(reach, Reach::CommunicationScope | Reach::MessageScope | Reach::ReadScope) {
+            self.project_scope()
+                .await
+                .and_then(|v| {
+                    handoff_sources = serde_json::from_value(v["handoffSourceChatIds"].clone()).unwrap_or_default();
+                    serde_json::from_value(v["chatIds"].clone()).ok()
+                })
+                .unwrap_or_default()
+        } else if reach == Reach::ArchiveScope {
+            self.archive_info(&[])
+                .await
+                .map(|info| info.into_keys().collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        ReachScope::Agent { project_chats, handoff_sources }
     }
 
     /// The chats of the project the caller manages right now, from the
@@ -2916,6 +2888,95 @@ fn visible_tools(origin: Option<&AgentOrigin>, names: &[&'static str]) -> Value 
 
 fn is_whoami(key: &str) -> bool {
     key.trim().eq_ignore_ascii_case("whoami")
+}
+
+/// The engine-side reach of an agent chat (see `reach_chat`).
+enum ReachScope {
+    /// The personal assistant reaches every chat of every Space.
+    Everything,
+    /// A project manager: its project's chats, and (with `up`) the live
+    /// Managers of the projects enclosing its own and its parent chat.
+    Manager {
+        up: bool,
+        managed: Vec<String>,
+        enclosing: Vec<String>,
+    },
+    /// Any other agent chat.
+    Agent {
+        project_chats: Vec<String>,
+        handoff_sources: Vec<String>,
+    },
+}
+
+impl ReachScope {
+    /// The chats of `rows` this caller may target with `reach`. Each row is
+    /// judged on its own, except the caller's parent, which comes from the
+    /// caller's own row (so a narrowed `rows` must include it).
+    fn filter(
+        &self,
+        origin: &AgentOrigin,
+        reach: Reach,
+        allow_self: bool,
+        admin_ok: bool,
+        rows: Vec<Chat>,
+    ) -> Vec<Chat> {
+        match self {
+            // Itself only where the reach allows it.
+            Self::Everything => rows
+                .into_iter()
+                .filter(|c| allow_self || c.id != origin.chat_id)
+                .collect(),
+            // A project manager reaches the chats of its own project (and
+            // itself where the reach allows it), never a child or project
+            // route that points elsewhere. Archived ones only where that is
+            // the point (reading, listing, archiving and un-archiving). To
+            // message and read only, it also reaches the live Managers of the
+            // projects enclosing its own and its parent chat (never to
+            // archive, interrupt or respond), so manager-to-manager contact
+            // goes up the outline.
+            Self::Manager { up, managed, enclosing } => {
+                let archived_ok = matches!(reach, Reach::ReadScope | Reach::SelfOrChild | Reach::ArchiveScope);
+                rows.into_iter()
+                    .filter(|c| {
+                        (allow_self && c.id == origin.chat_id)
+                            || (managed.contains(&c.id) && (archived_ok || !c.archived))
+                            || (*up
+                                && !c.archived
+                                && c.id != origin.chat_id
+                                && c.space_id.as_deref() == Some(origin.space_id.as_str())
+                                && enclosing.contains(&c.id))
+                    })
+                    .collect()
+            }
+            Self::Agent { project_chats, handoff_sources } => {
+                let parent = (reach == Reach::MessageScope)
+                    .then(|| {
+                        rows.iter()
+                            .find(|c| c.id == origin.chat_id)
+                            .and_then(|c| c.parent_chat_id.clone())
+                    })
+                    .flatten();
+                rows.into_iter()
+                    .filter(|c| {
+                        if matches!(reach, Reach::CommunicationScope | Reach::MessageScope)
+                            && c.id == origin.chat_id
+                        {
+                            return false;
+                        }
+                        reachable(origin, c, allow_self, admin_ok)
+                            || (reach == Reach::ArchiveScope && admin_reaches(origin, c))
+                            || (!c.archived
+                                && c.space_id.as_deref() == Some(origin.space_id.as_str())
+                                && parent.as_deref() == Some(c.id.as_str()))
+                            || (!c.archived && project_chats.contains(&c.id))
+                            || (reach == Reach::ReadScope
+                                && c.space_id.as_deref() == Some(origin.space_id.as_str())
+                                && handoff_sources.contains(&c.id))
+                    })
+                    .collect()
+            }
+        }
+    }
 }
 
 fn reachable(origin: &AgentOrigin, chat: &Chat, allow_self: bool, admin_ok: bool) -> bool {

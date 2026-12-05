@@ -436,7 +436,13 @@ fn chat_role_flags_match_the_per_chat_reads() {
 
     let check = |doc: &RegistryDoc| {
         let flags = doc.chat_role_flags();
+        let holders = doc.standing_roles_by_holder();
+        assert_eq!(
+            holders.len(),
+            ids.iter().filter(|id| doc.standing_role_of_chat(id).is_some()).count()
+        );
         for id in ids {
+            assert_eq!(holders.get(id).cloned(), doc.standing_role_of_chat(id), "{id}");
             assert_eq!(flags.held.get(id).copied(), doc.standing_role_of_chat(id).map(|role| role.role), "{id}");
             assert_eq!(
                 flags.space_managers.contains(id),
