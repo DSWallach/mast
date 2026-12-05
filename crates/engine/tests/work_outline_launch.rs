@@ -8282,6 +8282,8 @@ async fn blocked_fresh_and_replayed_reviews_report_to_the_parent_without_a_land_
     let fresh_sha = "abcdef3";
     report_completion(&rig, &worker, started_sha).await;
     // An archived reviewer is not reused: the next commit launches a new one.
+    // Its first turn ends first, so nothing running revives it after the archive.
+    wait_for_first_role_turn(&rig, &reviewer_of(&item, started_sha)).await;
     rig.core.workspace.set_chat_archived(&reviewer_of(&item, started_sha), true).unwrap();
     rig.core.test_inject_work_item_launch_fault(LaunchStep::Assigned);
     report_completion(&rig, &worker, claimed_sha).await;
@@ -8405,6 +8407,8 @@ async fn a_claimed_review_with_no_chat_starts_over_on_retry() {
     );
     assert_eq!(dispatch_state(&rig, &item, "abcdef1"), DispatchState::Started { chat_id: reviewer.clone() });
     // An archived reviewer is not reused: the next commit claims a new one.
+    // Its first turn ends first, so nothing running revives it after the archive.
+    wait_for_first_role_turn(&rig, &reviewer).await;
     rig.core.workspace.set_chat_archived(&reviewer, true).unwrap();
 
     // A claim with no chat meets a blocker that appeared since: it is recorded
