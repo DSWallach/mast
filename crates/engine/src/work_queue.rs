@@ -747,6 +747,7 @@ impl WorkQueueDispatcher {
             launch: None,
             reviewer: None,
             pointers: Default::default(),
+            round_started_at: None,
             state: DispatchState::Claimed,
             updated_at: now_ms(),
         }
@@ -1058,6 +1059,7 @@ mod tests {
             launch: None,
             reviewer: None,
             pointers: Default::default(),
+            round_started_at: None,
             state: DispatchState::Claimed,
             updated_at: 0,
         }

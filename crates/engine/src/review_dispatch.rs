@@ -631,6 +631,9 @@ impl ReviewDispatcher {
                         launch: None,
                         reviewer: previous.reviewer.clone(),
                         pointers: earlier.as_ref().map_or_else(|| completion.pointers(), |e| e.pointers.clone()),
+                        // Ordered after every earlier round of this reviewer,
+                        // which all share its chat's creation time.
+                        round_started_at: Some(self.next_round_start(&records, &chat_id)),
                         // Started only once the round is queued.
                         state: DispatchState::Sending { chat_id: chat_id.clone() },
                         updated_at: now_ms(),
@@ -690,6 +693,7 @@ impl ReviewDispatcher {
                         launch: launch.clone().or_else(|| earlier.and_then(|record| record.launch.clone())),
                         reviewer: reviewer.or_else(|| earlier.and_then(|record| record.reviewer.clone())),
                         pointers: pointers.clone(),
+                        round_started_at: None,
                         state: match blocked {
                             Some((reason, owner)) => DispatchState::Blocked { reason, owner },
                             None => DispatchState::Claimed,
@@ -975,6 +979,7 @@ impl ReviewDispatcher {
                         fallback_reason: None,
                     }),
                     pointers: Default::default(),
+                    round_started_at: None,
                     state: DispatchState::Claimed,
                     updated_at: now_ms(),
                 };
@@ -1026,6 +1031,21 @@ impl ReviewDispatcher {
         self.workspace.chat(chat_id).ok().flatten().is_some_and(|chat| {
             !chat.archived && !chat.is_standing_role_predecessor() && chat.device_id == here
         })
+    }
+
+    /// When a new round for reviewer `chat_id` starts: now, but always after
+    /// the chat's creation (its first round) and every round recorded for it,
+    /// so rounds sent within one millisecond still order.
+    fn next_round_start(&self, records: &BTreeMap<String, DispatchRecord>, chat_id: &str) -> i64 {
+        let created = self.workspace.chat(chat_id).ok().flatten().map(|chat| chat.created_at.timestamp_millis());
+        let latest = records
+            .values()
+            .filter(|record| matches!(&record.state,
+                DispatchState::Started { chat_id: id } | DispatchState::Sending { chat_id: id } if id == chat_id))
+            .filter_map(|record| record.round_started_at)
+            .chain(created)
+            .max();
+        latest.map_or_else(now_ms, |latest| now_ms().max(latest + 1))
     }
 
     /// The reviewer of an earlier commit of `item` that can take `sha` too:

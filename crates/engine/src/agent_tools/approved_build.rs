@@ -140,8 +140,9 @@ impl AgentToolsService {
         if candidates.is_empty() {
             return refuse("not the reviewer", "no review Mast started for this item has you as its reviewer");
         }
-        // The reviewer chat's creation time is the dispatch's real start: it never changes.
-        let Some(started_at) = self.workspace.chat(&caller).ok().flatten().map(|chat| chat.created_at.timestamp_millis())
+        // The reviewer chat's creation time is its first round's real start: it never changes.
+        // A later round sent to the same chat records its own start (C43).
+        let Some(created_at) = self.workspace.chat(&caller).ok().flatten().map(|chat| chat.created_at.timestamp_millis())
         else {
             return refuse("not the reviewer", "this chat no longer exists");
         };
@@ -175,7 +176,7 @@ impl AgentToolsService {
                 repo_dir,
                 reviewer_chat: caller.clone(),
                 dispatch_op_id: record.operation_id.clone(),
-                dispatch_started_at: started_at,
+                dispatch_started_at: record.round_started_at.unwrap_or(created_at),
                 owner_chat: record.manager_chat_id.clone(),
                 // The implementer's branch: the commit reviewed was its head (R7).
                 branch: self

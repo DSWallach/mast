@@ -14553,6 +14553,7 @@ async fn approved_rig(with_queue: bool) -> ApprovedRig {
         launch: None,
         reviewer: None,
         pointers: Default::default(),
+        round_started_at: None,
         state: mast_proto::DispatchState::Started { chat_id: REVIEWER.into() },
         updated_at: 1,
     });
@@ -14623,6 +14624,51 @@ async fn the_verdict_tool_binds_to_the_reviewer_and_the_control_tool_to_the_mana
     assert_eq!(other_commit["reason"], "not the reviewer", "{other_commit}");
     let nowhere = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": "1".repeat(40), "approved": true})).await.unwrap();
     assert_eq!(nowhere["reason"], "unresolvable commit", "{nowhere}");
+}
+
+// C43: one reviewer chat reviews two commits in turn. Both rounds share the
+// chat's creation time, so the newer round's own start orders it: approving
+// the older commit after the newer one cannot supersede the newer build, even
+// when the older dispatch's id sorts after the newer one's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reused_reviewers_newer_approval_is_not_superseded_by_its_older_one() {
+    let a = approved_rig(true).await;
+    git(Path::new(&a._repo), &["commit", "-q", "--allow-empty", "-m", "second"]);
+    let newer = git(Path::new(&a._repo), &["rev-parse", "HEAD"]);
+    let created = a.rig.core.workspace.chat(REVIEWER).unwrap().unwrap().created_at.timestamp_millis();
+    a.rig.core.review_dispatch.test_put_record(mast_proto::DispatchRecord {
+        kind: mast_proto::DispatchKind::Review,
+        work_item_id: a.item.clone(),
+        commit_sha: newer.clone(),
+        // Sorts before the older round's "review-op-1".
+        operation_id: "review-op-0".into(),
+        worker_chat_id: "ab-worker".into(),
+        manager_chat_id: CHAT.into(),
+        evidence: String::new(),
+        queue_key: None,
+        attempt: 0,
+        boot_id: String::new(),
+        start_path: false,
+        launch: None,
+        reviewer: None,
+        pointers: Default::default(),
+        round_started_at: Some(created + 1_000),
+        state: mast_proto::DispatchState::Started { chat_id: REVIEWER.into() },
+        updated_at: 2,
+    });
+    let freeze = json!({"action": "freeze", "item": a.item, "suiteId": "full", "argv": ["cargo", "test"], "idempotencyKey": "freeze-order"});
+    let frozen = tool(&a.rig, &a.manager, "approved_build_control", freeze).await.unwrap();
+    assert_eq!(frozen["frozen"], true, "{frozen}");
+
+    let second = tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": newer, "approved": true})).await.unwrap();
+    assert_eq!(second["outcome"], "recorded", "{second}");
+    // The older approval arrives last; whatever it reports, it must not win.
+    tool(&a.rig, &a.reviewer, "approved_build_verdict", json!({"sha": a.sha, "approved": true})).await.unwrap();
+
+    let rows = a.jobs.approved_builds_for_item(&a.item).unwrap();
+    let state = |sha: &str| rows.iter().find(|row| row.sha == sha).map(|row| row.state.as_str()).unwrap();
+    assert_eq!(state(&a.sha), "superseded", "the older commit's approval is superseded: {rows:?}");
+    assert_ne!(state(&newer), "superseded", "the newer commit's approval stands: {rows:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

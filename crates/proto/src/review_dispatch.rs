@@ -215,6 +215,11 @@ pub struct DispatchRecord {
     /// A review: the file pointers of the first report of the commit.
     #[serde(default, skip_serializing_if = "CompletionPointers::is_empty")]
     pub pointers: CompletionPointers,
+    /// A review round sent to an existing reviewer: when the round started,
+    /// later than every earlier round of that chat. A fresh reviewer's round
+    /// starts when its chat is created, so it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_started_at: Option<i64>,
     pub state: DispatchState,
     pub updated_at: i64,
 }
