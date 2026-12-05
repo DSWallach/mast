@@ -9048,7 +9048,9 @@ async fn a_prompt_steered_into_a_parked_run_is_numbered_before_the_agent_can_act
 
     // Turn one changes nothing, then parks.
     rig.core.doc_host.queue_command(CHAT, run_command("turn one", &rig.space_path)).unwrap();
-    wait_for(|| rig.harness.spawns.lock().unwrap().len() == 1 && status_is(mast_proto::SessionStatus::Working), "turn one").await;
+    // The run's feed too: Working can be published before the harness stores it.
+    wait_for(|| rig.harness.spawns.lock().unwrap().len() == 1 && status_is(mast_proto::SessionStatus::Working)
+        && warm.feed.lock().unwrap().is_some(), "turn one").await;
     feed_done();
     wait_for(|| status_is(mast_proto::SessionStatus::Idle), "the park").await;
     // The agent's first state-changing call completes the instant the harness is
@@ -9145,7 +9147,9 @@ async fn delayed_old_session_closure_cannot_settle_a_newly_dispatched_reminder()
     tracker.set_test_hook(Some(Arc::new(move |event, chat| {
         if event == "close" && chat == CHAT {
             hook_entered.store(true, Ordering::SeqCst);
-            resume_rx.lock().unwrap().recv().unwrap();
+            // A failed assertion drops the sender: let the closure go on, so
+            // the test reports that failure instead of aborting the binary.
+            let _ = resume_rx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
         } else if event == "closed" && chat == CHAT {
             hook_completed.store(true, Ordering::SeqCst);
         }
@@ -9156,7 +9160,9 @@ async fn delayed_old_session_closure_cannot_settle_a_newly_dispatched_reminder()
     let id = tracker.reserve_reminder(CHAT);
     rig.core.doc_host.queue_message_with_id(CHAT, &id, "reminder", Vec::new(), true).await.unwrap();
     wait_for(|| tracker.delivered_reminder(CHAT).as_deref() == Some(id.as_str()), "new run to confirm reminder").await;
-    assert_eq!(rig.harness.spawns.lock().unwrap().len(), 2);
+    // The run confirms the reminder when it registers, before the harness
+    // records its spawn.
+    wait_for(|| rig.harness.spawns.lock().unwrap().len() == 2, "the new run's spawn").await;
     resume_tx.send(()).unwrap();
     wait_for(|| completed.load(Ordering::SeqCst), "old closure report to finish").await;
     tracker.set_test_hook(None);
@@ -11567,6 +11573,17 @@ fn wake_count(rig: &Rig, chat: &str, id: &str) -> usize {
         + doc.read_entries().unwrap().iter().filter(|entry| entry.id == id).count()
 }
 
+/// The wake's text once it is readable. A drain takes the row out of the
+/// queue before the dispatch writes it as an entry, so for a moment after
+/// `wake_count` saw it the wake is in neither place.
+async fn wake_text(rig: &Rig, chat: &str, id: &str) -> String {
+    // Keep the text from the read that saw it: a later read can fall in the
+    // gap again.
+    let mut text = None;
+    wait_for(|| { text = wake_text_of(rig, chat, id); text.is_some() }, "the wake to be readable").await;
+    text.unwrap()
+}
+
 fn wake_text_of(rig: &Rig, chat: &str, id: &str) -> Option<String> {
     let doc = rig.core.doc_host.open(chat).unwrap();
     let doc = doc.doc();
@@ -11654,6 +11671,10 @@ async fn a_finished_watched_job_wakes_the_chat_and_clears_its_waiting_state() {
     rig.core.workspace.create_chat(chat, Some(SPACE), Some(&rig.core.device_id), None, None).unwrap();
     let lease = rig.core.sessions.agent_tokens().mint(chat, "job-wake", SPACE, &rig.core.device_id);
     let name = format!("jobwake-{}", unique_key("n"));
+    // A claim marks the job as registered and running: with no trace at all a
+    // local job counts as lost after a few probes, which a loaded host can
+    // reach before this test writes the receipt.
+    std::fs::write(format!("/tmp/{name}.claim"), "running\n").unwrap();
     let reply = tool(
         &rig,
         lease.token(),
@@ -11672,7 +11693,9 @@ async fn a_finished_watched_job_wakes_the_chat_and_clears_its_waiting_state() {
     std::fs::write(format!("/tmp/{name}.done"), "name=x\nexit=0\n").unwrap();
     wait_for(|| wake_count(&rig, chat, &id) == 1, "the job-finish wake").await;
     wait_for(|| mast_engine::agent_tools::chat_job_waits(chat).is_empty(), "the waiting state to clear").await;
+    assert!(!wake_text(&rig, chat, &id).await.contains("is lost"), "the job finished, it was not lost");
     let _ = std::fs::remove_file(format!("/tmp/{name}.done"));
+    let _ = std::fs::remove_file(format!("/tmp/{name}.claim"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -11686,7 +11709,7 @@ async fn a_watched_job_that_was_never_registered_wakes_the_chat_as_lost() {
     let since = mast_engine::agent_tools::chat_job_waits(chat)[0].since_ms;
     let id = mast_proto::work_outline::derive_id(&format!("{chat}:{name}:{since}"), "job-wake");
     wait_for(|| wake_count(&rig, chat, &id) == 1, "the lost-job wake").await;
-    assert!(wake_text_of(&rig, chat, &id).unwrap().contains("is lost"));
+    assert!(wake_text(&rig, chat, &id).await.contains("is lost"));
     wait_for(|| mast_engine::agent_tools::chat_job_waits(chat).is_empty(), "the waiting state to clear").await;
 }
 
@@ -11848,7 +11871,7 @@ async fn run_command_wakes_the_chat_once_with_the_exit_code_and_failure_summary(
     let id = wake_message_id(CHAT, &key);
     assert_eq!(wake_count(&rig, CHAT, &id), 0, "no wake while the command runs");
     wait_for(|| wake_count(&rig, CHAT, &id) == 1, "the exit wake").await;
-    let text = wake_text_of(&rig, CHAT, &id).unwrap();
+    let text = wake_text(&rig, CHAT, &id).await;
     assert!(text.contains("exit code 3") && text.contains("engine::broken"), "{text}");
     let status = tool(&rig, lease.token(), "command_status", json!({ "idempotencyKey": key })).await.unwrap();
     assert_eq!((status["state"].as_str(), status["exitCode"].as_i64()), (Some("exited"), Some(3)));
@@ -11959,10 +11982,11 @@ async fn a_remote_job_wait_that_times_out_wakes_the_chat_with_what_the_exit_code
     let key = unique_key("remote-wait");
     let command = "scripts/remote-cargo.sh wait david@100.76.3.65 mast-job 1";
     let started = tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": key, "command": command })).await.unwrap();
-    assert_eq!(started["state"], "running");
+    // The stand-in exits at once, so under load it can be done before the call returns.
+    assert!(matches!(started["state"].as_str(), Some("running" | "exited")), "{started}");
     let id = wake_message_id(CHAT, &key);
     wait_for(|| wake_count(&rig, CHAT, &id) == 1, "the exit wake").await;
-    let text = wake_text_of(&rig, CHAT, &id).unwrap();
+    let text = wake_text(&rig, CHAT, &id).await;
     assert!(text.contains("exit code 124") && text.contains("Note: the wait timed out and the remote job is still running"), "{text}");
     let status = tool(&rig, lease.token(), "command_status", json!({ "idempotencyKey": key })).await.unwrap();
     assert!(status["note"].as_str().unwrap().contains("still running"), "{status}");
@@ -12017,7 +12041,7 @@ async fn a_run_left_by_a_dead_engine_is_interrupted_with_exactly_one_wake() {
     let id = wake_message_id(CHAT, &key);
     service(&rig).recover_command_runs();
     wait_for(|| wake_count(&rig, CHAT, &id) == 1, "the interrupted wake").await;
-    assert!(wake_text_of(&rig, CHAT, &id).unwrap().contains("interrupted"));
+    assert!(wake_text(&rig, CHAT, &id).await.contains("interrupted"));
     // A second restart finds the marker and wakes nobody again.
     service(&rig).recover_command_runs();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -12054,7 +12078,7 @@ async fn a_run_that_exited_while_no_engine_watched_wakes_with_its_result_once() 
     let id = wake_message_id(CHAT, &key);
     service.recover_command_runs();
     wait_for(|| wake_count(&rig, CHAT, &id) == 1, "the wake for the unobserved exit").await;
-    assert!(wake_text_of(&rig, CHAT, &id).unwrap().contains("succeeded"));
+    assert!(wake_text(&rig, CHAT, &id).await.contains("succeeded"));
     wait_for(|| dir.join(format!("{run_id}.woken")).exists(), "the delivered marker").await;
     service.recover_command_runs();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -12109,7 +12133,7 @@ async fn an_interrupted_marker_beats_a_late_exit_file_on_retry() {
     let id = wake_message_id(CHAT, &key);
     service.recover_command_runs();
     wait_for(|| wake_count(&rig, CHAT, &id) == 1, "the retried wake").await;
-    assert!(wake_text_of(&rig, CHAT, &id).unwrap().contains("interrupted"));
+    assert!(wake_text(&rig, CHAT, &id).await.contains("interrupted"));
 }
 
 fn recovery_service(rig: &Rig) -> mast_engine::agent_tools::AgentToolsService {
@@ -12146,11 +12170,16 @@ async fn a_chat_may_have_only_a_few_commands_running_but_can_still_attach_to_the
     configure_command_chat(&rig, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));
     let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-limit", SPACE, &rig.core.device_id);
     let keys: Vec<String> = (0..4).map(|i| unique_key(&format!("limit-{i}"))).collect();
-    for key in &keys {
-        tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": key, "command": "sleep 2" })).await.unwrap();
+    // Each command runs until the test removes its gate: a fixed sleep can end
+    // before the fifth start on a loaded host.
+    let gate = |i: usize| std::path::Path::new(&rig.space_path).join(format!("limit-gate-{i}"));
+    for (i, key) in keys.iter().enumerate() {
+        std::fs::write(gate(i), "").unwrap();
+        let command = format!("while [ -e '{}' ]; do sleep 0.05; done", gate(i).display());
+        tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": key, "command": command })).await.unwrap();
     }
     let extra = unique_key("limit-extra");
-    let refused = tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": extra, "command": "sleep 2" })).await.unwrap_err();
+    let refused = tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": extra, "command": "true" })).await.unwrap_err();
     assert!(refused.contains("already has 4 commands running") && refused.contains("limit is 4"), "{refused}");
     // Runs in another runs directory are not counted against this one.
     configure_command_chat(&elsewhere, CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));
@@ -12160,16 +12189,30 @@ async fn a_chat_may_have_only_a_few_commands_running_but_can_still_attach_to_the
     let unknown = tool(&rig, lease.token(), "command_status", json!({ "idempotencyKey": extra })).await.unwrap_err();
     assert!(unknown.contains("no run was started"), "{unknown}");
     // A repeat of a running command attaches to it instead of counting again.
-    let again = tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": keys[0], "command": "sleep 2" })).await.unwrap();
+    let again = tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": keys[0], "command": format!("while [ -e '{}' ]; do sleep 0.05; done", gate(0).display()) })).await.unwrap();
     assert_eq!(again["state"], "running");
     // Another chat is not held back by this one's runs.
     configure_command_chat(&rig, OTHER_CHAT, command_config(true, false, SandboxLevel::WorkspaceWrite));
     let other = rig.core.sessions.agent_tokens().mint(OTHER_CHAT, "run-limit-other", SPACE, &rig.core.device_id);
     tool(&rig, other.token(), "run_command", json!({ "idempotencyKey": unique_key("limit-other"), "command": "true" })).await.unwrap();
     // Once one finishes there is room again.
+    std::fs::remove_file(gate(0)).unwrap();
     let first = wake_message_id(CHAT, &keys[0]);
     wait_for(|| wake_count(&rig, CHAT, &first) == 1, "a command to finish").await;
-    tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": extra, "command": "true" })).await.unwrap();
+    // The wake is written before the finished run leaves the live set, so the
+    // slot frees just after it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match tool(&rig, lease.token(), "run_command", json!({ "idempotencyKey": extra, "command": "true" })).await {
+            Ok(_) => break,
+            Err(error) if error.contains("commands running or finishing") && tokio::time::Instant::now() < deadline =>
+                tokio::time::sleep(Duration::from_millis(20)).await,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    for i in 1..keys.len() {
+        std::fs::remove_file(gate(i)).unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -12189,7 +12232,7 @@ async fn a_wake_follows_the_manager_hand_off_chain_to_the_successor_once() {
     rig.core.workspace.import_chat_row(&row).unwrap();
     let id = wake_message_id(CHAT, &key);
     wait_for(|| wake_count(&rig, successor, &id) == 1, "the wake at the successor").await;
-    let text = wake_text_of(&rig, successor, &id).unwrap();
+    let text = wake_text(&rig, successor, &id).await;
     assert!(text.contains("handed to you") && text.contains("built"), "{text}");
     assert_eq!(wake_count(&rig, CHAT, &id), 0, "the archived predecessor gets nothing");
     // A restart finds the wake delivered and sends nothing more.
@@ -12216,7 +12259,7 @@ async fn a_wake_follows_a_recorded_coordinator_hand_off_to_the_successor_once() 
     assert!(rig.core.workspace.chat(CHAT).unwrap().unwrap().standing_role_successor.is_none());
     let id = wake_message_id(CHAT, &key);
     wait_for(|| wake_count(&rig, successor, &id) == 1, "the wake at the successor").await;
-    let text = wake_text_of(&rig, successor, &id).unwrap();
+    let text = wake_text(&rig, successor, &id).await;
     assert!(text.contains("handed its work to you") && text.contains("built"), "{text}");
     assert_eq!(wake_count(&rig, CHAT, &id), 0, "the archived predecessor gets nothing");
     wait_for(|| runs_dir_of(&rig).join(format!("{}.woken", run_id_of(CHAT, &key))).exists(), "the delivered marker").await;
@@ -12318,7 +12361,7 @@ async fn a_sigpipe_exit_left_by_a_dead_engine_is_reported_as_interrupted_not_as_
     let id = wake_message_id(CHAT, &key);
     recovery_service(&rig).recover_command_runs();
     wait_for(|| wake_count(&rig, CHAT, &id) == 1, "the interrupted wake").await;
-    let text = wake_text_of(&rig, CHAT, &id).unwrap();
+    let text = wake_text(&rig, CHAT, &id).await;
     assert!(text.contains("interrupted") && !text.contains("failed with exit code"), "{text}");
     let lease = rig.core.sessions.agent_tokens().mint(CHAT, "run-sigpipe", SPACE, &rig.core.device_id);
     let status = tool(&rig, lease.token(), "command_status", json!({ "idempotencyKey": key })).await.unwrap();
@@ -12376,7 +12419,7 @@ async fn recovery_stops_the_command_an_engine_left_running_and_only_that_command
     assert!(bystander.try_wait().unwrap().is_none(), "an unrelated process was stopped");
     bystander.kill().unwrap();
     bystander.wait().unwrap();
-    assert!(wake_text_of(&rig, CHAT, &id).unwrap().contains("interrupted"));
+    assert!(wake_text(&rig, CHAT, &id).await.contains("interrupted"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -12397,7 +12440,7 @@ async fn a_runaway_log_is_capped_and_the_wake_still_reads_the_end() {
     assert!(size("log") + size("log.old") < 40_000_000, "the oldest output was dropped");
     let log = std::fs::read_to_string(dir.join(format!("{run_id}.log"))).unwrap();
     assert!(log.ends_with("done-marker\n"));
-    let text = wake_text_of(&rig, CHAT, &id).unwrap();
+    let text = wake_text(&rig, CHAT, &id).await;
     assert!(text.contains("failed with exit code 1") && text.contains("done-marker"), "{text}");
     // Tens of megabytes are not left in the temp directory.
     let _ = std::fs::remove_file(dir.join(format!("{run_id}.log")));
