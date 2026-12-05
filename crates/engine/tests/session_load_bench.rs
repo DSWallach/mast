@@ -1,4 +1,5 @@
-//! Engine CPU under many live sessions (`#[ignore]`). It builds a
+//! Engine CPU under many live sessions (`#[ignore]`; its own test target so it
+//! builds under the `installed` profile, like `swr_bench`). It builds a
 //! laptop-sized registry, either a copy of a real one
 //! (`MAST_LOAD_REGISTRY=<registry1 snapshot JSON>`) or a synthetic one. It
 //! then runs a set of chats with a streaming harness, which exercises the
@@ -9,7 +10,7 @@
 //! methods.
 //!
 //! Run (desktop):
-//! `MAST_ALLOW_SHARED_PROCESS_ENV_TESTS=1 cargo test -p mast-engine --profile installed --test engine session_load_bench -- --ignored --nocapture --exact session_load_bench::session_load_bench`
+//! `MAST_ALLOW_SHARED_PROCESS_ENV_TESTS=1 cargo test -p mast-engine --profile installed --test session_load_bench -- --ignored --nocapture`
 //!
 //! Knobs: `MAST_LOAD_LIVE` (25 chats running turns), `MAST_LOAD_WAITERS`
 //! (8 `wait_for_turn` clients), `MAST_LOAD_WATCHERS` (2 GUI-like
