@@ -50,6 +50,8 @@ static PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub static BENCH_DIAGNOSTICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[doc(hidden)]
 pub static BENCH_BROAD_TRIGGER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[doc(hidden)]
+pub static BENCH_PASS_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const KEY_PREFIX: &str = "artq:";
 /// Dedupe key of a Required Action about an options artifact's choice
 /// (`artopt:<artifactId>`); an agent raises it, a pick resolves it.
@@ -182,6 +184,7 @@ impl ArtifactQuestionSync {
                     ws.artifact_question_generation()
                 };
                 if seen != Some(generation) {
+                    if diagnose { BENCH_PASS_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
                     let started = std::time::Instant::now();
                     let kinds = if diagnose { ws.outline_kind_generations() } else { Vec::new() };
                     let changed: Vec<_> = kinds.iter().filter(|entry| !previous_kinds.contains(*entry)).map(|entry| entry.0).collect();

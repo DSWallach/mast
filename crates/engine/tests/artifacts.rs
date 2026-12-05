@@ -2474,6 +2474,31 @@ async fn publishing_and_resolving_trigger_the_background_sync_without_a_tick() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_sync_ignores_unrelated_friction_writes() {
+    use std::sync::atomic::Ordering;
+    mast_engine::artifact_questions::BENCH_DIAGNOSTICS.store(true, Ordering::Relaxed);
+    let rig = rig().await;
+    let id = publish_plan(&rig, PLAN_V1, "friction-test").await;
+    let started = std::time::Instant::now();
+    while open_texts(&rig, &id).is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = mast_engine::artifact_questions::BENCH_PASS_COUNT.load(Ordering::Relaxed);
+    let report: mast_proto::FrictionReport = serde_json::from_value(json!({
+        "id":"friction-test", "kind":"bug", "summary":"test", "whatHappened":"test",
+        "workaround":null, "suggestion":null, "approval":null, "severity":null, "links":[],
+        "provenance":{"chatId":CHAT,"harness":"mock","model":null,"spaceId":SPACE,
+          "workItemId":null,"branch":null,"createdAt":1,"source":"agent"},
+        "fingerprint":"friction-test", "occurrences":1,"lastSeen":1,"status":"open"
+    })).unwrap();
+    rig.core.workspace.record_friction(report).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(mast_engine::artifact_questions::BENCH_PASS_COUNT.load(Ordering::Relaxed), before);
+}
+
 async fn assert_request_link_targets(rig: &Rig, good: Value, bad: Value) {
     let link = json!({"label": "Reference", "target": good});
     let facts = json!([{ "label": "Status", "value": "Ready" }]);
