@@ -9,6 +9,10 @@
 - Daily Briefing: still off in this release. `briefing-v1` stays unadvertised because the UI to set a briefing up (the task editor's Briefing field, Space settings → Briefing and a trusted-hosts editor) isn't built yet. Until it is, nothing writes briefing rows, so the rail rows stay hidden. The live-edge test no longer gates it: the Cloudflare edge sync is retired in favour of peer pairing.
 - Engine: the `Briefing` RPC has an `edition` read that returns one day's edition with each task's runs (the newest 96, with the count and time range of the rest) and the dates that have an edition, each with an outcome tone.
 
+## [0.3.37]
+
+- Engine restart: a chat whose turn was interrupted by a daemon restart now resumes with its mast-agent tools. The daemon bound its IPC port only after startup recovery had already relaunched interrupted turns, so those turns (and any queued or woken turn started during startup) launched with no `--mcp-config` or MCP server. The port is now bound before startup recovery runs, and a Run that still has to start without agent tools logs a warning.
+
 ## [0.3.36]
 
 - Engine: agent tool calls no longer read the whole registry to find the calling chat's role. The role of every chat comes from one index, rebuilt only when a role changes, and each call reads it once.
