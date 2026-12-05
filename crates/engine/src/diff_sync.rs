@@ -1623,7 +1623,12 @@ impl SharedWatch {
                 Some(mode)
             }
             None => {
-                self.watcher.watch(path, mode).ok()?;
+                if self.watcher.watch(path, mode).is_err() {
+                    // A recursive walk that failed part way leaves the
+                    // subdirectories it reached registered; drop them.
+                    self.unwatch_tree(path);
+                    return None;
+                }
                 self.paths.insert(path.to_path_buf(), WatchedPath { count: 1, recursive: usize::from(recursive) });
                 Some(mode)
             }
@@ -1642,8 +1647,7 @@ impl SharedWatch {
         let held = *held;
         if held.count == 0 {
             self.paths.remove(path);
-            let _ = self.watcher.unwatch(path);
-            self.restore_nested(path);
+            self.unwatch_tree(path);
         } else if was_recursive && held.recursive == 0 && !self.rewatch(path, notify::RecursiveMode::NonRecursive) {
             warn_watch_fallback();
         }
@@ -1653,8 +1657,40 @@ impl SharedWatch {
     fn rewatch(&mut self, path: &Path, mode: notify::RecursiveMode) -> bool {
         let _ = self.watcher.unwatch(path);
         let watched = self.watcher.watch(path, mode).is_ok();
+        if !watched {
+            let _ = self.watcher.unwatch(path);
+        }
+        self.restore_coverage(path);
         self.restore_nested(path);
         watched
+    }
+
+    /// Removes the native watch on `path` and everything notify registered
+    /// under it, then gives back what other holders still need.
+    fn unwatch_tree(&mut self, path: &Path) {
+        let _ = self.watcher.unwatch(path);
+        self.restore_coverage(path);
+        self.restore_nested(path);
+    }
+
+    /// notify keys inotify watches by path, so unwatching or downgrading a
+    /// path nested under a still-held recursive ancestor (a linked worktree
+    /// at `<main>/.worktrees/<name>`) also drops the ancestor's watches for
+    /// that subtree. Put them back recursively, as the ancestor's walk did.
+    fn restore_coverage(&mut self, path: &Path) {
+        if !cfg!(target_os = "linux") || !path.is_dir() {
+            return;
+        }
+        if self.under_recursive_holder(path) && self.watcher.watch(path, notify::RecursiveMode::Recursive).is_err() {
+            warn_watch_fallback();
+        }
+    }
+
+    /// Whether a strict ancestor of `path` is held recursively.
+    fn under_recursive_holder(&self, path: &Path) -> bool {
+        self.paths
+            .iter()
+            .any(|(held, watched)| held.as_path() != path && path.starts_with(held) && watched.recursive > 0)
     }
 
     /// notify's inotify backend drops every watch under a recursive path it
@@ -1665,10 +1701,14 @@ impl SharedWatch {
         if !cfg!(target_os = "linux") {
             return;
         }
+        // A non-recursive path under a recursive holder is already back in the
+        // holder's walk; re-adding it alone would mark it non-recursive in
+        // notify, so new subdirectories under it would go unwatched.
         let mut nested: Vec<_> = self
             .paths
             .iter()
             .filter(|(path, _)| path.as_path() != parent && path.starts_with(parent))
+            .filter(|(path, held)| held.recursive > 0 || !self.under_recursive_holder(path))
             .map(|(path, held)| (path.clone(), held.mode()))
             .collect();
         nested.sort_by_key(|(path, _)| path.components().count());
@@ -4679,6 +4719,51 @@ mod shared_watcher_tests {
             "the remaining linked worktree no longer hears its HEAD");
         assert!(kicked_by(&mut sibling, || std::fs::write(common.join("refs/heads/x"), "0\n").unwrap()),
             "refs under the released root are no longer watched");
+    }
+
+    /// A linked worktree checked out inside the main worktree's root
+    /// (`<main>/.worktrees/<name>`) is watched both on its own and through
+    /// the main root's recursive walk. Releasing it, or downgrading it, must
+    /// leave the main checkout hearing edits in that subtree.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn releasing_a_linked_root_nested_in_the_main_root_keeps_main_coverage() {
+        use notify::RecursiveMode::{NonRecursive, Recursive};
+        let temp = tempfile::tempdir().unwrap();
+        let main = std::fs::canonicalize(temp.path()).unwrap().join("main");
+        let common = main.join(".git");
+        let linked = main.join(".worktrees/feature");
+        let linked_src = linked.join("src");
+        std::fs::create_dir_all(&linked_src).unwrap();
+        std::fs::create_dir_all(common.join("worktrees/feature")).unwrap();
+        let shared = shared_watch(&common).unwrap();
+        let mut main_rx = route_into(&shared, &main, &common);
+        {
+            let mut state = lock(&shared);
+            assert_eq!(state.acquire(&main, Recursive), Some(Recursive));
+            assert_eq!(state.acquire(&linked, Recursive), Some(Recursive));
+        }
+        lock(&shared).release(&linked, Recursive);
+        assert!(kicked_by(&mut main_rx, || std::fs::write(linked_src.join("a.rs"), "a\n").unwrap()),
+            "the main checkout went deaf to the released linked root's subtree");
+        // A new directory under the subtree is still picked up recursively.
+        std::fs::create_dir(linked_src.join("new")).unwrap();
+        assert!(kicked_by(&mut main_rx, || std::fs::write(linked_src.join("new/b.rs"), "b\n").unwrap()),
+            "a directory created after the release is not watched");
+
+        // Downgrading a nested path (its last recursive holder leaves, a
+        // non-recursive one stays) must not drop the main root's coverage either.
+        {
+            let mut state = lock(&shared);
+            assert_eq!(state.acquire(&linked, NonRecursive), Some(NonRecursive));
+            assert_eq!(state.acquire(&linked, Recursive), Some(Recursive));
+            state.release(&linked, Recursive);
+        }
+        assert!(kicked_by(&mut main_rx, || std::fs::write(linked_src.join("c.rs"), "c\n").unwrap()),
+            "downgrading the linked root dropped the main root's subtree watches");
+        lock(&shared).release(&linked, NonRecursive);
+        lock(&shared).release(&main, Recursive);
+        assert!(lock(&shared).paths.is_empty());
     }
 
     /// A recursive request on a path held non-recursively upgrades the native
