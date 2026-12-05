@@ -832,7 +832,7 @@ fn status_glyph_click_opens_details_and_the_row_still_opens_the_chat(
 }
 
 #[gpui::test]
-fn a_combined_role_rows_glyph_opens_the_role_chats_details_tab(cx: &mut gpui::TestAppContext) {
+fn a_combined_role_rows_glyph_opens_the_role_chats_item_tab(cx: &mut gpui::TestAppContext) {
     use mast_proto::StandingRoleKind;
     let mut snapshot = crate::work_outline::store::fixture_snapshot("s1");
     snapshot.items.iter_mut().find(|item| item.id == API).unwrap().is_project = true;
