@@ -145,6 +145,9 @@ pub struct StatusTracker {
     recheck: Mutex<Option<Duration>>,
     #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     test_hook: Mutex<Option<Arc<dyn Fn(&str, &str) -> bool + Send + Sync>>>,
+    /// Whether a test hook is installed: production never sets one, so every
+    /// hook point costs one atomic load and never takes the lock.
+    hooked: std::sync::atomic::AtomicBool,
 }
 
 impl StatusTracker {
@@ -152,7 +155,9 @@ impl StatusTracker {
     #[doc(hidden)]
     #[allow(clippy::type_complexity)] // inline type kept as is; an alias only adds churn
     pub fn set_test_hook(&self, hook: Option<Arc<dyn Fn(&str, &str) -> bool + Send + Sync>>) {
-        *self.test_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+        let mut slot = self.test_hook.lock().unwrap_or_else(|e| e.into_inner());
+        self.hooked.store(hook.is_some(), std::sync::atomic::Ordering::Release);
+        *slot = hook;
     }
 
     #[doc(hidden)]
@@ -162,6 +167,9 @@ impl StatusTracker {
     }
 
     pub(crate) fn test_hook(&self, event: &str, chat_id: &str) -> bool {
+        if !self.hooked.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
         let hook = self.test_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
         hook.is_some_and(|hook| hook(event, chat_id))
     }

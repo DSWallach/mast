@@ -722,6 +722,17 @@ impl PersonalAssistantStore {
         lock(&self.state).designates(chat_id)
     }
 
+    /// `chat_id` holds the live or parked designation, or held it and handed
+    /// it off (it is in the chain). A chat that was the Mast Manager stays
+    /// spaceless after it hands off: its late first turn must not file it
+    /// under a Personal Space.
+    pub(crate) fn designates_or_handed_off(&self, chat_id: &str) -> bool {
+        let state = lock(&self.state);
+        [&state.current, &state.parked].into_iter().flatten().any(|entry| {
+            entry.assistant.chat_id == chat_id || entry.assistant.chain.iter().any(|id| id == chat_id)
+        })
+    }
+
     pub fn get(&self) -> Option<PersonalAssistant> {
         lock(&self.state)
             .current
@@ -1089,6 +1100,10 @@ mod tests {
         store.transfer_for_hand_off(&a, "b", &[], observed.as_ref()).unwrap();
         store.transfer_for_hand_off(&a, "b", &[], observed.as_ref()).unwrap();
         assert_eq!(store.get().unwrap().chain, vec!["a".to_owned()]);
+        // The chat that handed off still counts as a Mast Manager chat for
+        // its late first turn; an unrelated chat does not.
+        assert!(store.designates_or_handed_off("a") && store.designates_or_handed_off("b"));
+        assert!(!store.designates_or_handed_off("z"));
 
         // Parked: the hand-off moves it while off, and it comes back moved.
         store.set_enabled(false).unwrap();
