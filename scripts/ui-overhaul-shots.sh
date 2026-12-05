@@ -17,7 +17,7 @@
 # --compact-width (the mockups draw Compact at 1280). Equal widths make it one job. The preview
 # height is fixed at 900 px, so Compact renders at 1280 x 900, not the mockup's 1280 x 800.
 #
-# Output: <out>/raw/<group>-<layouts>/ (each run's sheets and manifest.json, as rendered),
+# Output (--out, default ~/.cache/uio-shots/t14-dry; not /tmp, which the laptop wipes): <out>/raw/<group>-<layouts>/ (each run's sheets and manifest.json, as rendered),
 # <out>/sheets/<page>/ (copies named by page and state), <out>/index.html (self-contained,
 # with downscaled previews) and <out>/coverage.md (the table, gaps and job log).
 # A finished job's raw directory is kept, so a re-run with the same --out resumes.
@@ -149,7 +149,7 @@ fi
 
 sha=$(git rev-parse --verify "$sha_arg^{commit}")
 short=${sha:0:9}
-out=${out:-/tmp/uio-shots/t14-$short}
+out=${out:-$HOME/.cache/uio-shots/t14-dry}
 mkdir -p "$out/raw" "$out/sheets"
 log=$out/jobs.log
 
