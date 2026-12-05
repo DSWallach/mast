@@ -55,6 +55,7 @@ pub mod file_icons;
 pub mod files;
 pub mod freeze_watchdog;
 pub mod frost;
+pub mod guided_help;
 pub(crate) mod github;
 pub mod history;
 pub mod icons;

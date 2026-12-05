@@ -585,6 +585,7 @@ pub(super) fn hand_off_card(
 
     let mut body = parts::dialog_body_band(theme, "hand-off-body")
         .debug_selector(|| "hand-off-body".into())
+        .children(crate::components::explainer(&crate::guided_help::HAND_OFF, theme, cx))
         .children(directive_block);
     if !dialog.workers.is_empty() {
         let mut list = div().flex().flex_col();

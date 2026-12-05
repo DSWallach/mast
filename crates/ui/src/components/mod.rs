@@ -25,7 +25,7 @@ mod ledger_parts;
 pub use ledger_parts::*;
 pub(crate) mod dialog_parts;
 mod help_card_parts;
-pub use help_card_parts::help_card;
+pub use help_card_parts::{explainer, help_card, learn_strip};
 mod directive_parts;
 pub use directive_parts::directive_review_chip;
 mod outline_parts;

@@ -549,6 +549,7 @@ impl Render for DirectiveDiffView {
             .debug_selector(|| "directive-diff-dialog".into())
             .gap(px(10.0))
             .child(header)
+            .children(crate::components::explainer(&crate::guided_help::DIRECTIVE_DIFF, theme, cx))
             .child(
                 div()
                     .id("directive-diff-scroll")

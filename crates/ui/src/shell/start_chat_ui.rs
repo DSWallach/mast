@@ -1830,16 +1830,11 @@ pub(super) fn start_chat_card(
     };
 
     let body = parts::dialog_body_band(theme, "start-chat-body")
-        .children(crate::components::help_card(
-            "start-chat",
-            "Start a chat on this item",
-            "The agent and settings come from the item's launch defaults. The item's instructions travel with your prompt, and the chat runs where you choose below.",
-            theme,
-            cx,
-        ))
         .child(prompt)
         .child(agent)
+        .children(crate::components::explainer(&crate::guided_help::START_CHAT_AGENT, theme, cx))
         .child(place)
+        .children(crate::components::explainer(&crate::guided_help::START_CHAT_WHERE, theme, cx))
         .when_some(dialog.launch_blocker.clone(), |el, blocker| el.child(note("start-chat-blocker", blocker, theme.warning).mt(px(8.0))))
         .when_some(failure, |el, failure| el.child(failure))
         .when_some(rejected, |el, rejected| el.child(rejected));

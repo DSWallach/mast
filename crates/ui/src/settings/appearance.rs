@@ -3206,7 +3206,8 @@ impl Render for AppearancePage {
                             )
                             .child(
                                 settings_section(&theme, "Layout", "Density and guidance. The same places hold the same things in all three; what changes is size, labels and explanations.")
-                                    .child(div().flex().gap(px(10.0)).children(layout_cards)),
+                                    .child(div().flex().gap(px(10.0)).children(layout_cards))
+                                    .children(crate::components::explainer(&crate::guided_help::APPEARANCE_LAYOUT, &theme, cx).map(|explainer| div().mt(px(10.0)).child(explainer))),
                             )
                             .child(widgets::section_card(&theme).mt(px(12.0)).child(help_cards_row))
                             .child(settings_section(&theme, "Overview", "What the rail shows. Row height follows the Layout."))

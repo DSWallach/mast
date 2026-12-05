@@ -244,6 +244,8 @@ actions!(
 /// and every other route ignores it.
 pub(crate) const FOCUS_OVERVIEW_SEARCH_COMBO: &str = "mod-f";
 pub(crate) const OPEN_PR_REVIEW_CHATS_COMBO: &str = "mod-shift-p";
+#[cfg(test)]
+pub(crate) use running_ui::TOGGLE_RUNNING_CHATS_COMBO;
 /// Open the side panel's Item tab (fixed, listed in the `?` reference).
 pub(crate) const OPEN_ITEM_TAB_COMBO: &str = "mod-alt-;";
 /// Open the side panel's Team tab. ⌘T is the browser's New tab inside the side

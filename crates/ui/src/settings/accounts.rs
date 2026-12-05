@@ -1631,11 +1631,11 @@ impl Render for AccountsPage {
                 now,
             )
         });
-        // Guided only (mockup slot); T13 may revise the wording.
+        // Guided only (mockup slot).
         let help = crate::components::help_card(
             "accounts",
             "Accounts and caps",
-            "Agents run on the active account for each provider. The tiles are the usage windows that gate new work. At a provider's hard cap, agent-led work stops starting there, so the rest of the plan stays free for your own chats; Pinned freeze waits at the lower of the hard cap and the freeze cap. Set the caps under Quota caps below.",
+            crate::guided_help::ACCOUNTS_CARD,
             &theme,
             cx,
         );

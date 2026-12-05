@@ -1,0 +1,74 @@
+# Guided explainers (R24): switch to Guided, check the Layout explainer, dismiss the Scheduled
+# page's What / How / Use strip, then bring it back with "Show help cards again". Seeds engine
+# data only; the layout change and the dismissal are UI actions.
+name: guided-explainers
+world: { preset: scheduled-pins, seed: 1 }
+screenshot: every-step
+steps:
+  - click: "#scheduled-tasks-navigation"
+    caption: Open Scheduled tasks from the sidebar clock.
+  - expect:
+      visible: "#scheduled-task-table"
+      not_visible: "#learn-strip-scheduled"
+      timeout_ms: 10000
+    criterion: guided-explainers.1
+    caption: The default Minimal layout shows no What / How / Use strip.
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: -1400 }
+    caption: Scroll down past Accent, Role colours and Fonts to the Layout chooser.
+  - expect:
+      visible: "#layout-card-Guided"
+      bounds:
+        layout-card-Guided: { top_edge_within: [0, 700] }
+    caption: The Guided card is on screen before the click.
+  - click: "#layout-card-Guided"
+    caption: Pick the Guided layout.
+  - expect:
+      visible: "#explainer-appearance-layout"
+      timeout_ms: 10000
+    criterion: guided-explainers.2
+    caption: Guided explains the Layout chooser under its cards.
+  - click: "#settings-back"
+    caption: Return to the workspace.
+  - click: "#scheduled-tasks-navigation"
+    caption: Open Scheduled tasks again.
+  - expect:
+      visible: "#learn-strip-scheduled"
+      timeout_ms: 10000
+    criterion: guided-explainers.3
+    caption: Guided shows the Scheduled page's What / How / Use strip at the bottom.
+  - click: "#dismiss-learn-scheduled"
+    caption: Dismiss the strip.
+  - expect:
+      not_visible: "#learn-strip-scheduled"
+      visible: "#scheduled-task-table"
+      timeout_ms: 10000
+    criterion: guided-explainers.4
+    caption: The strip is gone; the task table stays.
+  - key: "mod-,"
+    caption: Open Settings.
+  - click: "#settings-nav-Appearance"
+    caption: Open Appearance.
+  - scroll: { at: "#appearance-page", dy: 4000 }
+    caption: Back to the top; the page keeps its scroll position between visits.
+  - scroll: { at: "#appearance-page", dy: -1900 }
+    caption: Scroll down to the Help cards row under the Layout chooser.
+  - expect:
+      visible: "#show-help-cards-again"
+      bounds:
+        show-help-cards-again: { top_edge_within: [0, 740] }
+    caption: With the strip dismissed, the Help cards row offers Show help cards again.
+  - click: "#show-help-cards-again"
+    caption: Show help cards again.
+  - click: "#settings-back"
+    caption: Return to the workspace.
+  - click: "#scheduled-tasks-navigation"
+    caption: Open Scheduled tasks again.
+  - expect:
+      visible: "#learn-strip-scheduled"
+      timeout_ms: 10000
+    criterion: guided-explainers.5
+    caption: The Scheduled strip is back.

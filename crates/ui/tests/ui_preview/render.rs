@@ -207,6 +207,8 @@ pub fn render(
                 "handoff" => mast_ui::snapshot::handoff_fixture(data_dir, cx).into(),
                 "builds" => mast_ui::snapshot::builds_fixture(data_dir, window, cx).into(),
                 "palette" => mast_ui::snapshot::palette_fixture(data_dir, window, cx).into(),
+                "running-full" => mast_ui::snapshot::running_full_fixture(data_dir, window, cx).into(),
+                "running-full-end" => mast_ui::snapshot::running_full_end_fixture(data_dir, window, cx).into(),
                 "overview" => mast_ui::snapshot::overview_fixture(cx).into(),
                 "linear" => mast_ui::snapshot::linear_overview_fixture(cx).into(),
                 "linear-settings" => mast_ui::snapshot::linear_settings_fixture(cx).into(),

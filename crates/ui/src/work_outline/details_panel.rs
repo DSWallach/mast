@@ -1237,7 +1237,7 @@ impl WorkItemDetails {
     }
 }
 
-pub(super) use sections_support::{one, section_group};
+pub(super) use sections_support::{explained_group, one, section_group};
 
 impl WorkItemDetails {
     /// Breadcrumbs (the Space root, then each ancestor as a link), the panel
@@ -1452,10 +1452,10 @@ impl Render for WorkItemDetails {
         };
         let error = self.error.clone();
         let sections = [
-            section_group("details-group-work", "Work", work, &theme),
-            section_group("details-group-models", "Models", models, &theme),
-            section_group("details-group-context", "Context", context, &theme),
-            section_group("details-group-project", "Project", project, &theme),
+            explained_group("details-group-work", "Work", &crate::guided_help::ITEM_WORK, work, &theme, cx),
+            explained_group("details-group-models", "Models", &crate::guided_help::ITEM_LAUNCH_ROLES, models, &theme, cx),
+            explained_group("details-group-context", "Context", &crate::guided_help::ITEM_CONTEXT, context, &theme, cx),
+            explained_group("details-group-project", "Project", &crate::guided_help::ITEM_PROJECT, project, &theme, cx),
         ]
         .into_iter()
         .flatten()
@@ -1480,6 +1480,7 @@ impl Render for WorkItemDetails {
                 })
                 .child(footer),
         )
+        .when(self.panel_surface, |el| el.children(crate::components::learn_strip(&crate::guided_help::ITEM_PAGE, &theme, cx)))
     }
 }
 

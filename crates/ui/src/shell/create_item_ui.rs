@@ -448,6 +448,7 @@ pub(super) fn create_item_card(
                 // Title, parent and status come first, so the keyboard path
                 // is the title, then Enter.
                 .child(title)
+                .children(crate::components::explainer(&crate::guided_help::NEW_ITEM, theme, cx))
                 .child(d::dialog_grid(vec![
                     parent_field.into_any_element(),
                     field("Placement", placement.into_any_element()).into_any_element(),

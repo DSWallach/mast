@@ -95,7 +95,7 @@ Appearance page built (ticket T3, R5) in `crates/ui/src/settings/appearance.rs`.
 
 Token usage and Accounts built (ticket T9a, R15):
 - Token usage (`settings/token_usage.rs`, `settings/token_usage/ledger.rs`): a KPI row (Total tokens, Cache read share, Output, Runs; Guided adds Failed or partial and Findings), then on Overview an activity ledger (`usage-ledger`, rows `usage-activity-<n>`: Activity, Runs, Tokens, Share in Minimal and Guided, a trend bar in Guided) beside a side column (By role, top three Efficiency findings). Compact puts the side column under the ledger. Filter rows lose their labels outside Guided. All six existing tabs stay, so every view is reachable in every layout (D-63).
-- Accounts (`settings/accounts.rs`, `settings/accounts/windows.rs`): under the subtitle, a strip of the active accounts' usage windows (`accounts-windows`): percent used, reset and the cap that applies (hard cap, or freeze cap once past it). Four tiles, six in Guided; more windows than fit end in a `+N` tile (`accounts-windows-more`). A Guided help card (`accounts`) explains the windows and caps; T13 may revise the wording. Caps, overrides and headroom stay in the Quota caps section below.
+- Accounts (`settings/accounts.rs`, `settings/accounts/windows.rs`): under the subtitle, a strip of the active accounts' usage windows (`accounts-windows`): percent used, reset and the cap that applies (hard cap, or freeze cap once past it). Four tiles, six in Guided; more windows than fit end in a `+N` tile (`accounts-windows-more`). A Guided help card (`accounts`) explains the windows and caps (text in `guided_help::ACCOUNTS_CARD`, R24). Caps, overrides and headroom stay in the Quota caps section below.
 - Shared parts: `components/table_parts.rs` (data table, header, row, cells, state dot, chip, KPI tile and row, segmented control, page top bar, pane section header). `CELL_GAP` is the cell gap and row padding, so a page can work out which columns fit.
 
 Data gaps (shown as `—` or left out, not faked): no per-group cost, output or cache figures, so no Cost column or Estimated cost KPI (the engine keeps a price list but sends the UI only its status through `GetPricingStatus`, not per-model prices, and the snapshot has no per-model split to price; engine gap) and no per-activity Agent type, Output or Trend columns; no By model or By token type breakdown; no Headroom KPI on Token usage; no Export CSV; Accounts has no "Used by N chats" count, no reservation list or Release reservation action, and no credit fallback order editor.
@@ -193,7 +193,7 @@ Radios, checkboxes and segments report their on/off state to assistive tech (`ar
 - The model source line also shows in Minimal and Compact (short form), because it is the only cue that a default was changed.
 - New item keeps Pending as the default status (the mockup shows Active).
 - The Hand off summary sits after the workers, as the ticket and mockup note say (the mockup's HTML draws it before them).
-- Hand off and New item have no explainer: those are T13's.
+- Hand off and New item have Guided explainers (R24, §Guided help); Start Chat's help card became two explainers, under the agent chip and under Where it runs.
 
 **Data gaps (shown as nothing, not faked).**
 - New item: Kind (Item / Project), Template, "Start a chat after creating" and "After selection" placement.
@@ -212,7 +212,7 @@ Built (ticket T9a) in `crates/ui/src/scheduled_tasks.rs` and `scheduled_tasks/ta
 - Opening a definition (row, New, or `show_task` from elsewhere) sends `PaneOpened`, so an expanded Compact dock collapses and the definition shows.
 - Definition pane (`scheduled-task-pane`): name, active or paused chip, run count and Close (`tasks-manage`); sections Definition (the existing editor fields, then Save, Preview, Run now, Pause or Enable, Delete), Last result (the newest results artifact's title and revision, Open run chat) and Runs (`N ok · M failed`; three rows in Compact, five otherwise, then Show all).
 - Minimal and Guided put the pane on the right at 400 px on the pane fill (`pane_bg`). Compact (D-70, `pane_dock`) makes the definition the main window with the table docked under it at 188 px (`scheduled-tasks-dock`, header `▴ Tasks ⌘J`). ⌘J expands the dock and esc closes the definition; the shell routes both to the page while it owns them (`Shell::scheduled_dock_page`).
-- Guided help card (`scheduled`) says what runs when and where results go; T13 may revise the wording.
+- Guided help card (`scheduled`) says what runs when and where results go (text in `guided_help::SCHEDULED_CARD`, R24).
 - Tests: view-model units in `scheduled_tasks/table.rs` (columns, filters, strip); gpui tests for Pause keeping edits and the unsaved-edits guard in `scheduled_tasks.rs`; ui-driver scenario `scheduled-dock` (sidebar showing, the switch clear of the pane in Minimal and Guided); preview screens `scheduled` and `scheduled-beside-sidebar` (1000 px, the width a 1280 px window leaves beside the sidebar).
 
 Data gaps: no task order field, so no reordering; no per-task account; the Agent column shows a model's id until that harness's catalog has loaded (the page loads one harness's catalog at a time); runs carry no tokens or cost, so the Runs rows show date, title and state only; the page can open a run's chat but not the results artifact itself (`TaskPageEvent` has only `OpenChat`).
@@ -235,7 +235,7 @@ Built (ticket T9b) in `crates/ui/src/artifacts/tab/find_view.rs` and `artifacts/
 - Contents rail (`artifact-index`): moved to the right of the document, on the page background behind a left border, titled Contents. Under the section rows it lists the plan's questions (`artifact-rail-question-<id>`, `!` on an open blocking one, answered ones muted) and the comments (`artifact-rail-comment-<id>`, outdated or addressed marks). A question row scrolls its card to the top and focuses the document (`ArtifactTab::goto_question`: `MarkdownPreview::question_block` in Markdown, the frame's `mastQuestion` command on `[data-mast-question]` in HTML); a comment row shows the comment in the page (`focus_comment`); a comment row in a Markdown artifact also scrolls its quoted block to the top (`ArtifactTab::goto_comment_quote`, `MarkdownPreview::text_block`); Guided adds Revisions (up to five, `rev N · <age> · <author> · note`, `contents_rail::revision_line`) and Stored (the stored path, `not in git`). It still shows only when the document has enough headings, since it is the index.
 - Compact (`pane_dock`) starts with the rail folded to its strip; the toggle opens it. ⌥⌘S opens (unfolds) the rail and focuses it in every layout.
 - Side-by-side options keep their equal design width, widen/narrow and one-click pick; Compact (no `secondary_columns`) drops the pick note.
-- Help card on a pinned plan (`artifact-plan`): what a pinned plan is, answering its questions, and the rail's jumps. T13 may revise the copy.
+- Help card on a pinned plan (`artifact-plan`): what a pinned plan is, answering its questions, and the rail's jumps (text in `guided_help::PLAN_CARD`, R24).
 - Tests: `the_contents_rail_sits_right_and_lists_the_questions`, `a_rail_question_row_scrolls_to_its_card_and_focuses_the_document`, `cmd_alt_s_unfolds_and_focuses_the_rail_in_every_layout` and the rail units in `contents_rail.rs`; preview screen `artifact` now shows a pinned Markdown plan with questions.
 
 Data gaps: options manifests carry no pros text or recommended flag, so option cards show the label only; there is no per-comment section link, so comments are not grouped under their section; question examples ("Example: …") are not a field.
@@ -256,7 +256,7 @@ Built on `work/uio-t10-directives` (T10). The engine raises one FYI card per pro
 5. Notices: the engine's confirm and lapse notices get an action button, `Undo` or `Accept anyway` (`#directive-notice-undo-<request>`, `#directive-notice-accept-anyway-<request>`), which opens the project's details with the Directives section revealed, from the item's own Needs you, the global Needs you page and the chat panel alike (`Overview::open_directives`, `pending_directives`).
 6. The item's one-line entry `Hand-off contents · N to review` (`directive_card.rs` compact form), unchanged.
 
-**The card** (`directive_card.rs`, `directive_rows.rs`): a Guided kind line `Directive review · FYI`; the title; a source line (project · N hand-offs merged, and in Guided what is compared); the new/dropped/changed/carried chips on the right (source line `#directive-card-source-<project>`) (carried hidden in Compact). The strip has a clock and `Your cited changes confirm themselves in …`, plus `Agent proposals are not in force until you accept them.` (hidden in Compact). The groups are in the order New, Changed, Dropped. Row meta drops the topic, source and copies in Compact. A row's first button is secondary and the rest are ghost; Compact has no Edit (edit from the Directives section), and `Undo replacement` reads `Undo` outside Guided. The footer is `Accept all (N)`, `Accept David's only (N)` (no count in Compact), a ghost `Open diff`, and `Review later`. Guided has a help card (`directive-review`) saying what the card compares and what its buttons do; T13 may reword it. These layout switches read `StyleBehavior` (`labels`, `status_bar`, `help_cards`). The card uses the R13 cap (`needs_card_capped`): the kind line, title, source line and chips are the pinned head; the strip, help card, groups and conflicts scroll in `#directive-card-body-<project>` (its handle lives in the card's `CardState`); the footer and a batch error are the pinned actions, so Open diff is on screen at 340 px (232 px in Compact) without scrolling.
+**The card** (`directive_card.rs`, `directive_rows.rs`): a Guided kind line `Directive review · FYI`; the title; a source line (project · N hand-offs merged, and in Guided what is compared); the new/dropped/changed/carried chips on the right (source line `#directive-card-source-<project>`) (carried hidden in Compact). The strip has a clock and `Your cited changes confirm themselves in …`, plus `Agent proposals are not in force until you accept them.` (hidden in Compact). The groups are in the order New, Changed, Dropped. Row meta drops the topic, source and copies in Compact. A row's first button is secondary and the rest are ghost; Compact has no Edit (edit from the Directives section), and `Undo replacement` reads `Undo` outside Guided. The footer is `Accept all (N)`, `Accept David's only (N)` (no count in Compact), a ghost `Open diff`, and `Review later`. Guided has a help card (`directive-review`) saying what the card compares and what its buttons do (text in `guided_help::DIRECTIVE_CARD`, R24). These layout switches read `StyleBehavior` (`labels`, `status_bar`, `help_cards`). The card uses the R13 cap (`needs_card_capped`): the kind line, title, source line and chips are the pinned head; the strip, help card, groups and conflicts scroll in `#directive-card-body-<project>` (its handle lives in the card's `CardState`); the footer and a batch error are the pinned actions, so Open diff is on screen at 340 px (232 px in Compact) without scrolling.
 
 **Deviations.**
 - Route 5 notices carry labels, not directive ids. Their action opens the project's Directives section, where the row's own Undo or Accept anyway acts, instead of acting in place.
@@ -328,7 +328,96 @@ All of these RPCs are forwardable with `targetDeviceId` to the device that hosts
 - Register form: doc path or `artifact:<id>`, watch globs and REQs. The owner is the project and the engine picks the class, as the RPC has no class field.
 - Layouts (D-63): Guided shows the Since column, longer labels, field hints and keeps the Register form open. Minimal drops those. Compact drops the Class, Owner and Watch columns, hides the Pending filter unless it is on, uses a 300 px pane and puts History behind a "History…" button. Every action is reachable in all three.
 - Preview screen `details-living-docs`; ui-driver scenario `living-docs-dismiss-exempt` (preset `living-docs`).
-- Data gaps (not faked): the reply has no artifact titles, no registering actor and no artifact revision; Owner and Class cannot be edited from the UI; Open file needs an active chat's checkout to resolve the path. The help card is a slot with a TODO title, left to T13.
+- Data gaps (not faked): the reply has no artifact titles, no registering actor and no artifact revision; Owner and Class cannot be edited from the UI; Open file needs an active chat's checkout to resolve the path. The Guided help card is titled Living docs (text in `guided_help::LIVING_DOCS_CARD`, R24).
 
 ## Guided help (R24)
-Not started. The mockup text is in each page's `.exp` blocks and `.learn` strip.
+Built in T13. All the text is in one catalogue, `crates/ui/src/guided_help.rs`, copied word for word from the mockups' `.exp` blocks and `.learn` strips except where noted below. `**bold**` in the text marks a term.
+
+**Components** (`components/help_card_parts.rs`). There are three Guided-only pieces, and they share one gate and one dismissal model:
+- Each renders only when `StyleBehavior.help_cards` is on (Guided) and its key is not in `UiSettings.dismissed_help_cards`.
+- Each has a Dismiss control.
+- Settings → Appearance → **Show help cards again** clears the list and brings every one back.
+
+The three pieces:
+- `help_card(page, …)`: the page card, with an accent edge.
+  - Selectors `help-card-<page>` and `dismiss-help-<page>`; key `<page>`.
+  - Its body now takes `**bold**`.
+- `explainer(&Explainer)`: the `.exp` block beside a feature. One muted paragraph on the inset fill, with a faint info icon.
+  - Selectors `explainer-<id>` and `dismiss-explainer-<id>`; key `explainer-<id>`.
+- `learn_strip(&LearnStrip)`: the `.learn` strip. Three columns (What this page is / How it works / How to use it) on the page background, under a top border. The columns wrap under each other when the space falls below 220 px each.
+  - Selectors `learn-strip-<page>` and `dismiss-learn-<page>`; key `learn-<page>`.
+
+None of them adds a layout branch outside `ui_style`. Sizes use the help card's tokens. They use no role colour and no rail grey.
+
+**Keys.** The text names a key by its combo in braces, such as `{mod-k}`. `guided_help::fill_keys` spells it at render with `settings::badge_combo`, so it reads ⌘K on macOS and Ctrl+K on Linux, matching the app's own key legends. The running popover's key hints use the same helper.
+
+**Running popover.** The popover's card is capped to the window below its anchor. The headline and the key hints stay fixed. Everything between them (the Running explainer, Builds, notices, the chat list and the Status strip) scrolls as one body, so the help never squeezes the list to nothing and is never clipped. Preview screen `running-full` shows it with a full list, and `running-full-end` shows the same popover scrolled to its end.
+
+**Where they are.**
+
+| Page | Strip | Explainers | Help card |
+|---|---|---|---|
+| 01 Workspace | `workspace`, under the composer and terminal when a chat is open (`shell/main_content.rs`) | `overview-rail` (top of the rail; replaces the old `sidebar` card), `item-pane` (Item tab, under its header), `item-pane-ask` (the Item pane's open asks) | — |
+| 02 Overview | — | `outline` (replaces the old `outline` card), `view-options` (view options popover), `move-under` (Move under… pop-up) | — |
+| 03 Item page | `item-page`, at the foot of the full item page (`panel_surface`) | `item-work`, `item-launch-roles`, `item-context`, `item-project` under each group header; `item-required-actions` | `item-details` (unchanged) |
+| 04 Needs you | `needs-you`, at the foot of the panel | `needs-blocking`, `needs-ready`, `needs-notices` under each group heading; `needs-card-cap` under the filters | — |
+| 05 Dialogs | — | `start-chat-agent`, `start-chat-where` (replace the `start-chat` card), `new-item`, `hand-off` | — |
+| 06 Settings | — | `appearance-layout` (under the Layout cards), `token-usage` (under the subtitle) | `appearance` (unchanged), `accounts` (revised) |
+| 07 Scheduled | `scheduled`, under the scrolling page | `scheduled-each-run` (definition pane, after the editor) | `scheduled` (revised) |
+| 08 Review | `review`, under the diff and pane | `review-agent` (under Agent review) | `review-walkthrough` (revised) |
+| 09 Artifacts | `artifact`, at the foot of the tab | `artifact-options` (options artifacts) | `artifact-plan` (revised) |
+| 10 Status | `status`, at the foot of the running chats popover | `running` (popover, under the headline), `palette` (palette, above the results) | — |
+| 11 Directives, Swarm, docs | — | `directive-diff` (Open diff dialog), `swarm-matrix` (above the matrix), `living-docs-actions` (under Owed updates) | `directive-review`, `swarm`, `living-docs` (revised) |
+
+**Text written here (no mockup text).**
+- The Living docs card title.
+- The Appearance Layout explainer, rewritten around Show help cards again.
+- The New item and Hand off explainers use the mockup's sentences, trimmed as listed below.
+
+**Deviations from the mockup text.** In each case the app lacks what the line claims, or names it differently.
+- Overview rail and Item pane:
+  - Owner and Lease are dropped; the Item tab has no such fields.
+  - There is no worktree explainer, because the Item tab has no worktree section.
+- Workspace strip:
+  - Turn durations and the build queue position are dropped; the chat doesn't show them.
+  - The composer wording is generic.
+  - Only bound keys are named: /, @, ⌥⌘;, ⌥⌘R, and dragging a tab out.
+- Outline: "or press ⌘. on the selected row" is dropped; ⌘. isn't bound.
+- View options: "Harness mark" becomes "Harness".
+- Item page strip: "how far behind main" is dropped, as are the claims about the ⌘↩, ⇧N and ⌘I keys.
+- Needs you:
+  - "see page 11" is dropped.
+  - "Approve and Decline" becomes "the action buttons".
+  - The bell becomes the Needs you entry.
+  - The j, k and r keys are dropped.
+  - "last words and facts" becomes "last message".
+- Start Chat: Role, Bind and Wake are dropped (data gaps, see §Dialogs).
+- New item: the Project kind is dropped.
+- Hand off: "workers you tick" becomes "workers that move with it".
+- Token usage: "Cached" becomes "Cache read share", and the per-turn breakdown sentence is dropped.
+- Accounts: the accurate hard-cap wording stays; the credit fallback sentence is dropped.
+- Scheduled:
+  - "starts paused" is dropped; new tasks start active.
+  - Missed runs follow the grace period.
+  - The each-run labels are the app's "Start a new chat" and "Continue the same chat".
+  - Drag reorder is dropped.
+  - "Run history" becomes "Runs".
+  - "Import Claude schedules" becomes "Import from Claude".
+- Review: "Free diff" becomes "All changes"; the n, p, ], [, v and t keys and "changed locally" are dropped.
+- Palette: files are not mentioned, because the palette has no file results.
+- Status strip: reworded for the popover; the "idle · 1 background running" sentence is dropped.
+- Menu bar: no explainer, because the menu bar item is a native menu.
+- Swarm matrix: "Verified" becomes "Traced", the app's word; the spec audit sentence is dropped.
+
+**Tests.**
+- `components/help_card_parts_tests.rs`:
+  - Explainers and strips render only in Guided.
+  - Dismissing one hides only that one and saves its key.
+  - Show help cards again restores both.
+- `guided_help.rs` tests:
+  - Bold markers are balanced.
+  - Keys are unique and prefixed.
+  - There are strips for pages 1, 3, 4, 7, 8, 9 and 10.
+  - No text keeps a Mac key glyph on Linux.
+  - The key placeholders match the bound combos.
+- ui-flow `guided-explainers`: switches to Guided, shows the Layout explainer, dismisses the Scheduled strip, then restores it with Show help cards again.
