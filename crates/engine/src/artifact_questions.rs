@@ -52,6 +52,10 @@ pub static BENCH_DIAGNOSTICS: std::sync::atomic::AtomicBool = std::sync::atomic:
 pub static BENCH_BROAD_TRIGGER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[doc(hidden)]
 pub static BENCH_PASS_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[doc(hidden)]
+pub static BENCH_PAUSE_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[doc(hidden)]
+pub static BENCH_PASS_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const KEY_PREFIX: &str = "artq:";
 /// Dedupe key of a Required Action about an options artifact's choice
 /// (`artopt:<artifactId>`); an agent raises it, a pick resolves it.
@@ -189,6 +193,13 @@ impl ArtifactQuestionSync {
                     let kinds = if diagnose { ws.outline_kind_generations() } else { Vec::new() };
                     let changed: Vec<_> = kinds.iter().filter(|entry| !previous_kinds.contains(*entry)).map(|entry| entry.0).collect();
                     seen = Some(generation);
+                    if BENCH_PAUSE_PASS.load(std::sync::atomic::Ordering::Acquire) {
+                        BENCH_PASS_PAUSED.store(true, std::sync::atomic::Ordering::Release);
+                        while BENCH_PAUSE_PASS.load(std::sync::atomic::Ordering::Acquire) {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        BENCH_PASS_PAUSED.store(false, std::sync::atomic::Ordering::Release);
+                    }
                     let sync = sync.clone();
                     let result = tokio::task::spawn_blocking(move || sync.reconcile_all()).await;
                     if diagnose {

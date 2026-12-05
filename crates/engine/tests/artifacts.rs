@@ -2499,6 +2499,44 @@ async fn artifact_sync_ignores_unrelated_friction_writes() {
     assert_eq!(mast_engine::artifact_questions::BENCH_PASS_COUNT.load(Ordering::Relaxed), before);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_sync_rechecks_changes_during_a_pass() {
+    use std::sync::atomic::Ordering;
+    use mast_engine::artifact_questions::{BENCH_DIAGNOSTICS, BENCH_PASS_COUNT, BENCH_PAUSE_PASS, BENCH_PASS_PAUSED};
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) { BENCH_PAUSE_PASS.store(false, Ordering::Release); }
+    }
+    BENCH_DIAGNOSTICS.store(true, Ordering::Relaxed);
+    let rig = rig().await;
+    let id = publish_plan(&rig, PLAN_V1, "mid-pass").await;
+    let started = std::time::Instant::now();
+    while open_texts(&rig, &id).is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _release = Release;
+    BENCH_PAUSE_PASS.store(true, Ordering::Release);
+    let mut row = artifact(&rig, &id);
+    row.title = "First update".into();
+    rig.core.workspace.put_artifact(&row).unwrap();
+    let started = std::time::Instant::now();
+    while !BENCH_PASS_PAUSED.load(Ordering::Acquire) {
+        assert!(started.elapsed() < Duration::from_secs(5), "pass did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let before = BENCH_PASS_COUNT.load(Ordering::Relaxed);
+    row.title = "Second update".into();
+    rig.core.workspace.put_artifact(&row).unwrap();
+    BENCH_PAUSE_PASS.store(false, Ordering::Release);
+    let started = std::time::Instant::now();
+    while BENCH_PASS_COUNT.load(Ordering::Relaxed) == before {
+        assert!(started.elapsed() < Duration::from_secs(5), "mid-pass change was lost");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn assert_request_link_targets(rig: &Rig, good: Value, bad: Value) {
     let link = json!({"label": "Reference", "target": good});
     let facts = json!([{ "label": "Status", "value": "Ready" }]);
