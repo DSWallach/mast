@@ -89,6 +89,9 @@ const COMPLETION_SCAN_LIMIT: usize = 12;
 /// Pending keys drained per sweep tick, per kind (PR, ticket, diff-stat) —
 /// matches the reference's `PR_KEYS_PER_SWEEP`/`TICKET_IDS_PER_SWEEP = 3`.
 const KEYS_PER_SWEEP: usize = 3;
+/// Pending PR keys answered per tick by the batched GraphQL lookup (one call
+/// per host per [`crate::github_batch::MAX_TARGETS_PER_CALL`] targets).
+const PR_KEYS_PER_BATCH: usize = 60;
 
 /// `gh pr view --json` field set, matching `PR_VIEW_JSON_FIELDS` in
 /// `session_canvas_server.py:1399`.
@@ -385,6 +388,8 @@ struct Inner {
             crate::workspace_host::WorkspaceHost,
         )>,
     >,
+    /// Batched GraphQL lookups: one `gh` call per host per sweep.
+    batcher: crate::github_batch::PrBatcher,
 }
 
 /// Cheap to clone (an `Arc` around the shared cache) — hand a clone to the
@@ -493,6 +498,10 @@ impl PrTicketCache {
     }
 
     pub fn new() -> Self {
+        Self::with_batcher(crate::github_batch::PrBatcher::system())
+    }
+
+    fn with_batcher(batcher: crate::github_batch::PrBatcher) -> Self {
         let (my_prs_ready, _) = tokio::sync::watch::channel(false);
         let (pr_revision, _) = tokio::sync::watch::channel(PrCacheUpdate::default());
         Self {
@@ -515,6 +524,7 @@ impl PrTicketCache {
                 review_prs_list: Mutex::new(None),
                 review_prs_failed_at: Mutex::new(None),
                 linear: Mutex::new(None),
+                batcher,
             }),
         }
     }
@@ -920,22 +930,14 @@ impl PrTicketCache {
                 }
             }
         }
-        let pr_keys = self.take_pending_prs();
-        let mut pr_results = Vec::with_capacity(pr_keys.len());
-        for key in pr_keys {
+        // While GitHub has rate-limited us, ask it nothing: pending keys wait
+        // for the reset instead of failing into per-key retries.
+        let github_open = crate::github_batch::blocked_for(crate::github_batch::DEFAULT_HOST).is_none();
+        let pr_keys = if github_open { self.take_pending_prs(PR_KEYS_PER_BATCH) } else { Vec::new() };
+        let looked_up = self.lookup_prs(pr_keys).await;
+        let mut pr_results = Vec::with_capacity(looked_up.len());
+        for (key, data) in looked_up {
             let inner = self.inner.clone();
-            let key2 = key.clone();
-            let data = tokio::task::spawn_blocking(move || match &key2 {
-                PrKey::Branch { cwd, branch } => fetch_github_pr(cwd, branch),
-                PrKey::CheckoutBranch { cwd, branch } => match run_gh_pr_view(cwd, branch) {
-                    GhView::Found(data) => PrLookup::Found(pr_json_to_status(&data)),
-                    GhView::NotFound => PrLookup::NotFound,
-                    GhView::Error => PrLookup::Error,
-                },
-                PrKey::Url(url) => fetch_github_pr_by_url(url),
-            })
-            .await
-            .unwrap_or(PrLookup::Error);
             let wakes = lock(&inner.merged_wakes).clone();
             if let (Some(wakes), PrLookup::Found(status)) = (&wakes, &data) {
                 let url = match &key {
@@ -1007,10 +1009,78 @@ impl PrTicketCache {
         // Never run both `gh search prs` calls on the same tick: if the
         // authored search fired, the review-requested one waits for the next
         // tick (the two TTLs then drift apart and stay interleaved).
+        if crate::github_batch::blocked_for(crate::github_batch::DEFAULT_HOST).is_some() {
+            return;
+        }
         if !self.sweep_my_prs_list().await {
             self.sweep_review_requested_list().await;
         }
-        self.sweep_one_my_pr_detail().await;
+        self.sweep_my_pr_details().await;
+    }
+
+    /// Look up every key: GitHub-hosted keys in one GraphQL call per host,
+    /// the rest (no readable remote) with the per-checkout `gh pr view`, at
+    /// most [`KEYS_PER_SWEEP`] of those per tick. Keys left over, or whose
+    /// host is rate limited, go back to pending without a result.
+    async fn lookup_prs(&self, keys: Vec<PrKey>) -> Vec<(PrKey, PrLookup)> {
+        use crate::github_batch::{RepoId, Target};
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let planning = keys.clone();
+        let plans: Vec<Option<Vec<(RepoId, Target)>>> =
+            tokio::task::spawn_blocking(move || planning.iter().map(plan_pr_lookup).collect())
+                .await
+                .unwrap_or_default();
+
+        let mut wanted: HashMap<RepoId, Vec<Target>> = HashMap::new();
+        for plan in plans.iter().flatten() {
+            for (repo, target) in plan {
+                wanted.entry(repo.clone()).or_default().push(target.clone());
+            }
+        }
+        let answers = if wanted.is_empty() {
+            HashMap::new()
+        } else {
+            self.inner.batcher.fetch(&wanted, crate::github_batch::Fields::Detail).await
+        };
+
+        let mut results = Vec::with_capacity(keys.len());
+        let mut legacy = Vec::new();
+        let mut deferred = Vec::new();
+        for (index, key) in keys.into_iter().enumerate() {
+            match plans.get(index).cloned().flatten() {
+                Some(plan) => match resolve_planned(&plan, &answers) {
+                    Some(lookup) => results.push((key, lookup)),
+                    None => deferred.push(key),
+                },
+                None if legacy.len() < KEYS_PER_SWEEP => legacy.push(key),
+                None => deferred.push(key),
+            }
+        }
+        for key in legacy {
+            if crate::github_batch::blocked_for(crate::github_batch::DEFAULT_HOST).is_some() {
+                deferred.push(key);
+                continue;
+            }
+            let key2 = key.clone();
+            let data = tokio::task::spawn_blocking(move || match &key2 {
+                PrKey::Branch { cwd, branch } => fetch_github_pr(cwd, branch),
+                PrKey::CheckoutBranch { cwd, branch } => match run_gh_pr_view(cwd, branch) {
+                    GhView::Found(data) => PrLookup::Found(pr_json_to_status(&data)),
+                    GhView::NotFound => PrLookup::NotFound,
+                    GhView::Error => PrLookup::Error,
+                },
+                PrKey::Url(url) => fetch_github_pr_by_url(url),
+            })
+            .await
+            .unwrap_or(PrLookup::Error);
+            results.push((key, data));
+        }
+        if !deferred.is_empty() {
+            lock(&self.inner.pending_pr).extend(deferred);
+        }
+        results
     }
 
     /// Store a fetch result for a PR URL as the sweep would (tests).
@@ -1031,9 +1101,9 @@ impl PrTicketCache {
         lock(&self.inner.pr_cache).insert(PrKey::Url(url.to_owned()), Entry { data: status, fetched_at: Instant::now() - age });
     }
 
-    /// Drain up to `KEYS_PER_SWEEP` pending PR keys, oldest observation first
+    /// Drain up to `limit` pending PR keys, oldest observation first
     /// (never-fetched keys first of all).
-    fn take_pending_prs(&self) -> Vec<PrKey> {
+    fn take_pending_prs(&self, limit: usize) -> Vec<PrKey> {
         // One lock at a time: `queue_completion_observations` takes the cache
         // before pending, so never hold pending while reading the cache.
         let keys: Vec<PrKey> = lock(&self.inner.pending_pr).iter().cloned().collect();
@@ -1042,7 +1112,7 @@ impl PrTicketCache {
             keys.into_iter().map(|key| (cache.get(&key).map(|entry| entry.fetched_at), key)).collect()
         };
         all.sort_by_key(|(at, _)| *at);
-        let take: Vec<PrKey> = all.into_iter().take(KEYS_PER_SWEEP).map(|(_, key)| key).collect();
+        let take: Vec<PrKey> = all.into_iter().take(limit).map(|(_, key)| key).collect();
         let mut pending = lock(&self.inner.pending_pr);
         for key in &take { pending.remove(key); }
         take
@@ -1125,11 +1195,13 @@ impl PrTicketCache {
         .await
     }
 
-    /// Fill in ONE stale/missing PR detail per tick — "stalest first" per
-    /// `my_prs_refresh_loop`'s one-per-tick detail throttling, keyed by
+    /// Fill in every stale/missing authored-PR detail in one GraphQL call
+    /// (up to [`crate::github_batch::MAX_TARGETS_PER_CALL`] per tick), keyed by
     /// `(repo, number)` rather than `(cwd, branch)` since the list call never
-    /// gives us a local checkout path.
-    async fn sweep_one_my_pr_detail(&self) {
+    /// gives us a local checkout path. This used to be one `gh pr view` per
+    /// tick; a batch is cheaper than even that single call per PR.
+    async fn sweep_my_pr_details(&self) {
+        use crate::github_batch::{BatchError, DEFAULT_HOST, Fields, RepoId, Target};
         let needed: Vec<(String, u64)> = lock(&self.inner.my_prs_list)
             .as_ref()
             .map(|(items, _)| {
@@ -1139,26 +1211,47 @@ impl PrTicketCache {
                     .collect()
             })
             .unwrap_or_default();
-        let target = {
+        let targets: Vec<(String, u64)> = {
             let details = lock(&self.inner.my_pr_detail);
             needed
                 .into_iter()
-                .find(|key| !details.get(key).is_some_and(|entry| entry.fresh(CACHE_TTL)))
+                .filter(|key| !details.get(key).is_some_and(|entry| entry.fresh(CACHE_TTL)))
+                .take(crate::github_batch::MAX_TARGETS_PER_CALL)
+                .collect()
         };
-        let Some((repo, number)) = target else {
+        if targets.is_empty() {
             return;
-        };
-        let (repo2, number2) = (repo.clone(), number);
-        let data = tokio::task::spawn_blocking(move || fetch_github_pr_by_number(&repo2, number2))
-            .await
-            .unwrap_or(None);
-        lock(&self.inner.my_pr_detail).insert(
-            (repo, number),
-            Entry {
-                data,
-                fetched_at: Instant::now(),
-            },
-        );
+        }
+        let mut wanted: HashMap<RepoId, Vec<Target>> = HashMap::new();
+        let mut ids = Vec::with_capacity(targets.len());
+        for (repo, number) in &targets {
+            let id = repo
+                .split_once('/')
+                .map(|(owner, name)| RepoId::new(DEFAULT_HOST, owner, name));
+            if let Some(id) = &id {
+                wanted.entry(id.clone()).or_default().push(Target::Number(*number));
+            }
+            ids.push(id);
+        }
+        let answers = self.inner.batcher.fetch(&wanted, Fields::Detail).await;
+        let mut details = lock(&self.inner.my_pr_detail);
+        for ((repo, number), id) in targets.into_iter().zip(ids) {
+            let answer = id.as_ref().and_then(|id| answers.get(id));
+            // A rate limit leaves the entry stale so it is retried after the reset.
+            if matches!(answer, Some(Err(BatchError::RateLimited { .. }))) {
+                continue;
+            }
+            let data = match answer {
+                Some(Ok(answer)) => answer
+                    .numbers
+                    .get(&number)
+                    .cloned()
+                    .flatten()
+                    .map(|pr| pr_json_to_status(&pr)),
+                _ => None,
+            };
+            details.insert((repo, number), Entry { data, fetched_at: Instant::now() });
+        }
     }
 }
 
@@ -1368,7 +1461,76 @@ fn gh_view_result(output: std::io::Result<std::process::Output>) -> GhView {
     if output.status.success() {
         return serde_json::from_slice(&output.stdout).map_or(GhView::Error, GhView::Found);
     }
-    if gh_view_not_found(&String::from_utf8_lossy(&output.stderr)) { GhView::NotFound } else { GhView::Error }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if crate::github_batch::stderr_is_rate_limited(&stderr) {
+        // Stop every GitHub caller, not just this key, until the back-off ends.
+        crate::github_batch::note_rate_limited(crate::github_batch::DEFAULT_HOST, None);
+        return GhView::Error;
+    }
+    if gh_view_not_found(&stderr) { GhView::NotFound } else { GhView::Error }
+}
+
+/// The batched lookups that answer `key`, in the order the per-checkout path
+/// would try them (a branch: the checkout's repository, then each
+/// submodule's). `None` = no batched answer possible; ask `gh` in the
+/// checkout instead.
+fn plan_pr_lookup(key: &PrKey) -> Option<Vec<(crate::github_batch::RepoId, crate::github_batch::Target)>> {
+    use crate::github_batch::{DEFAULT_HOST, RepoId, Target, repo_for_checkout};
+    match key {
+        PrKey::Url(url) => {
+            let lower = url.to_ascii_lowercase();
+            if !["https://github.com/", "http://github.com/", "https://www.github.com/"].iter().any(|p| lower.starts_with(p)) {
+                return None;
+            }
+            let pr = crate::work_outline_pr_links::pull_request_from_url(url)?;
+            Some(vec![(RepoId::new(DEFAULT_HOST, &pr.owner, &pr.repo), Target::Number(pr.number))])
+        }
+        PrKey::CheckoutBranch { cwd, branch } => {
+            Some(vec![(repo_for_checkout(cwd, branch)?, Target::Head(branch.clone()))])
+        }
+        PrKey::Branch { cwd, branch } => {
+            let mut plan = vec![(repo_for_checkout(cwd, branch)?, Target::Head(branch.clone()))];
+            for sub in workspace_submodule_paths(cwd).into_iter().map(|sub| cwd.join(sub)).filter(|sub| sub.is_dir()) {
+                plan.push((repo_for_checkout(&sub, branch)?, Target::Head(branch.clone())));
+            }
+            Some(plan)
+        }
+    }
+}
+
+/// Read a planned key's answer the way `fetch_github_pr` reads `gh pr view`:
+/// the first lookup that finds a PR wins; a failure of the first lookup is an
+/// error, a failure of a later one is an error only if nothing was found.
+/// `None` = the host is rate limited; the key goes back to pending.
+fn resolve_planned(
+    plan: &[(crate::github_batch::RepoId, crate::github_batch::Target)],
+    answers: &HashMap<crate::github_batch::RepoId, Result<crate::github_batch::RepoAnswer, crate::github_batch::BatchError>>,
+) -> Option<PrLookup> {
+    use crate::github_batch::{BatchError, Target, select_head_pr};
+    let mut errored = false;
+    for (index, (repo, target)) in plan.iter().enumerate() {
+        let answer = match answers.get(repo) {
+            Some(Ok(answer)) if answer.found => answer,
+            Some(Err(BatchError::RateLimited { .. })) => return None,
+            _ if index == 0 => return Some(PrLookup::Error),
+            _ => {
+                errored = true;
+                continue;
+            }
+        };
+        let found = match target {
+            Target::Number(number) => answer.numbers.get(number).cloned().flatten(),
+            Target::Head(branch) => answer
+                .heads
+                .get(branch)
+                .and_then(|candidates| select_head_pr(candidates, &repo.owner))
+                .cloned(),
+        };
+        if let Some(pr) = found {
+            return Some(PrLookup::Found(pr_json_to_status(&pr)));
+        }
+    }
+    Some(if errored { PrLookup::Error } else { PrLookup::NotFound })
 }
 
 fn run_gh_pr_view(cwd: &Path, branch: &str) -> GhView {
@@ -1563,30 +1725,6 @@ async fn sweep_search_slot(
         None => *lock(failed_at) = Some(Instant::now()),
     }
     true
-}
-
-/// `fetch_github_pr_by_number`: detail fetch keyed by `(repo, number)`
-/// instead of `(cwd, branch)` — `gh pr view <number> --repo <owner/repo>`
-/// works from anywhere, no local checkout needed, matching how the list
-/// call itself has no cwd to begin with.
-fn fetch_github_pr_by_number(repo: &str, number: u64) -> Option<PrStatus> {
-    let output = gh_command()?
-        .args([
-            "pr",
-            "view",
-            &number.to_string(),
-            "--repo",
-            repo,
-            "--json",
-            PR_VIEW_JSON_FIELDS,
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let data: Value = serde_json::from_slice(&output.stdout).ok()?;
-    Some(pr_json_to_status(&data))
 }
 
 /// Every GitHub CLI call shares the same non-interactive, GUI-safe process
@@ -1943,7 +2081,7 @@ mod tests {
             age(&cache, &key, Duration::from_secs(1000 - index as u64 * 100));
             lock(&cache.inner.pending_pr).insert(key);
         }
-        let take = cache.take_pending_prs();
+        let take = cache.take_pending_prs(3);
         assert!(take == urls[..3].iter().map(|url| PrKey::Url(url.clone())).collect::<Vec<_>>());
     }
 
@@ -2800,5 +2938,62 @@ mod tests {
             result.is_some(),
             "gh search prs must return parseable JSON, even if empty"
         );
+    }
+
+    /// A fake GraphQL answer for every `nI: pullRequest(number: N)` alias.
+    fn answer_numbers(query: &str) -> crate::github_batch::GhOutput {
+        let mut repo = serde_json::Map::new();
+        for i in 0..crate::github_batch::MAX_TARGETS_PER_CALL {
+            let alias = format!("n{i}: pullRequest(number: ");
+            if let Some(at) = query.find(&alias) {
+                let digits: String = query[at + alias.len()..].chars().take_while(char::is_ascii_digit).collect();
+                let number: u64 = digits.parse().unwrap();
+                repo.insert(format!("n{i}"), serde_json::json!({
+                    "number": number, "state": "OPEN",
+                    "url": format!("https://github.com/acme/widgets/pull/{number}"),
+                }));
+            }
+        }
+        crate::github_batch::tests::ok(serde_json::json!({"data": {"r0": repo}}))
+    }
+
+    #[tokio::test]
+    async fn a_sweep_of_many_pull_request_urls_costs_one_gh_call() {
+        use crate::github_batch::{DEFAULT_HOST, PrBatcher, reset_gate_for_test, tests::FakeGh};
+        reset_gate_for_test(DEFAULT_HOST);
+        let gh = FakeGh::new(answer_numbers);
+        let cache = PrTicketCache::with_batcher(PrBatcher::new(gh.clone()));
+        let keys: Vec<PrKey> =
+            (1..=12).map(|n| PrKey::Url(format!("https://github.com/Acme/Widgets/pull/{n}"))).collect();
+        let results = cache.lookup_prs(keys).await;
+        assert_eq!(gh.calls(), 1, "12 PR URLs in one repository: one batched call");
+        assert_eq!(results.len(), 12);
+        for (key, lookup) in &results {
+            let PrKey::Url(url) = key else { panic!("url key") };
+            let PrLookup::Found(status) = lookup else { panic!("found: {lookup:?}") };
+            assert!(url.ends_with(&format!("/{}", status.number)));
+        }
+        assert_eq!(cache.pending_pr_count_for_test(), 0);
+        reset_gate_for_test(DEFAULT_HOST);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_sweep_defers_its_keys_without_retrying() {
+        use crate::github_batch::{DEFAULT_HOST, PrBatcher, blocked_for, reset_gate_for_test, tests::{FakeGh, rate_limited}};
+        reset_gate_for_test(DEFAULT_HOST);
+        let gh = FakeGh::new(|_| rate_limited(900));
+        let cache = PrTicketCache::with_batcher(PrBatcher::new(gh.clone()));
+        let keys: Vec<PrKey> =
+            (1..=5).map(|n| PrKey::Url(format!("https://github.com/acme/widgets/pull/{n}"))).collect();
+        assert!(cache.lookup_prs(keys).await.is_empty(), "no result is stored for a limited host");
+        assert_eq!(cache.pending_pr_count_for_test(), 5, "every key waits for the reset");
+        assert!(blocked_for(DEFAULT_HOST).is_some());
+        // Later sweeps skip the PR keys while the host is blocked.
+        for _ in 0..3 {
+            cache.sweep_once().await;
+        }
+        assert_eq!(gh.calls(), 1, "one call, then backoff: no retries");
+        assert_eq!(cache.pending_pr_count_for_test(), 5);
+        reset_gate_for_test(DEFAULT_HOST);
     }
 }
