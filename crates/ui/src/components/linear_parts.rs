@@ -513,17 +513,6 @@ pub(crate) fn team_worker_header(theme: &Theme) -> gpui::Div {
         .gap(px(6.0 * super::layout_spacing(theme)))
 }
 
-pub(crate) fn team_worker_metadata(theme: &Theme, wrap: bool) -> gpui::Div {
-    div()
-        .pl(px(13.0))
-        .flex()
-        .items_center()
-        .when(wrap, |el| el.flex_wrap())
-        .gap(px(
-            (if wrap { 4.0 } else { 6.0 }) * super::layout_spacing(theme)
-        ))
-}
-
 pub(crate) fn team_archive_block(theme: &Theme) -> gpui::Div {
     div()
         .flex()

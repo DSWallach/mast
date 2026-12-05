@@ -234,7 +234,7 @@ impl Shell {
                 this.toggle_running_chats(window, cx)
             }))
             .on_action(
-                cx.listener(|this, _: &ToggleItemCard, _, cx| this.toggle_chat_item_card_pin(cx)),
+                cx.listener(|this, _: &ToggleChatInfo, _, cx| this.toggle_chat_info(cx)),
             )
             .on_action(cx.listener(|this, _: &OpenModelPicker, window, cx| {
                 // Inside Start Chat the shortcut opens the dialog's picker.

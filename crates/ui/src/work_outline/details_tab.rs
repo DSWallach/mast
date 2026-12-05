@@ -1,19 +1,21 @@
-//! The Details tab of the right pane (roles A4): the same item Details the
-//! Overview shows, laid out as stacked section cards for a 420px pane. It
-//! reuses every section renderer; only the frame, the order and the role
-//! tree differ. Also the instruction draft the tab shares with the Overview
-//! page through `AppState`.
+//! The Item tab of the right pane: the same item Details the Overview shows,
+//! laid out as stacked section cards for a 420px pane, the same for every
+//! chat kind. It reuses every section renderer; only the frame, the order,
+//! the role tree and the Pull requests section (the item's PRs and its
+//! chats', D-161) differ. Also the instruction draft the tab shares with the
+//! Overview page through `AppState`.
 use super::*;
 use crate::state::instruction_drafts::{DraftSync, SharedInstructionDraft, plan_draft_sync};
 use crate::work_outline::section_state::DetailKind;
 
 /// Section order of the tab, for the tests and the doc: title and status,
-/// required actions, plan and artifacts, description, instructions,
-/// children, references, and coordination (roles) last.
+/// required actions, pull requests, plan and artifacts, description,
+/// instructions, children, references, and coordination (roles) last.
 #[cfg(test)]
-pub(crate) const TAB_SECTION_ORDER: [&str; 8] = [
+pub(crate) const TAB_SECTION_ORDER: [&str; 9] = [
     "title-status",
     "required-actions",
+    "pull-requests",
     "artifacts",
     "description",
     "instructions",
@@ -23,19 +25,63 @@ pub(crate) const TAB_SECTION_ORDER: [&str; 8] = [
 ];
 
 impl WorkItemDetails {
-    /// The tab's copy of the item Details.
+    /// The tab's copy of the item Details, beside `chat_id`.
     pub(crate) fn new_embedded(
         state: Entity<AppState>,
         shell: WeakEntity<Shell>,
         space_id: String,
         item_id: String,
-        role_chat_id: String,
+        chat_id: String,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut details = Self::new(state, shell, space_id, item_id, cx);
         details.embedded = true;
-        details.role_chat_id = Some(role_chat_id);
+        details.role_chat_id = Some(chat_id);
         details
+    }
+
+    /// Replace the tab's pull requests; `true` when they changed.
+    pub(crate) fn set_item_prs(&mut self, prs: Vec<mast_proto::PullRequestRef>) -> bool {
+        if self.item_prs == prs {
+            return false;
+        }
+        self.item_prs = prs;
+        true
+    }
+
+    /// The Pull requests section: one live chip per PR of the item and its
+    /// chats. Open by default; absent when there are none.
+    fn render_item_prs_section(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.item_prs.is_empty() {
+            return None;
+        }
+        let prs = self.item_prs.clone();
+        let summary = prs
+            .iter()
+            .map(|pr| crate::components::SummaryChip::neutral(format!("#{}", pr.number)))
+            .collect();
+        Some(self.accordion_section("pull-requests", "Pull requests", summary, true, theme, cx, move |this, cx| {
+            let shell = this.shell.clone();
+            let entries: Vec<_> = {
+                let state = this.state.read(cx);
+                prs.iter().map(|pr| state.github.status(pr).cloned()).collect()
+            };
+            div()
+                .debug_selector(|| "details-tab-prs".into())
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0))
+                .children(prs.iter().zip(entries).map(|(pr, entry)| {
+                    crate::github::chip::pr_chip(
+                        format!("details-tab-pr-{}-{}-{}", pr.owner, pr.repo, pr.number),
+                        pr,
+                        entry.as_ref(),
+                        Some(shell.clone()),
+                        theme,
+                    )
+                }))
+                .into_any_element()
+        }))
     }
 
     /// Open an instruction editor holding `text` that differs from where it
@@ -116,9 +162,10 @@ impl WorkItemDetails {
         self.draft_seen = None;
     }
 
-    /// The tab body: a header card with the role's accent strip, then the
-    /// sections in the tab's order. No close button, breadcrumb or footer: the
-    /// tab is sticky, and Archive stays on the Overview page.
+    /// The tab body: a header card (title, status chips, actions and "Open
+    /// item page"), then the sections in the tab's order. No close button,
+    /// breadcrumb, role strip (D-68) or footer: the tab is sticky, and Archive
+    /// stays on the Overview page.
     pub(super) fn render_details_tab(
         &mut self,
         frame: gpui::Stateful<gpui::Div>,
@@ -129,30 +176,31 @@ impl WorkItemDetails {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let _ = window;
-        let strip_key = header_strip_key(snapshot, item, self.role_chat_id.as_deref());
         let title = self.render_title(item, theme, cx);
         let chips = self.render_header_chips(item, snapshot, theme, cx);
         let actions = self.render_action_bar(item, snapshot, theme, cx);
-        // The role type shows as an edge strip on the card, never a tint.
+        let (space_id, item_id) = (self.space_id.clone(), item.id.clone());
+        let open_page = crate::work_outline::hints::details_button("details-tab-open-item", "Open item page", theme)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(DetailsEvent::OpenItem { space_id: space_id.clone(), item_id: item_id.clone() })
+            }));
         let header = div()
             .id("details-tab-header")
             .debug_selector(|| "details-tab-header".into())
             .flex()
-            .flex_row()
+            .flex_col()
             .gap(px(8.0))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(3.0))
-                    
-                    .bg(strip_key.map_or(theme.border, |key| theme.role_strip(key))),
-            )
-            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(8.0)).child(title).child(chips).child(actions));
+            .min_w_0()
+            .child(title)
+            .child(chips)
+            .child(actions)
+            .child(div().flex().child(open_page));
         let nodes = self.prepare_tab_attention(item, snapshot, cx);
         let coordination = self.render_coordination_item(&nodes, theme, cx);
         // Required Actions first, under the header; the role tree last.
         let sections = vec![
             self.render_required_actions_section(snapshot, theme, cx),
+            self.render_item_prs_section(theme, cx),
             self.render_manager_section(snapshot, theme, cx),
             self.render_artifacts_section(item, snapshot, theme, cx),
             self.render_description_section(item, snapshot, theme, cx),
@@ -196,6 +244,7 @@ const SECTION_LOOKS: &[(&str, &str, SectionTone)] = &[
     ("coordination", crate::icons::FILE_TREE, SectionTone::Role(mast_theme::RoleColorKey::Coordinator)),
     ("manager", crate::icons::BOT, SectionTone::Role(mast_theme::RoleColorKey::ProjectManager)),
     ("required-actions", crate::icons::BELL, SectionTone::Danger),
+    ("pull-requests", crate::icons::PULL_REQUEST, SectionTone::Info),
     ("artifacts", crate::icons::PAPERCLIP, SectionTone::Warning),
     ("description", crate::icons::DOCUMENT, SectionTone::Muted),
     ("instructions", crate::icons::PEN, SectionTone::Accent),
@@ -210,6 +259,7 @@ const SECTION_LOOKS: &[(&str, &str, SectionTone)] = &[
 /// set each one; a section this item lacks keeps an unused entry.
 const TAB_ACCORDION: &[&str] = &[
     "required-actions",
+    "pull-requests",
     "manager",
     "directives",
     "proposals",
@@ -662,20 +712,3 @@ impl WorkItemDetails {
 #[cfg(test)]
 #[path = "details_tab_tests.rs"]
 mod tests;
-
-/// The Role colours entry of the tab's header strip: the role the tab's chat
-/// holds on the item, else the role held on the item (a project's Manager or
-/// Coordinator, or an item's Lead or Coordinator), so the strip matches that
-/// role's row in the Outline.
-pub(crate) fn header_strip_key(
-    snapshot: &WorkOutlineSnapshot,
-    item: &WorkItemView,
-    chat_id: Option<&str>,
-) -> Option<mast_theme::RoleColorKey> {
-    let on_item = || snapshot.standing_roles.iter().filter(|role| role.scope_item_id == item.id);
-    let held = chat_id.and_then(|chat| on_item().find(|role| role.current_chat_id.as_deref() == Some(chat)));
-    held.into_iter()
-        .chain(on_item())
-        .find_map(|role| super::model::RoleRowKind::for_role(role.role, item.is_project))
-        .map(super::model::RoleRowKind::color_key)
-}

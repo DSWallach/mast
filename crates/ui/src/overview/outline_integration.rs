@@ -577,7 +577,7 @@ impl Overview {
             DetailsExit::OpenRoleDetails(chat_id) => {
                 self.apply_details_exit(DetailsExit::OpenFullChat(chat_id), cx);
                 if let Some(shell) = self.shell.upgrade() {
-                    cx.defer(move |cx| shell.update(cx, |shell, cx| shell.open_details_tab(cx)));
+                    cx.defer(move |cx| shell.update(cx, |shell, cx| shell.open_item_tab(cx)));
                 }
             }
             DetailsExit::OpenTracker(chat_id) => {

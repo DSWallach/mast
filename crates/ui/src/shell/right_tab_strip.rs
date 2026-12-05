@@ -181,8 +181,7 @@ impl Shell {
                 RightSurface::Terminal(_) => icons::TERMINAL,
                 RightSurface::Browser(_) => icons::GLOBE,
                 RightSurface::Settings => icons::SETTINGS_MINIMALISTIC,
-                RightSurface::WorkItem(_) => icons::CHECKLIST,
-                RightSurface::Picker | RightSurface::Details | RightSurface::Item | RightSurface::Team => icons::PLUS,
+                RightSurface::Picker | RightSurface::Item | RightSurface::Team => icons::PLUS,
             };
             // A live subagent tab swaps its icon for the mini working
             // spinner (the history fetch button's in-flight recipe) — the
@@ -549,23 +548,6 @@ impl Shell {
                                             .text_color(theme.text_muted),
                                     )
                                     .child(SharedString::from("History")),
-                            )
-                        })
-                        .when(self.active_chat_work_item(cx).is_some(), |menu| {
-                            menu.child(
-                                popover::menu_row(&theme, false, "right-plus-work-item")
-                                    .id("right-plus-work-item-row")
-                                    .debug_selector(|| "right-plus-work-item-row".into())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.add_work_item_surface(cx);
-                                        this.close_right_plus(cx);
-                                    }))
-                                    .child(
-                                        icon(icons::CHECKLIST)
-                                            .size(px(13.0))
-                                            .text_color(theme.text_muted),
-                                    )
-                                    .child(SharedString::from("Work item")),
                             )
                         })
                         .child(

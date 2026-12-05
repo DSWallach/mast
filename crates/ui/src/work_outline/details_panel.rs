@@ -375,8 +375,12 @@ pub(crate) struct WorkItemDetails {
     /// The right-pane Details tab's copy: no close button or breadcrumb, the
     /// sections in the tab's order (`details_tab.rs`).
     embedded: bool,
-    /// The chat the Details tab sits beside: its role colours the header.
+    /// The chat the Item tab sits beside: the role tree marks it, and the
+    /// Space Manager's tab reads its role from it.
     pub(crate) role_chat_id: Option<String>,
+    /// The Item tab's pull requests (D-161): the item's own, then its chats'
+    /// deliberate links, merged by the Shell (`item_tab_pull_requests`).
+    pub(crate) item_prs: Vec<mast_proto::PullRequestRef>,
     /// The Details tab's sections that need attention this frame (beyond a
     /// renderer's own forcing rule); they open unless the user closed them.
     tab_attention: HashSet<&'static str>,
@@ -703,6 +707,7 @@ impl WorkItemDetails {
             instruction_draft: None,
             embedded: false,
             role_chat_id: None,
+            item_prs: Vec::new(),
             tab_attention: HashSet::new(),
             tab_episode: HashMap::new(),
             draft_seen: None,

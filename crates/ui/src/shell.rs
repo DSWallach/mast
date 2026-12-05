@@ -137,7 +137,6 @@ mod running_ui;
 mod status_bar_ui;
 mod settings_tab_ui;
 mod side_chat_ui;
-mod work_item_tab_ui;
 mod workspace_search;
 #[cfg(feature = "snapshot")]
 pub(crate) use side_chat_ui::fixture_side_chat_state;
@@ -233,7 +232,7 @@ actions!(
         OpenTeamTab,
         OpenTeamTabFromPanel,
         PopOutSurface,
-        ToggleItemCard,
+        ToggleChatInfo,
         ToggleRunningChats
     ]
 );
@@ -252,8 +251,8 @@ pub(crate) const OPEN_ITEM_TAB_COMBO: &str = "mod-alt-;";
 /// panel (`Browser` context), so the Team tab takes ⌥⌘T, next to ⌥⌘; for Item.
 #[cfg(test)]
 pub(crate) const OPEN_TEAM_TAB_COMBO: &str = "mod-alt-t";
-/// Pin the header's context card open / release it.
-pub(crate) const TOGGLE_ITEM_CARD_COMBO: &str = "mod-alt-i";
+/// Open or close the chat header's Chat info popover.
+pub(crate) const TOGGLE_CHAT_INFO_COMBO: &str = "mod-alt-i";
 
 /// Restore a default focus only after an in-flight handoff has had a frame to
 /// claim the window. A synchronous focus-lost fallback can otherwise steal
@@ -388,26 +387,21 @@ pub enum RightSurface {
     /// A side chat ("Ask on the side") with its own composer — keys
     /// `Shell::side_chats`. Closing it archives the side chat.
     SideChat(u64),
-    /// The sticky "Details" tab (roles A4): the item's full Details beside a
-    /// role chat. Present while the chat holds a role on an item and roles
-    /// combine with items; leads the strip, never stored in `right_tabs`,
-    /// never closed. The Item tab reads "Chat" while it is present.
-    Details,
-    /// The sticky "Item" tab: what the chat is for (work item, instructions,
-    /// where it runs, model, account, open asks). Always first in the strip,
-    /// never stored in `right_tabs`, never closed.
+    /// The sticky "Item" tab: the item Details of the chat's work item (the
+    /// item of the role it holds, else the item it is assigned to), the same
+    /// for every chat kind. Present while the chat has an item; first in the
+    /// strip, never stored in `right_tabs`, never closed. The chat's own facts
+    /// live in the header's Chat info popover instead.
     Item,
     /// The sticky "Team" tab, right after Item: one row per worker of an
-    /// orchestrating chat. Present only while the chat has workers; never
+    /// orchestrating chat, and the chat's running subagents. Present only
+    /// while the chat has workers or running subagents; never
     /// stored in `right_tabs`, never closed.
     Team,
     /// The chat's settings: the Manager's settings on a project's Manager
     /// chat, else the chat's own model, sandbox and approvals. Opened from
     /// the `+` menu; one per chat, stored and closable like a terminal.
     Settings,
-    /// Full work-item view (`WorkItemDetails`) opened in a right-pane tab —
-    /// keys [`Shell::work_item_tabs`].
-    WorkItem(u64),
 }
 
 fn push_unique_right_surface(tabs: &mut Vec<RightSurface>, surface: RightSurface) -> bool {
@@ -636,9 +630,6 @@ pub struct Shell {
     subagent_seq: u64,
     /// Planning artifact tabs (`shell/artifacts_ui.rs`).
     pub(crate) artifact_tabs: artifacts_ui::ArtifactTabs,
-    /// Full work-item tabs (`shell/work_item_tab_ui.rs`).
-    work_item_tabs: std::collections::HashMap<u64, work_item_tab_ui::WorkItemTab>,
-    work_item_tab_seq: u64,
     /// "Ask on the side" panes (`shell/side_chat_ui.rs`).
     side_chats: side_chat_ui::SideChatTabs,
     side_chats_task: Option<Task<()>>,
@@ -862,19 +853,14 @@ pub struct Shell {
     board_links_requested: std::collections::HashSet<String>,
     board_links_flush: Option<Task<()>>,
     chat_header_links_pending: std::collections::HashSet<String>,
-    /// The header's hover context card (show / hide / ⌥⌘I pin) and the chat
-    /// it belongs to.
-    chat_item_card: crate::chat_item::CardState,
     session_activity_menu: popover::Popup<String>,
+    /// The header's click-open Chat info popover, keyed by its chat.
+    chat_info_menu: popover::Popup<String>,
     running: running_ui::RunningUi,
-    chat_item_card_chat: String,
-    /// The Item tab's open accordion rows, its embedded Needs-you list, and
-    /// the Team tab's focus target (plain `t` acts only while it is focused).
-    item_tab_open: std::collections::HashSet<&'static str>,
-    item_needs: Option<chat_item_ui::ItemNeeds>,
-    /// The Details tab's item Details, created on first use and dropped when
-    /// the chat (or its role) changes.
+    /// The Item tab's item Details, created on first use and dropped when
+    /// the chat (or its item) changes.
     details_tab: Option<details_tab_ui::DetailsTab>,
+    /// The Team tab's focus target (plain `t` acts only while it is focused).
     team_panel_focus: Option<FocusHandle>,
     tracker: team_ui::TrackerState,
     /// Orchestrator wakes: per-chat status cache and refresh loops.
@@ -1281,8 +1267,6 @@ impl Shell {
             diff_seq: 0,
             subagent_tabs: std::collections::HashMap::new(),
             artifact_tabs: Default::default(),
-            work_item_tabs: std::collections::HashMap::new(),
-            work_item_tab_seq: 0,
             side_chats: Default::default(),
             side_chats_task: None,
             subagent_seq: 0,
@@ -1436,16 +1420,13 @@ impl Shell {
             board_links_requested: Default::default(),
             board_links_flush: None,
             chat_header_links_pending: Default::default(),
-            chat_item_card: Default::default(),
             session_activity_menu: Default::default(),
+            chat_info_menu: Default::default(),
             running: running_ui::RunningUi::new(
                 matches!(install, mast_update::InstallKind::MacApp { .. })
                     || cfg!(target_os = "linux"),
                 cx,
             ),
-            chat_item_card_chat: String::new(),
-            item_tab_open: Default::default(),
-            item_needs: None,
             details_tab: None,
             team_panel_focus: None,
             tracker: Default::default(),
@@ -3646,18 +3627,8 @@ impl Shell {
                     _ => None,
                 })
                 .collect();
-            let work_items: Vec<u64> = tabs
-                .iter()
-                .filter_map(|surface| match surface {
-                    RightSurface::WorkItem(id) => Some(*id),
-                    _ => None,
-                })
-                .collect();
             for id in artifacts {
                 self.close_artifact_tab(id, cx);
-            }
-            for id in work_items {
-                self.work_item_tabs.remove(&id);
             }
         }
         if self.state.read(cx).selected_chat.as_deref() == Some(chat_id.as_str()) {

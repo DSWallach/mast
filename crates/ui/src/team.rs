@@ -22,8 +22,6 @@ use mast_proto::work_outline_user_actions::UserActionKind;
 pub(crate) const ACTIVITY_MAX_CHARS: usize = 110;
 /// Finished workers at or above which the Team tab suggests archiving them.
 pub(crate) const SUGGEST_ARCHIVE_AT: usize = 3;
-/// Workers the Item tab lists before pointing at the Team tab.
-pub(crate) const ITEM_TAB_WORKERS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkerState {

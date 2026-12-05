@@ -72,6 +72,42 @@ pub(crate) fn item_pull_requests(
     prs_of_references(references.collect())
 }
 
+/// The PRs the Item tab shows (D-161), first seen first, duplicates
+/// removed: the item's own links ([`item_pull_requests`]), then for each of
+/// the item's chats its `linked_pr_url` and the PR links of its link status
+/// (the branch's PR included). A PR URL merely mentioned in a transcript is
+/// left out.
+pub(crate) fn item_tab_pull_requests<'a>(
+    snapshot: &WorkOutlineSnapshot,
+    item_id: &str,
+    chats: impl IntoIterator<
+        Item = (
+            Option<&'a str>,
+            Option<&'a mast_engine::pr_ticket_cache::ChatLinkStatus>,
+        ),
+    >,
+) -> Vec<PullRequestRef> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |pr: PullRequestRef| {
+        if seen.insert(pr.key()) {
+            out.push(pr);
+        }
+    };
+    item_pull_requests(snapshot, item_id).into_iter().for_each(&mut push);
+    for (linked, status) in chats {
+        if let Some(pr) = linked.and_then(crate::chat_work_context::parse_pr_url) {
+            push(pr);
+        }
+        for chat_pr in status.map(crate::chat_work_context::chat_prs).unwrap_or_default() {
+            if chat_pr.source != Some(mast_proto::ChatLinkSource::Mentioned) {
+                push(chat_pr.pr);
+            }
+        }
+    }
+    out
+}
+
 fn prs_of_references(
     mut references: Vec<&mast_proto::WorkItemExternalReferenceView>,
 ) -> Vec<PullRequestRef> {
@@ -364,5 +400,36 @@ mod tests {
         assert_eq!(index.item(&PullRequestRef::new("acme", "app", 7)), Some(UI));
         let items = destination_pr_items(&snapshot);
         assert!(items.is_empty(), "no destination");
+    }
+
+    #[test]
+    fn item_tab_prs_merge_item_and_chat_links_without_duplicates() {
+        use mast_engine::pr_ticket_cache::{ChatLinkStatus, PrLinkStatus};
+        let mut snapshot = crate::work_outline::store::fixture_snapshot("s1");
+        snapshot.external_references = vec![fixture::reference("r1", "s1", API, "app", 7)];
+        let link = |n: u64, source| PrLinkStatus {
+            url: format!("https://github.com/acme/app/pull/{n}"),
+            source: Some(source),
+            detail: None,
+        };
+        let status = ChatLinkStatus {
+            pr_links: vec![
+                link(7, mast_proto::ChatLinkSource::Branch),
+                link(8, mast_proto::ChatLinkSource::Branch),
+                link(9, mast_proto::ChatLinkSource::Mentioned),
+            ],
+            ..Default::default()
+        };
+        let prs = item_tab_pull_requests(
+            &snapshot,
+            API,
+            [
+                (Some("https://github.com/acme/app/pull/10"), Some(&status)),
+                (Some("https://github.com/ACME/app/pull/8"), None),
+            ],
+        );
+        let numbers: Vec<u64> = prs.iter().map(|pr| pr.number).collect();
+        assert_eq!(numbers, vec![7, 10, 8], "item first, chats after, deduped, mentions left out");
+        assert!(item_tab_pull_requests(&snapshot, UI, []).is_empty());
     }
 }

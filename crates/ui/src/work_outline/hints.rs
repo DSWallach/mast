@@ -348,10 +348,10 @@ pub(crate) fn shortcut_reference_on(mac: bool, keymap: &KeymapConfig) -> Vec<Sho
     ]
 }
 
-/// The chat header's keys: the side panel's Item tab and the pinned context
-/// card (fixed combos, defined in the Shell).
+/// The chat header's keys: the side panel's Item tab and the Chat info
+/// popover (fixed combos, defined in the Shell).
 fn chat_item_group(mac: bool, keymap: &KeymapConfig) -> ShortcutGroup {
-    use crate::shell::{OPEN_ITEM_TAB_COMBO, TOGGLE_ITEM_CARD_COMBO};
+    use crate::shell::{OPEN_ITEM_TAB_COMBO, TOGGLE_CHAT_INFO_COMBO};
     ShortcutGroup {
         title: "Chat header",
         rows: vec![
@@ -369,8 +369,8 @@ fn chat_item_group(mac: bool, keymap: &KeymapConfig) -> ShortcutGroup {
                 keys: shortcut_combo(keymap, ShortcutId::OpenTeamTabFromPanel).map(|combo| key_label_on(mac, &combo)),
             },
             ShortcutRow {
-                label: "Pin or release the context card",
-                keys: Some(key_label_on(mac, TOGGLE_ITEM_CARD_COMBO)),
+                label: "Open or close Chat info",
+                keys: Some(key_label_on(mac, TOGGLE_CHAT_INFO_COMBO)),
             },
         ],
     }

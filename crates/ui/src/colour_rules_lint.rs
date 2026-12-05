@@ -31,7 +31,7 @@ const ROLE_COLOUR_ALLOWED: &[(&str, usize, &str)] = &[
     ("work_outline/details_project_tests.rs", 2, "tests of the project role badge"),
     ("work_outline/details_role_tree.rs", 1, "role tree in Details"),
     ("work_outline/details_space_manager.rs", 3, "Space Manager Details"),
-    ("work_outline/details_tab.rs", 2, "role chat Details tab header strip"),
+    ("work_outline/details_tab.rs", 1, "Item tab role section badges"),
     (
         "work_outline/outline_view.rs",
         1,

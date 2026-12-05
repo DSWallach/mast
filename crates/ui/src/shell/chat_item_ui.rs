@@ -1,32 +1,28 @@
-//! The chat header (breadcrumb, title, chips, attention badges), its hover
-//! context card, and the side panel's sticky "Item" tab. All three read one
-//! [`ChatItemFacts`] sheet, so they cannot disagree.
+//! The chat header (breadcrumb, title, chips, attention badges) and its
+//! click-open Chat info popover: the chat's own facts (Reports to, where it
+//! runs, model, account, instructions received, admin, identifiers). Both read
+//! one [`ChatItemFacts`] sheet, so they cannot disagree. The chat's item lives
+//! in the side panel's Item tab (`details_tab_ui.rs`); PRs belong to the item
+//! and show there, never in the header (D-161).
 //!
-//! Hover and pin state is Shell-local and only notifies when the card's
-//! visibility actually changes; nothing here takes focus (the composer keeps
-//! the keyboard), and the facts come from the same state slices the old header
-//! already read, so the Shell's observer gating stays as it was.
+//! Nothing here takes focus (the composer keeps the keyboard), and the facts
+//! come from the same state slices the header always read, so the Shell's
+//! observer gating stays as it was.
 use super::*;
 use crate::components::shell_parts::section_label;
 
-use crate::chat_item::{CardTimer, ChatItemFacts, FactsInput, ItemSection, ManagerFacts, PathSegment, facts};
+use crate::chat_item::{ChatItemFacts, FactsInput, ItemSection, ManagerFacts, facts};
 use mast_proto::HarnessId;
 use crate::manager_models::{CatalogState, fallback_add_choices, harness_label, selectable_harnesses, worker_model_choices};
 use crate::work_outline::details_panel::{ChainEdit, edit_fallback_chain, fallback_chain_lines, hand_off_log_lines};
 use crate::work_outline::hints::{HintKey, WithHint};
 use crate::work_outline::model::OutlineChat;
-use crate::work_outline::required_actions::{RequestScope, SpaceSnapshot};
-use crate::work_outline::required_actions_view::{RequiredActionsEvent, RequiredActionsList};
 
 /// Height of the breadcrumb/title row the new header adds above the chips; the
 /// transcript's top fade clears it.
 pub(super) const CHAT_HEADER_TITLE_ROW_CLEARANCE: f32 = 28.0;
 /// The same with the breadcrumb stacked above the title.
 pub(super) const CHAT_HEADER_STACKED_CLEARANCE: f32 = 44.0;
-/// Chips shown for the chat; the card and the tab carry the rest.
-const CARD_WIDTH: f32 = 520.0;
-/// Rows of children listed before "+N more".
-const CHILD_ROWS: usize = 8;
 
 /// An engine error as one short line for a settings row: its first non-empty
 /// line, at most 160 characters.
@@ -59,29 +55,6 @@ pub(super) fn chip_palette(theme: &Theme, tone: ChipTone) -> (gpui::Hsla, gpui::
     }
 }
 
-/// The icon that leads each section label.
-fn section_icon(name: &str) -> &'static str {
-    match name {
-        "path" => crate::icons::FOLDER_WITH_FILES,
-        "instructions" => crate::icons::DOCUMENT,
-        "runs-in" => crate::icons::TERMINAL,
-        "model" => crate::icons::BOT,
-        "account" => crate::icons::KEY_MINIMALISTIC,
-        "links" => crate::icons::PULL_REQUEST,
-        "needs-you" => crate::icons::BELL,
-        "plan" => crate::icons::CHECKLIST,
-        "children" => crate::icons::LIST,
-        "wakes" => crate::icons::BELL,
-        "subagents" | "manager" => crate::icons::BOT,
-        "work-item" => crate::icons::PLUS,
-        _ => crate::icons::TAG,
-    }
-}
-
-/// The Item tab's chip: "Chat" while the Details tab leads the strip.
-pub(super) fn item_tab_label(details_present: bool) -> &'static str {
-    if details_present { "Chat" } else { "Item" }
-}
 
 /// Every chat as the work-outline components read it.
 pub(super) fn outline_chats(state: &AppState) -> Vec<OutlineChat> {
@@ -116,30 +89,6 @@ pub(super) fn outline_chats(state: &AppState) -> Vec<OutlineChat> {
         .collect()
 }
 
-/// The Item tab's embedded Needs-you list (the Details panel's Required
-/// Actions component, scoped to the chat's item and everything below it).
-pub(super) struct ItemNeeds {
-    key: (String, String),
-    list: Entity<RequiredActionsList>,
-    _subscription: Subscription,
-}
-
-/// Where a section list renders: the tab (full) or the hover card (condensed).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Surface {
-    Tab,
-    Card,
-}
-
-impl Surface {
-    fn prefix(self) -> &'static str {
-        match self {
-            Self::Tab => "chat-item",
-            Self::Card => "chat-item-card",
-        }
-    }
-}
-
 impl Shell {
     /// The selected chat's fact sheet (never fetches; the header-link cache is
     /// filled by `ensure_chat_header_links`).
@@ -160,7 +109,7 @@ impl Shell {
             .get(chat_id)
             .and_then(|entry| entry.status.as_ref())
             .map(crate::chat_metadata::HeaderLinks::from_status);
-        let mut facts = facts(&FactsInput {
+        Some(facts(&FactsInput {
             chat,
             checkout_target: state.selected_chat_diff_target(chat_id),
             space_path: space.map(|space| space.path.as_str()),
@@ -168,71 +117,7 @@ impl Shell {
             links: links.as_ref(),
             snapshot: snapshot.as_deref(),
             artifacts: artifacts.as_deref(),
-        });
-        // The PR cache is fresher than the chat-link sweep: overlay title and
-        // status from it (read-only; `ensure_item_pr_statuses` fetches).
-        for pr in &mut facts.prs {
-            if let Some(entry) = pr
-                .pull_request_ref()
-                .and_then(|pr_ref| state.github.status(&pr_ref))
-                && let crate::github::store::PrEntry::Ready {
-                    status, partial, ..
-                } = entry
-            {
-                pr.apply_summary(status, *partial);
-            }
-        }
-        Some(facts)
-    }
-
-    /// Ask the existing PR status fetch for every linked PR that is not
-    /// cached (or is stale). Never notifies; the chat redraws when the PR's
-    /// entry changes (the shell fingerprint covers the PR cache).
-    fn ensure_item_pr_statuses(&self, facts: &ChatItemFacts, cx: &mut App) {
-        for pr_ref in facts.prs.iter().filter_map(|pr| pr.pull_request_ref()) {
-            crate::github::store::request_status(&self.state, &pr_ref, false, cx);
-        }
-    }
-
-    // ----------------------------------------------------------------------
-    // Hover card state
-    // ----------------------------------------------------------------------
-
-    fn run_card_timer(&mut self, timer: Option<CardTimer>, cx: &mut Context<Self>) {
-        let Some(timer) = timer else {
-            return;
-        };
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(timer.delay_ms()))
-                .await;
-            this.update(cx, |this, cx| {
-                if this.chat_item_card.fire(timer) {
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn chat_item_header_hover(&mut self, on: bool, cx: &mut Context<Self>) {
-        let timer = self.chat_item_card.header_hover(on);
-        self.run_card_timer(timer, cx);
-    }
-
-    fn chat_item_card_hover(&mut self, on: bool, cx: &mut Context<Self>) {
-        let timer = self.chat_item_card.card_hover(on);
-        self.run_card_timer(timer, cx);
-    }
-
-    /// ⌥⌘I: pin the context card open, or release it.
-    pub(crate) fn toggle_chat_item_card_pin(&mut self, cx: &mut Context<Self>) {
-        if self.state.read(cx).selected_chat.is_none() {
-            return;
-        }
-        self.chat_item_card.toggle_pin();
-        cx.notify();
+        }))
     }
 
     /// Whether the side panel is currently open on the Item tab.
@@ -250,28 +135,50 @@ impl Shell {
         }
     }
 
-    /// Open the side panel on its Item tab (opening the panel if needed).
+    /// Open the side panel on its Item tab (opening the panel if needed). A
+    /// chat without an item has no Item tab: its Chat info opens instead.
     pub(crate) fn open_item_tab(&mut self, cx: &mut Context<Self>) {
         if self.active_chat.is_empty() {
+            return;
+        }
+        if !self.item_tab_present(cx) {
+            self.open_chat_info(cx);
             return;
         }
         self.leave_overview_for_chat(cx);
         self.set_surfaces_open(true, cx);
         self.set_right_active(RightSurface::Item, cx);
-        let mut review_chats = vec![self.active_chat.clone()];
-        if let Some(facts) = self.chat_item_facts(&self.active_chat, cx)
-            && let Some(item) = facts.item
-        {
-            let state = self.state.read(cx);
-            let load = state.work_outline(&item.space_id);
-            let chats = load.snapshot().and_then(|snapshot| snapshot.items.iter().find(|row| row.id == item.item_id)).map(|item| item.chat_ids.clone()).unwrap_or_default();
-            for chat in &chats {
-                if !review_chats.contains(chat) { review_chats.push(chat.clone()); }
-            }
-        }
-        for chat_id in review_chats { self.load_branch_review_target(chat_id, cx); }
-        self.chat_item_card.dismiss();
         cx.notify();
+    }
+
+    /// ⌥⌘I: open the selected chat's Chat info popover, or close it.
+    pub(crate) fn toggle_chat_info(&mut self, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.state.read(cx).selected_chat.clone() else {
+            return;
+        };
+        if self.chat_info_menu.get().is_some_and(|owner| owner == &chat_id) {
+            self.close_chat_info(cx);
+        } else {
+            self.open_chat_info(cx);
+        }
+    }
+
+    /// Open the selected chat's Chat info popover (and load its branch
+    /// review target, for the popover's review link).
+    pub(crate) fn open_chat_info(&mut self, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.state.read(cx).selected_chat.clone() else {
+            return;
+        };
+        self.load_branch_review_target(chat_id.clone(), cx);
+        self.chat_info_menu.open(chat_id);
+        cx.notify();
+    }
+
+    pub(super) fn close_chat_info(&mut self, cx: &mut Context<Self>) {
+        if self.chat_info_menu.begin_close() {
+            popover::reap_popup(cx, |shell: &mut Self| &mut shell.chat_info_menu);
+            cx.notify();
+        }
     }
 
     // ----------------------------------------------------------------------
@@ -302,8 +209,9 @@ impl Shell {
     }
 
     /// Metadata floating immediately under the overlaid titlebar: a trimmed
-    /// clickable breadcrumb, the title, the attention badges, and one chip row
-    /// (model, account, branch, PR, ticket). Participates in the column's flex
+    /// clickable breadcrumb, the title, the attention badges, the Chat info
+    /// button, and one chip row (model, account, branch, ticket). PRs belong
+    /// to the item and show in the Item tab (D-161). Participates in the column's flex
     /// sizing so wrapping chips never collide with the composer below.
     pub(super) fn render_chat_header_metadata(
         &mut self,
@@ -314,16 +222,11 @@ impl Shell {
         let _render_span = crate::startup_measurement::MeasurementSpan::new("chat_header");
         let chat_id = self.state.read(cx).selected_chat.clone()?;
         self.ensure_chat_header_links(chat_id.clone(), cx);
-        if self.chat_item_card_chat != chat_id {
-            self.chat_item_card_chat = chat_id.clone();
-            self.chat_item_card.dismiss();
+        if self.chat_info_menu.get().is_some_and(|owner| owner != &chat_id) {
+            self.chat_info_menu = Default::default();
         }
         let facts = self.chat_item_facts(&chat_id, cx)?;
-        self.ensure_item_pr_statuses(&facts, cx);
-        let card = self
-            .chat_item_card
-            .visible()
-            .then(|| self.render_item_card(&facts, theme, cx));
+        let info = self.render_chat_info_button(&facts, theme, cx);
         let crumbs = self.render_header_breadcrumb(&facts, theme, cx);
         let badges = self.render_header_badges(&facts, theme, cx);
         let admin_badge = self.render_admin_badge(&chat_id, "chat-header", theme, cx);
@@ -356,9 +259,6 @@ impl Shell {
         };
         Some(
             crate::components::shell_parts::chat_header_frame(theme)
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    this.chat_item_header_hover(*hovered, cx)
-                }))
                 // Looking at the header must never move the keyboard off the
                 // composer.
                 .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
@@ -385,6 +285,7 @@ impl Shell {
                         .children(admin_badge)
                         .children(directives)
                         .children(badges)
+                        .child(info)
                         .child(crate::components::shell_parts::chat_header_menu(theme)
                             .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                                 let closeable = crate::chat_closeout::is_closeout_candidate(this.state.read(cx).chats.iter()
@@ -395,7 +296,6 @@ impl Shell {
                             }))),
                 )
                 .child(chips)
-                .children(card)
                 .into_any_element(),
         )
     }
@@ -552,12 +452,13 @@ impl Shell {
                     tone: ChipTone,
                     label: String,
                     tooltip: String,
-                    url: Option<String>| {
+                    url: Option<String>,
+                    opens_info: bool| {
             let tooltip: SharedString = tooltip.into();
             let id: SharedString = format!("chat-header-chip-{key}").into();
             let selector = id.to_string();
             let icon_selector = format!("{selector}-icon");
-            let clickable = url.is_some();
+            let clickable = url.is_some() || opens_info;
             let (border, text) = chip_palette(theme, tone);
             crate::components::shell_parts::chat_header_chip(
                 id,
@@ -602,6 +503,10 @@ impl Shell {
                     this.open_web_reference(&url, external, window, cx)
                 }))
             })
+            // The chat's own facts open Chat info, where they are spelled out.
+            .when(opens_info, |chip| {
+                chip.on_click(cx.listener(|this, _, _, cx| this.open_chat_info(cx)))
+            })
         };
         let mut row = div()
             .debug_selector(|| "chat-header-chips".into())
@@ -625,6 +530,7 @@ impl Shell {
             facts.model.chip(),
             facts.model.tooltip.clone(),
             None,
+            true,
         ));
         if let Some(account) = &facts.account {
             row = row.child(chip(
@@ -634,6 +540,7 @@ impl Shell {
                 account.clone(),
                 format!("Agent account: {account}"),
                 None,
+                true,
             ));
         }
         if let Some(branch) = &facts.branch {
@@ -644,23 +551,7 @@ impl Shell {
                 branch.clone(),
                 format!("Branch: {branch}"),
                 None,
-            ));
-        }
-        for (ix, pr) in facts.prs.iter().enumerate() {
-            let label = if pr.number > 0 {
-                format!("PR #{}", pr.number)
-            } else {
-                "Pull request".into()
-            };
-            let tooltip = pr.title.clone().unwrap_or_else(|| pr.url.clone());
-            let url = (!pr.url.is_empty()).then(|| pr.url.clone());
-            row = row.child(chip(
-                format!("pr-{ix}"),
-                crate::icons::PULL_REQUEST,
-                ChipTone::Link,
-                label,
-                tooltip,
-                url,
+                true,
             ));
         }
         if let Some(ticket) = &facts.ticket {
@@ -674,6 +565,7 @@ impl Shell {
                     .clone()
                     .unwrap_or_else(|| ticket.identifier.clone()),
                 ticket.url.clone(),
+                false,
             ));
         }
         for review in &facts.reviews {
@@ -695,12 +587,225 @@ impl Shell {
                 "Waiting on background job {} on {}. The chat is woken when it finishes; it is not stalled.",
                 wait.name, wait.host
             );
-            row = row.child(chip("job-wait".into(), crate::icons::BOT, ChipTone::Warn, label, tooltip, None));
+            row = row.child(chip("job-wait".into(), crate::icons::BOT, ChipTone::Warn, label, tooltip, None, false));
         }
         if let Some(activity) = self.render_session_activity(&facts.chat_id, theme, cx) {
             row = row.child(activity);
         }
         row.into_any_element()
+    }
+
+    /// The header's ⓘ Chat info button: icon with a tooltip, labelled
+    /// "Chat info" in Guided. Its popover holds the chat's own facts.
+    fn render_chat_info_button(
+        &mut self,
+        facts: &ChatItemFacts,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let guided = theme.ui_style.behavior.labels == crate::ui_style::LabelMode::All;
+        let mut button = div()
+            .id("chat-header-info")
+            .debug_selector(|| "chat-header-info".into())
+            .relative()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(5.0))
+            .py(px(2.0))
+            .rounded(px(5.0))
+            .cursor_pointer()
+            .text_size(crate::typography::ui_rems(12.0))
+            .text_color(theme.text_muted)
+            .hover(|el| el.bg(theme.element_hover).text_color(theme.text))
+            .child(crate::icons::icon(crate::icons::INFO_CIRCLE).size(px(14.0)))
+            .when(guided, |el| el.child("Chat info"))
+            .when(!guided, |el| {
+                el.tooltip(|_, cx| {
+                    cx.new(|_| SurfaceTabTooltip {
+                        text: "Chat info (\u{2325}\u{2318}I)".into(),
+                    })
+                    .into()
+                })
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.chat_info_menu.note_trigger_press()),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.chat_info_menu.take_press_was_open() {
+                    this.close_chat_info(cx);
+                } else {
+                    this.open_chat_info(cx);
+                }
+            }));
+        if self.chat_info_menu.get().is_some() {
+            let card = self.render_chat_info_card(facts, theme, cx);
+            button = button.child(popover::anchored_menu_below_end(
+                "chat-info-popover",
+                card,
+                self.chat_info_menu.closing_since(),
+            ));
+        }
+        button.into_any_element()
+    }
+
+    /// The Chat info card: Reports to, review link, Runs in, Model, Account,
+    /// Instructions received, Admin, Identifiers and a Settings link. Every
+    /// row is labelled in every layout; nothing here repeats the Item tab.
+    fn render_chat_info_card(
+        &mut self,
+        facts: &ChatItemFacts,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let popup_theme = theme.for_popup();
+        let theme = &popup_theme;
+        let chat_id = facts.chat_id.clone();
+        let row = |key: &'static str, label: &'static str| {
+            div()
+                .debug_selector(move || format!("chat-info-{key}"))
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(86.0))
+                        .text_color(theme.text_faint)
+                        .child(label),
+                )
+        };
+        let value = |text: String, muted: bool| {
+            crate::components::shell_parts::panel_text(theme, text, muted)
+                .flex_1()
+                .min_w_0()
+        };
+        let mut card = popover::popover_card(theme)
+            .w(px(380.0))
+            .max_h(px(480.0))
+            .id("chat-info-card")
+            .overflow_y_scroll()
+            .debug_selector(|| "chat-info-card".into())
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .text_size(crate::typography::ui_rems(12.0))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_chat_info(cx)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_color(theme.text)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Chat info"),
+            );
+
+        if let Some((parent_id, parent_title, kind)) = self.reports_to(&chat_id, cx) {
+            card = card.child(
+                row("reports-to", "Reports to").child(
+                    crate::components::shell_parts::panel_link(theme, "chat-info-reports-to-link".into(), theme.accent, false)
+                        .child(format!("{parent_title} ({kind})"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_chat_info(cx);
+                            this.open_chat(parent_id.clone(), cx)
+                        })),
+                ),
+            );
+        }
+
+        let mut runs = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0));
+        if let Some(path) = &facts.runs_in {
+            runs = runs.child(value(path.clone(), false));
+        }
+        if let Some(branch) = &facts.branch {
+            runs = runs.child(value(format!("\u{2387} {branch}"), true));
+        }
+        if let Some(root) = &facts.execution_root {
+            let label = format!("Execution root: {root}");
+            let selector = format!("chat-info-execution-root:{label}");
+            runs = runs.child(div().debug_selector(move || selector.clone()).child(value(label, true)));
+        }
+        if facts.runs_in.is_none() && facts.branch.is_none() {
+            runs = runs.child(value("Not started yet".into(), true));
+        }
+        card = card.child(row("runs-in", "Runs in").child(runs));
+
+        // A chat with an item reviews through the Item tab's action bar.
+        if facts.item.is_none() && self.branch_review_target(&chat_id).is_some() {
+            let exists = self
+                .branch_review_target(&chat_id)
+                .and_then(|target| self.existing_branch_review(&chat_id, target, cx))
+                .is_some();
+            let review_chat = chat_id.clone();
+            card = card.child(
+                row("review", "Review").child(
+                    crate::components::shell_parts::panel_link(theme, "chat-info-review-work".into(), theme.accent, false)
+                        .child(if exists { "Open review" } else { "Review this work" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_chat_info(cx);
+                            this.open_branch_review_for_chat(review_chat.clone(), cx)
+                        })),
+                ),
+            );
+        }
+
+        let model_differs = facts.model.ran && facts.model.configured.is_some();
+        let model = format!(
+            "{} \u{b7} {}",
+            facts.model.label.clone().unwrap_or_else(|| "default".into()),
+            facts.model.detail()
+        );
+        card = card.child(
+            row("model", "Model")
+                .child(value(model, true).when(model_differs, |el| el.text_color(theme.warning))),
+        );
+        card = card.child(row("account", "Account").child(value(
+            facts.account.clone().unwrap_or_else(|| "Default login".into()),
+            facts.account.is_none(),
+        )));
+
+        let status = self.render_chat_instruction_status(&chat_id, theme, cx);
+        let proposals = self.render_chat_proposal_status(&chat_id, theme, cx);
+        if status.is_some() || proposals.is_some() {
+            card = card.child(
+                row("instructions", "Instructions").child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .children(status)
+                        .children(proposals),
+                ),
+            );
+        }
+
+        if let Some(admin) = self.render_item_tab_admin(&chat_id, theme, cx) {
+            card = card.child(row("admin", "Admin").child(admin));
+        }
+
+        card = card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(div().text_color(theme.text_faint).child("Identifiers"))
+                .child(self.render_identifiers(facts, theme, cx)),
+        );
+        card = card.child(
+            crate::components::shell_parts::panel_link(theme, "chat-info-settings".into(), theme.accent, false)
+                .child("Chat settings\u{2026}")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_chat_info(cx);
+                    this.add_settings_surface(cx);
+                })),
+        );
+        card.into_any_element()
     }
 
     pub(super) fn close_session_activity_menu(&mut self, cx: &mut Context<Self>) {
@@ -848,220 +953,6 @@ impl Shell {
         Some(pill.into_any_element())
     }
 
-    // ----------------------------------------------------------------------
-    // Hover card
-    // ----------------------------------------------------------------------
-
-    fn render_item_card(
-        &mut self,
-        facts: &ChatItemFacts,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pinned = self.chat_item_card.pinned();
-        let body = self.render_item_sections(facts, Surface::Card, theme, cx);
-        crate::components::shell_parts::item_hover_card(theme, CARD_WIDTH)
-            .on_hover(
-                cx.listener(|this, hovered: &bool, _, cx| this.chat_item_card_hover(*hovered, cx)),
-            )
-            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-                window.prevent_default()
-            })
-            .child(body)
-            .child(
-                crate::components::shell_parts::item_card_footer(theme, pinned),
-            )
-            .into_any_element()
-    }
-
-    // ----------------------------------------------------------------------
-    // Item tab
-    // ----------------------------------------------------------------------
-
-    /// The sticky first chip of the right pane's tab strip.
-    pub(super) fn render_item_tab_chip(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::of(cx).clone();
-        let active = self.resolved_right_active(cx) == RightSurface::Item;
-        let needs_you = self
-            .chat_item_facts(&self.active_chat.clone(), cx)
-            .and_then(|facts| facts.item)
-            .is_some_and(|item| item.attention_count() + item.question_count() > 0);
-        // "Chat" while the Details tab leads the strip.
-        let label = item_tab_label(self.details_tab_present(cx));
-        crate::components::shell_parts::panel_tab(&theme, "right-surface-item-tab", label, label.into(), active)
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.set_right_active(RightSurface::Item, cx);
-            }))
-            .when(needs_you, |el| {
-                el.child(
-                    div()
-                        .debug_selector(|| "right-surface-item-dot".into())
-                        .child(crate::status_style::indicator_for_theme(crate::status_style::Status::Waiting, &theme)),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// The Item tab's body: path, the Needs-you block, the team roll-up, then
-    /// one-line accordion rows that expand in place.
-    pub(super) fn render_item_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::of(cx).clone();
-        let chat_id = self.active_chat.clone();
-        let Some(facts) = self.chat_item_facts(&chat_id, cx) else {
-            return div().size_full().into_any_element();
-        };
-        self.ensure_item_pr_statuses(&facts, cx);
-        let body = self.render_item_tab_sections(&facts, &theme, cx);
-        let focus = self.team_panel_focus(cx);
-        self.panel_root("chat-item-tab", focus, body, cx)
-    }
-
-    /// The Needs-you list for `(space, item)`, created on first use and fed
-    /// from the current state.
-    fn item_needs_list(
-        &mut self,
-        space_id: &str,
-        item_id: &str,
-        cx: &mut Context<Self>,
-    ) -> Entity<RequiredActionsList> {
-        let key = (space_id.to_owned(), item_id.to_owned());
-        let list = match &self.item_needs {
-            Some(needs) if needs.key == key => needs.list.clone(),
-            _ => {
-                let scope = RequestScope::Subtree {
-                    space_id: key.0.clone(),
-                    item_id: key.1.clone(),
-                };
-                let state = self.state.clone();
-                let list = cx.new(|cx| RequiredActionsList::new(state, scope, false, cx));
-                let weak = cx.weak_entity();
-                list.update(cx, |list, _| list.shell = Some(weak));
-                let subscription = cx.subscribe(&list, |this, _, event, cx| match event {
-                    RequiredActionsEvent::OpenChat(chat_id) => this.open_chat(chat_id.clone(), cx),
-                    RequiredActionsEvent::OpenItem { space_id, item_id } => {
-                        this.open_work_item_in_overview(space_id.clone(), item_id.clone(), cx)
-                    }
-                    RequiredActionsEvent::OpenDirectiveDiff { space_id, item_id } => {
-                        this.open_directive_diff(space_id.clone(), item_id.clone(), cx)
-                    }
-                    RequiredActionsEvent::OpenDirectives { space_id, item_id } => {
-                        this.open_directives_in_overview(space_id.clone(), item_id.clone(), cx)
-                    }
-                    RequiredActionsEvent::OpenProposals { .. } | RequiredActionsEvent::Close => {}
-                });
-                self.item_needs = Some(ItemNeeds {
-                    key,
-                    list: list.clone(),
-                    _subscription: subscription,
-                });
-                list
-            }
-        };
-        let (spaces, chats) = {
-            let state = self.state.read(cx);
-            let spaces: Vec<SpaceSnapshot> = state
-                .work_outline(space_id)
-                .snapshot()
-                .map(|snapshot| SpaceSnapshot {
-                    space_id: space_id.to_owned(),
-                    label: state
-                        .space_row(space_id)
-                        .map(|space| space.display_name().to_owned())
-                        .unwrap_or_default(),
-                    snapshot: snapshot.clone(),
-                })
-                .into_iter()
-                .collect();
-            let chats = outline_chats(state);
-            (spaces, chats)
-        };
-        list.update(cx, |list, _| {
-            list.set_data(spaces, std::sync::Arc::new(chats))
-        });
-        list
-    }
-
-    /// One accordion row: icon, label, a one-line summary and a chevron; the
-    /// `body` shows only while the row is open.
-    #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
-    pub(super) fn item_accordion(
-        &mut self,
-        name: &'static str,
-        label: &'static str,
-        summary: String,
-        warn: bool,
-        body: Option<AnyElement>,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let open = self.item_tab_open.contains(name);
-        let selector = format!("chat-item-{name}");
-        div()
-            .debug_selector(move || selector.clone())
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(
-                crate::components::shell_parts::item_accordion_header(theme, name, label, summary, warn, open, section_icon(name))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.item_tab_open.remove(name) {
-                            this.item_tab_open.insert(name);
-                        }
-                        cx.notify();
-                    })),
-            )
-            .when(open, |el| {
-                el.children(body.map(|body| div().pl(px(15.0)).child(body)))
-            })
-            .into_any_element()
-    }
-
-    /// The chat's running subagents, one row each; a click does what the
-    /// spawn chip does. `None` while nothing runs.
-    fn render_item_tab_subagents(
-        &mut self,
-        chat_id: &str,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let running = self.state.read(cx).running_subagents(chat_id);
-        if running.is_empty() {
-            return None;
-        }
-        let status = crate::status_style::Status::Working;
-        let color = crate::status_style::status_style(status, theme.appearance).color;
-        let mut block = crate::components::linear_parts::team_column(theme, true)
-            .debug_selector(|| "chat-item-subagents".into())
-            .child(section_label(
-                theme,
-                section_icon("subagents"),
-                "Running subagents",
-                "chat-item-subagents-icon".into(),
-            ));
-        for subagent in running {
-            let doc_id = subagent.doc_id;
-            let indicator = crate::components::shell_parts::activity_indicator(
-                status,
-                format!("chat-item-subagent-status-{doc_id}"),
-                theme,
-                cx.entity_id(),
-                cx,
-            );
-            let open = subagent.open;
-            block = block.child(
-                crate::components::shell_parts::worker_row(theme, format!("chat-item-subagent-{doc_id}"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.handle_transcript_event(&open, cx)))
-                    .child(
-                        crate::components::linear_parts::team_worker_header(theme)
-                            .child(div().flex_none().child(indicator))
-                            .child(crate::components::shell_parts::worker_title(theme, subagent.title))
-                            .child(crate::components::shell_parts::worker_metadata("running".into(), color)),
-                    ),
-            );
-        }
-        Some(block.into_any_element())
-    }
 
     /// The project Manager's read-only switch, worker model and hand-off log.
     /// They write through the same user-only setters as the Details panel.
@@ -1203,7 +1094,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(section_label(theme, section_icon("manager"), "Manager", "chat-item-manager-icon".into()))
+            .child(section_label(theme, crate::icons::BOT, "Manager", "chat-item-manager-icon".into()))
             .child(
                 div()
                     .debug_selector(move || format!("chat-item-manager-read-only:{}", if read_only { "On" } else { "Off" }))
@@ -1376,781 +1267,6 @@ impl Shell {
         })
         .detach();
     }
-
-    fn render_item_tab_sections(
-        &mut self,
-        facts: &ChatItemFacts,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let text = |value: String| crate::components::shell_parts::panel_text(theme, value, false);
-        let muted = |value: String| crate::components::shell_parts::panel_text(theme, value, true);
-        let link = |id: String, color: gpui::Hsla, underline: bool| crate::components::shell_parts::panel_link(theme, id, color, underline);
-        let mut col = div().flex().flex_col().gap(px(10.0));
-        if let Some((parent_id, parent_title, kind)) = self.reports_to(&facts.chat_id, cx) {
-            col = col.child(
-                div()
-                    .debug_selector(|| "chat-item-reports-to".into())
-                    .flex()
-                    .flex_row()
-                    .gap(px(4.0))
-                    .child(muted("Reports to:".into()))
-                    .child(
-                        link("chat-item-reports-to-link".into(), theme.accent, false)
-                            .child(format!("{parent_title} ({kind})"))
-                            .on_click(cx.listener(move |this, _, _, cx| this.open_chat(parent_id.clone(), cx))),
-                    ),
-            );
-        }
-        let review_chat = self.branch_review_target(&facts.chat_id).map(|_| facts.chat_id.clone()).or_else(|| {
-            let item = facts.item.as_ref()?;
-            let state = self.state.read(cx);
-            let load = state.work_outline(&item.space_id);
-            let snapshot = load.snapshot()?;
-            let item = snapshot.items.iter().find(|row| row.id == item.item_id)?;
-            item.chat_ids.iter().find(|chat_id| self.branch_review_target(chat_id).is_some()).cloned()
-        });
-        if let Some(chat_id) = review_chat {
-            let exists = self.branch_review_target(&chat_id).and_then(|target| self.existing_branch_review(&chat_id, target, cx)).is_some();
-            col = col.child(link("chat-item-review-work".into(), theme.accent, false)
-                .child(if exists { "Open review" } else { "Review this work" })
-                .on_click(cx.listener(move |this, _, _, cx| this.open_branch_review_for_chat(chat_id.clone(), cx))));
-        }
-
-        // Path.
-        if let Some(item) = &facts.item {
-            col = col.child(
-                div()
-                    .debug_selector(|| "chat-item-path".into())
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(section_label(
-                        theme,
-                        section_icon("path"),
-                        "Path",
-                        "chat-item-path-icon".into(),
-                    ))
-                    .child(self.render_item_path(item, theme, cx)),
-            );
-        }
-
-        // Admin: the grant badge (with Revoke) or the Grant link.
-        if let Some(block) = self.render_item_tab_admin(&facts.chat_id, theme, cx) {
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(section_label(
-                        theme,
-                        crate::icons::SHIELD,
-                        "Admin",
-                        "chat-item-admin-icon".into(),
-                    ))
-                    .child(block),
-            );
-        }
-
-        // Needs you: the grouped cards, inline actions, on top.
-        if let Some(item) = &facts.item {
-            let list = self.item_needs_list(&item.space_id, &item.item_id, cx);
-            let open = list.read(cx).rows().open.len();
-            col = col.child(
-                crate::components::shell_parts::item_needs_card(theme, open)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(section_label(
-                                theme,
-                                section_icon("needs-you"),
-                                "Needs you",
-                                "chat-item-needs-you-icon".into(),
-                            ))
-                            .when(open > 0, |el| {
-                                el.child(
-                                    crate::components::shell_parts::item_needs_count(theme, open),
-                                )
-                            }),
-                    )
-                    .child(list),
-            );
-        }
-
-        // Team roll-up and the first workers.
-        let team = self.team_facts(&facts.chat_id, cx);
-        if !team.is_empty() {
-            col = col.child(self.render_item_tab_team(&team, theme, cx));
-            col = col.child(self.render_item_tab_wake(&facts.chat_id, theme, cx));
-        }
-
-        // Running subagents.
-        if let Some(block) = self.render_item_tab_subagents(&facts.chat_id, theme, cx) {
-            col = col.child(block);
-        }
-
-        // Instructions.
-        if let Some(item) = &facts.item {
-            let space_id = item.space_id.clone();
-            let item_id = item.item_id.clone();
-            let summary = if item.instructions.inherited > 0 {
-                format!(
-                    "{} own \u{b7} +{} inherited",
-                    item.instructions.own, item.instructions.inherited
-                )
-            } else {
-                format!("{} own", item.instructions.own)
-            };
-            let drift = item.instructions.drift;
-            let summary = if drift {
-                format!("{summary} \u{b7} changed")
-            } else {
-                summary
-            };
-            let body = self.item_tab_open.contains("instructions").then(|| {
-                let status = self.render_chat_instruction_status(&facts.chat_id, theme, cx);
-                let proposals = self.render_chat_proposal_status(&facts.chat_id, theme, cx);
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .children(item.instructions.entries.iter().map(|entry| {
-                        crate::components::shell_parts::instruction_entry(theme, entry)
-                    }))
-                    .child(
-                        link("chat-item-instructions-edit".into(), theme.success, false)
-                            .child("Edit")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_work_item_in_overview(
-                                    space_id.clone(),
-                                    item_id.clone(),
-                                    cx,
-                                )
-                            })),
-                    )
-                    .children(status)
-                    .children(proposals)
-                    .into_any_element()
-            });
-            col = col.child(self.item_accordion(
-                "instructions",
-                "Instructions",
-                summary,
-                drift,
-                body,
-                theme,
-                cx,
-            ));
-        }
-
-        // Runs in.
-        let mut runs_summary = match (&facts.runs_in, &facts.branch) {
-            (Some(path), Some(branch)) => format!("{path} \u{b7} \u{2387} {branch}"),
-            (Some(path), None) => path.clone(),
-            (None, Some(branch)) => format!("\u{2387} {branch}"),
-            (None, None) => "Not started yet".to_owned(),
-        };
-        if let Some(root) = &facts.execution_root {
-            runs_summary.push_str(&format!(" \u{b7} execution root: {root}"));
-        }
-        let body = self.item_tab_open.contains("runs-in").then(|| {
-            let mut block = div().flex().flex_col().gap(px(2.0));
-            if let Some(path) = &facts.runs_in {
-                block = block.child(text(path.clone()));
-            }
-            if let Some(branch) = &facts.branch {
-                block = block.child(muted(format!("\u{2387} {branch}")));
-            }
-            if let Some(root) = &facts.execution_root {
-                let label = format!("Execution root: {root}");
-                let selector = format!("chat-item-execution-root:{label}");
-                block = block.child(
-                    div()
-                        .debug_selector(move || selector.clone())
-                        .child(muted(label)),
-                );
-            }
-            if facts.runs_in.is_none() && facts.branch.is_none() {
-                block = block.child(muted("Not started yet".into()));
-            }
-            block.into_any_element()
-        });
-        col = col.child(self.item_accordion(
-            "runs-in",
-            "Runs in",
-            runs_summary,
-            false,
-            body,
-            theme,
-            cx,
-        ));
-
-        // Model.
-        let model_differs = facts.model.ran && facts.model.configured.is_some();
-        let model_summary = format!(
-            "{} \u{b7} {}",
-            facts
-                .model
-                .label
-                .clone()
-                .unwrap_or_else(|| "default".into()),
-            facts.model.detail()
-        );
-        let body = self.item_tab_open.contains("model").then(|| {
-            muted(model_summary.clone())
-                .when(model_differs, |el| el.text_color(theme.warning))
-                .into_any_element()
-        });
-        col = col.child(self.item_accordion(
-            "model",
-            "Model",
-            model_summary.clone(),
-            model_differs,
-            body,
-            theme,
-            cx,
-        ));
-
-        // Account.
-        let account_summary = facts
-            .account
-            .clone()
-            .unwrap_or_else(|| "Default login".into());
-        let body = self
-            .item_tab_open
-            .contains("account")
-            .then(|| match &facts.account {
-                Some(account) => crate::components::shell_parts::item_account_badge(theme, account.clone()).into_any_element(),
-                None => muted("Default login".into()).into_any_element(),
-            });
-        col = col.child(self.item_accordion(
-            "account",
-            "Account",
-            account_summary,
-            false,
-            body,
-            theme,
-            cx,
-        ));
-
-        // Links.
-        if facts.item.is_some() && (!facts.prs.is_empty() || facts.ticket.is_some()) {
-            let mut parts: Vec<String> = facts
-                .prs
-                .iter()
-                .map(|pr| {
-                    if pr.number > 0 {
-                        format!("PR #{}", pr.number)
-                    } else {
-                        "Pull request".to_owned()
-                    }
-                })
-                .collect();
-            if let Some(ticket) = &facts.ticket {
-                parts.push(ticket.identifier.clone());
-            }
-            let body = self.item_tab_open.contains("links").then(|| {
-                let mut block = div().flex().flex_col().gap(px(2.0));
-                for (ix, pr) in facts.prs.iter().enumerate() {
-                    let url = pr.url.clone();
-                    block = block.child(
-                        pr_link_row(format!("chat-item-pr-{ix}"), pr, theme).on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                let external = window.modifiers().secondary();
-                                this.open_web_reference(&url, external, window, cx)
-                            },
-                        )),
-                    );
-                }
-                if let Some(ticket) = &facts.ticket {
-                    let url = ticket.url.clone();
-                    block = block.child(
-                        ticket_link_row("chat-item-ticket".into(), ticket, theme).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                if let Some(url) = &url {
-                                    let external = window.modifiers().secondary();
-                                    this.open_web_reference(url, external, window, cx)
-                                }
-                            }),
-                        ),
-                    );
-                }
-                block.into_any_element()
-            });
-            col = col.child(self.item_accordion(
-                "links",
-                "Links",
-                parts.join(" \u{b7} "),
-                false,
-                body,
-                theme,
-                cx,
-            ));
-        }
-
-        // Plan.
-        if let Some(plan) = facts.item.as_ref().and_then(|item| item.plan.as_ref()) {
-            let id = plan.artifact_id.clone();
-            let changed = crate::artifacts::questions_ui::list_marker(
-                &plan.artifact_id,
-                plan.revision,
-                &crate::settings::current(cx).artifact_last_viewed,
-            );
-            let summary = format!("{} \u{b7} rev {}", plan.title, plan.revision);
-            let body = self.item_tab_open.contains("plan").then(|| {
-                link("chat-item-plan-open".into(), theme.text, true)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(SharedString::from(summary.clone()))
-                    .children(changed.map(|(from, to)| {
-                        crate::artifacts::questions_ui::changed_dot(
-                            "chat-item-plan-changed".to_owned(),
-                            from,
-                            to,
-                            theme,
-                        )
-                    }))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_artifact(id.clone(), window, cx)
-                    }))
-                    .into_any_element()
-            });
-            col = col.child(self.item_accordion(
-                "plan",
-                "Plan",
-                summary.clone(),
-                false,
-                body,
-                theme,
-                cx,
-            ));
-        }
-
-        // Children.
-        if let Some(item) = &facts.item
-            && !item.children.is_empty()
-        {
-            let done = item.children.iter().filter(|child| child.done).count();
-            let summary = format!("{} \u{b7} {done} done", item.children.len());
-            let body = self.item_tab_open.contains("children").then(|| {
-                let mut block = div().flex().flex_col().gap(px(2.0));
-                for child in item.children.iter().take(CHILD_ROWS) {
-                    let space_id = item.space_id.clone();
-                    let child_id = child.id.clone();
-                    let glyph = if child.done {
-                        crate::icons::icon(crate::icons::CHECK)
-                            .size(px(10.0))
-                            .text_color(theme.success)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex_none()
-                            .size(px(8.0))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(theme.text_muted)
-                            .into_any_element()
-                    };
-                    block = block.child(
-                        link(format!("chat-item-child-{}", child.id), theme.text, true)
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().w(px(10.0)).flex().justify_center().child(glyph))
-                            .child(SharedString::from(
-                                if child.title.trim().is_empty() {
-                                    "Untitled"
-                                } else {
-                                    child.title.as_str()
-                                }
-                                .to_owned(),
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_work_item_in_overview(
-                                    space_id.clone(),
-                                    child_id.clone(),
-                                    cx,
-                                )
-                            })),
-                    );
-                }
-                if item.children.len() > CHILD_ROWS {
-                    block =
-                        block.child(muted(format!("+{} more", item.children.len() - CHILD_ROWS)));
-                }
-                block.into_any_element()
-            });
-            col = col.child(
-                self.item_accordion("children", "Children", summary, false, body, theme, cx),
-            );
-        }
-
-        // No item: the way in.
-        if facts.item.is_none() {
-            let chat_id = facts.chat_id.clone();
-            col = col.child(
-                div()
-                    .debug_selector(|| "chat-item-work-item".into())
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(section_label(
-                        theme,
-                        section_icon("work-item"),
-                        "Work item",
-                        "chat-item-work-item-icon".into(),
-                    ))
-                    .child(muted("No item. This chat is only in its Space.".into()))
-                    .child(
-                        link("chat-item-add-to-outline".into(), theme.success, false)
-                            .child("Add to outline")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.reveal_chat_in_outline(&chat_id, window, cx)
-                            })),
-                    ),
-            );
-        }
-
-        let id_summary = format!("Chat {}", facts.chat_id.chars().take(8).collect::<String>());
-        let body = self
-            .item_tab_open
-            .contains("identifiers")
-            .then(|| self.render_identifiers(facts, theme, cx));
-        col = col.child(self.item_accordion(
-            "identifiers",
-            "Identifiers",
-            id_summary,
-            false,
-            body,
-            theme,
-            cx,
-        ));
-        col.into_any_element()
-    }
-
-    // ----------------------------------------------------------------------
-    // Shared sections
-    // ----------------------------------------------------------------------
-
-    fn render_item_sections(
-        &mut self,
-        facts: &ChatItemFacts,
-        surface: Surface,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let prefix = surface.prefix();
-        let tab = surface == Surface::Tab;
-        let section = |name: &'static str, label: &'static str| {
-            let selector = format!("{prefix}-{name}");
-            let icon_selector = format!("{prefix}-{name}-icon");
-            let icon_path = section_icon(name);
-            div()
-                .debug_selector(move || selector.clone())
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(section_label(theme, icon_path, label, icon_selector))
-        };
-        let text = |value: String| crate::components::shell_parts::panel_text(theme, value, false);
-        let muted = |value: String| crate::components::shell_parts::panel_text(theme, value, true);
-        // Content links read as primary text with an underline; actions
-        // (Edit, Answer, Add to outline) take the success tone.
-        let link_with = |id: String, label: &'static str, color: gpui::Hsla, underline: bool| {
-            crate::components::shell_parts::panel_link(theme, id, color, underline)
-                .when(!label.is_empty(), |el| el.child(label))
-        };
-        let link = |id: String, label: &'static str| link_with(id, label, theme.text, true);
-        let action_link =
-            |id: String, label: &'static str| link_with(id, label, theme.success, false);
-        let mut col = div().flex().flex_col().gap(px(12.0));
-
-        // Path (the tab prints it in full; the card's header already shows it).
-        if tab && let Some(item) = &facts.item {
-            col = col.child(section("path", "Path").child(self.render_item_path(item, theme, cx)));
-        }
-
-        // Instructions.
-        if let Some(item) = &facts.item {
-            let space_id = item.space_id.clone();
-            let item_id = item.item_id.clone();
-            let summary = if item.instructions.inherited > 0 {
-                format!(
-                    "{} own \u{b7} +{} inherited",
-                    item.instructions.own, item.instructions.inherited
-                )
-            } else {
-                format!("{} own", item.instructions.own)
-            };
-            let status = self.render_chat_instruction_status(&facts.chat_id, theme, cx);
-            let proposals = self.render_chat_proposal_status(&facts.chat_id, theme, cx);
-            col = col.child(
-                section("instructions", "Instructions")
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(if item.instructions.drift {
-                                muted(format!("{summary} \u{b7} changed")).text_color(theme.warning)
-                            } else {
-                                muted(format!("{summary} \u{b7} up to date"))
-                            })
-                            .child(
-                                action_link(format!("{prefix}-instructions-edit"), "Edit")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_work_item_in_overview(
-                                            space_id.clone(),
-                                            item_id.clone(),
-                                            cx,
-                                        )
-                                    })),
-                            ),
-                    )
-                    .children(status)
-                    .children(proposals),
-            );
-        }
-
-        // Runs in, model and account: the card leaves them to the header chips.
-        if tab {
-            let runs_in = {
-                let mut block = section("runs-in", "Runs in");
-                if let Some(path) = &facts.runs_in {
-                    block = block.child(text(path.clone()));
-                }
-                if let Some(branch) = &facts.branch {
-                    block = block.child(muted(format!("\u{2387} {branch}")));
-                }
-                if let Some(root) = &facts.execution_root {
-                    block = block.child(muted(format!("Execution root: {root}")));
-                }
-                if facts.runs_in.is_none() && facts.branch.is_none() {
-                    block = block.child(muted("Not started yet".into()));
-                }
-                block
-            };
-            col = col.child(runs_in);
-
-            // Model and account.
-            let model_differs = facts.model.ran && facts.model.configured.is_some();
-            col = col.child(
-                section("model", "Model").child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_baseline()
-                        .gap(px(6.0))
-                        .child(text(
-                            facts
-                                .model
-                                .label
-                                .clone()
-                                .unwrap_or_else(|| "default".into()),
-                        ))
-                        .child(
-                            muted(format!("\u{b7} {}", facts.model.detail()))
-                                .when(model_differs, |el| el.text_color(theme.warning)),
-                        ),
-                ),
-            );
-            col = col.child(
-                section("account", "Account").child(match &facts.account {
-                    Some(account) => crate::components::shell_parts::item_account_badge(theme, account.clone()),
-                    None => muted("Default login".into()),
-                }),
-            );
-        }
-
-        // Links.
-        if let Some(item) = &facts.item
-            && (!facts.prs.is_empty() || facts.ticket.is_some())
-        {
-            let _ = item;
-            let mut block = section("links", "Links");
-            for (ix, pr) in facts.prs.iter().enumerate() {
-                let url = pr.url.clone();
-                block = block.child(
-                    pr_link_row(format!("{prefix}-pr-{ix}"), pr, theme).on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            let external = window.modifiers().secondary();
-                            this.open_web_reference(&url, external, window, cx)
-                        },
-                    )),
-                );
-            }
-            if let Some(ticket) = &facts.ticket {
-                let url = ticket.url.clone();
-                block = block.child(
-                    ticket_link_row(format!("{prefix}-ticket"), ticket, theme).on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            if let Some(url) = &url {
-                                let external = window.modifiers().secondary();
-                                this.open_web_reference(url, external, window, cx)
-                            }
-                        }),
-                    ),
-                );
-            }
-            col = col.child(block);
-        }
-
-        // Needs you.
-        if let Some(item) = &facts.item
-            && !item.actions.is_empty()
-        {
-            let mut block = section("needs-you", "Needs you");
-            for (ix, action) in item.actions.iter().enumerate() {
-                let space_id = item.space_id.clone();
-                let item_id = item.item_id.clone();
-                block = block.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_color(if action.plan_question {
-                                    theme.accent
-                                } else {
-                                    theme.warning
-                                })
-                                .child(if action.plan_question {
-                                    "\u{25cf}"
-                                } else {
-                                    "\u{26a0}"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(text(action.text.clone())),
-                        )
-                        .child(
-                            action_link(format!("{prefix}-answer-{ix}"), "Answer").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.open_work_item_in_overview(
-                                        space_id.clone(),
-                                        item_id.clone(),
-                                        cx,
-                                    )
-                                }),
-                            ),
-                        ),
-                );
-            }
-            col = col.child(block);
-        }
-
-        // Plan.
-        if let Some(plan) = facts.item.as_ref().and_then(|item| item.plan.as_ref()) {
-            let id = plan.artifact_id.clone();
-            let changed = crate::artifacts::questions_ui::list_marker(
-                &plan.artifact_id,
-                plan.revision,
-                &crate::settings::current(cx).artifact_last_viewed,
-            );
-            col = col.child(
-                section("plan", "Plan").child(
-                    link(format!("{prefix}-plan-open"), "")
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(SharedString::from(format!(
-                            "{} \u{b7} rev {}",
-                            plan.title, plan.revision
-                        )))
-                        .children(changed.map(|(from, to)| {
-                            crate::artifacts::questions_ui::changed_dot(
-                                format!("{prefix}-plan-changed"),
-                                from,
-                                to,
-                                theme,
-                            )
-                        }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_artifact(id.clone(), window, cx)
-                        })),
-                ),
-            );
-        }
-
-        // Children (the tab only).
-        if tab
-            && let Some(item) = &facts.item
-            && !item.children.is_empty()
-        {
-            let mut block = section("children", "Children");
-            for child in item.children.iter().take(CHILD_ROWS) {
-                let space_id = item.space_id.clone();
-                let child_id = child.id.clone();
-                let glyph = if child.done {
-                    crate::icons::icon(crate::icons::CHECK)
-                        .size(px(10.0))
-                        .text_color(theme.success)
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex_none()
-                        .size(px(8.0))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(theme.text_muted)
-                        .into_any_element()
-                };
-                block = block.child(
-                    link(format!("{prefix}-child-{}", child.id), "")
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(div().w(px(10.0)).flex().justify_center().child(glyph))
-                        .child(SharedString::from(
-                            if child.title.trim().is_empty() {
-                                "Untitled"
-                            } else {
-                                child.title.as_str()
-                            }
-                            .to_owned(),
-                        ))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_work_item_in_overview(space_id.clone(), child_id.clone(), cx)
-                        })),
-                );
-            }
-            if item.children.len() > CHILD_ROWS {
-                block = block.child(muted(format!("+{} more", item.children.len() - CHILD_ROWS)));
-            }
-            col = col.child(block);
-        }
-
-        // No item: the way in.
-        if facts.item.is_none() {
-            let chat_id = facts.chat_id.clone();
-            col = col.child(
-                section("work-item", "Work item")
-                    .child(muted("No item. This chat is only in its Space.".into()))
-                    .child(
-                        action_link(format!("{prefix}-add-to-outline"), "Add to outline").on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.reveal_chat_in_outline(&chat_id, window, cx)
-                            }),
-                        ),
-                    ),
-            );
-        }
-        // Identifiers (the tab only): chat id, harness session id, workspace.
-        if tab {
-            col = col.child(self.render_identifiers(facts, theme, cx));
-        }
-        col.into_any_element()
-    }
-
     /// Copy one identifier; its button flips to "Copied" for ~1.2s.
     pub(crate) fn copy_identifier(&mut self, key: &str, value: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(value));
@@ -2190,14 +1306,14 @@ impl Shell {
             ("workspace", "Workspace", workspace),
         ];
         let mut block = div()
-            .debug_selector(|| "chat-item-identifiers".into())
+            .debug_selector(|| "chat-info-identifiers".into())
             .flex()
             .flex_col()
             .gap(px(3.0));
         for (key, label, value) in rows {
             let Some(value) = value else { continue };
             let copied = self.copied_chat_identity.as_deref() == Some(key);
-            let id: SharedString = format!("chat-item-id-{key}").into();
+            let id: SharedString = format!("chat-info-id-{key}").into();
             let copy_value = value.clone();
             block = block.child(
                 crate::components::shell_parts::identifier_row(theme)
@@ -2225,34 +1341,6 @@ impl Shell {
             );
         }
         block.into_any_element()
-    }
-
-    fn render_item_path(
-        &mut self,
-        item: &ItemSection,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut row = div().flex().flex_wrap().items_center().gap(px(4.0));
-        for (ix, segment) in item.path.iter().enumerate() {
-            let PathSegment { id, title } = segment;
-            let space_id = item.space_id.clone();
-            let item_id = id.clone();
-            if ix > 0 {
-                row = row.child(div().text_color(theme.text_faint).child("\u{203a}"));
-            }
-            row = row.child(
-                crate::components::shell_parts::item_path_segment(theme, ix, if title.trim().is_empty() {
-                        "Untitled".to_owned()
-                    } else {
-                        title.clone()
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.reveal_work_item_in_outline(&space_id, &item_id, window, cx)
-                    })),
-            );
-        }
-        row.into_any_element()
     }
 
     /// "Add to outline": show the chat in the Outline, where it can be moved
@@ -2292,127 +1380,6 @@ impl Shell {
     }
 }
 
-/// One linked PR as a row: state icon, truncated title, `repo#n`, state,
-/// checks dot and review decision. Without cached status it is just
-/// "PR #N" (the fetch is under way). The caller adds the click handler.
-/// Selectors: `<id>`, `<id>-title`, `<id>-state`, `<id>-checks`, `<id>-review`.
-pub(super) fn pr_link_row(
-    id: String,
-    pr: &crate::chat_metadata::HeaderPr,
-    theme: &Theme,
-) -> gpui::Stateful<gpui::Div> {
-    use crate::github::chip;
-    let selector = |suffix: &str| {
-        let selector = format!("{id}{suffix}");
-        move || selector.clone()
-    };
-    let number = if pr.number > 0 {
-        format!("#{}", pr.number)
-    } else {
-        String::new()
-    };
-    let repo_ref = match pr.repo() {
-        Some(repo) => format!("{repo}{number}"),
-        None => number.clone(),
-    };
-    let fallback = if pr.number > 0 {
-        format!("PR #{}", pr.number)
-    } else {
-        "Pull request".to_owned()
-    };
-    let title = pr.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
-    let icon_color = pr.status.map_or(theme.text_faint, |status| {
-        chip::state_color(status.state, theme)
-    });
-    let mut tip = vec![title.map_or_else(|| fallback.clone(), str::to_owned)];
-    if !repo_ref.is_empty() && title.is_some() {
-        tip.push(repo_ref.clone());
-    }
-    if let Some(status) = pr.status {
-        tip.push(chip::state_label(status.state).to_owned());
-        if let Some(label) = status.checks.and_then(chip::ci_label) {
-            tip.push(label.to_owned());
-        }
-        if let Some(label) = chip::review_decision_label(status.review) {
-            tip.push(label.to_owned());
-        }
-    }
-    let tip: SharedString = tip.join("\n").into();
-    let mut row = crate::components::shell_parts::panel_reference_row(theme, id.clone())
-        .tooltip(move |_, cx| {
-            cx.new(|_| crate::work_outline::chips::TextTooltip(tip.clone()))
-                .into()
-        })
-        .child(
-            crate::icons::icon(crate::icons::PULL_REQUEST)
-                .flex_none()
-                .size(px(11.0))
-                .text_color(icon_color),
-        )
-        .child(
-            div()
-                .debug_selector(selector("-title"))
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(SharedString::from(title.map_or(fallback, str::to_owned))),
-        );
-    if title.is_some() && !repo_ref.is_empty() {
-        row = row.child(
-            crate::components::shell_parts::reference_label(SharedString::from(repo_ref), theme.text_faint),
-        );
-    }
-    if let Some(status) = pr.status {
-        row = row.child(
-            crate::components::shell_parts::reference_label(chip::state_label(status.state).into(), chip::state_color(status.state, theme))
-                .debug_selector(selector("-state")),
-        );
-        if let Some(ci) = status.checks.filter(|ci| chip::ci_glyph(*ci).is_some()) {
-            row = row.child(
-                crate::components::shell_parts::reference_status_dot(chip::ci_color(ci, theme))
-                    .debug_selector(selector("-checks")),
-            );
-        }
-        if let Some(label) = chip::review_decision_label(status.review) {
-            row = row.child(
-                crate::components::shell_parts::reference_label(label.into(), theme.text_muted)
-                    .debug_selector(selector("-review")),
-            );
-        }
-    }
-    row
-}
-
-/// A linked ticket row: tag icon, `ID title` truncated, Linear state.
-pub(super) fn ticket_link_row(
-    id: String,
-    ticket: &crate::chat_metadata::HeaderTicket,
-    theme: &Theme,
-) -> gpui::Stateful<gpui::Div> {
-    let tip: SharedString = match &ticket.title {
-        Some(title) => format!("{} {title}", ticket.identifier),
-        None => ticket.identifier.clone(),
-    }
-    .into();
-    let text = tip.clone();
-    crate::components::shell_parts::panel_reference_row(theme, id)
-        .tooltip(move |_, cx| {
-            cx.new(|_| crate::work_outline::chips::TextTooltip(tip.clone()))
-                .into()
-        })
-        .child(
-            crate::icons::icon(crate::icons::TAG)
-                .flex_none()
-                .size(px(11.0))
-                .text_color(theme.text_muted),
-        )
-        .child(div().flex_1().min_w_0().truncate().child(text))
-        .when_some(ticket.state.clone(), |el, state| {
-            el.child(
-                crate::components::shell_parts::reference_label(SharedString::from(state), theme.text_muted),
-            )
-        })
-}
 
 /// The top bar's status word and elapsed time (R9). `None` for an idle chat,
 /// which shows no status at all.

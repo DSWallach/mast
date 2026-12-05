@@ -1,5 +1,5 @@
 //! The side panel's Team tab: one row per worker of an orchestrating chat,
-//! a roll-up line on top, and the Item tab's compact "top workers" block. Both
+//! a roll-up line on top, and the active chat's running subagents. Counts
 //! read one [`TeamFacts`] sheet (`crate::team`), so they cannot disagree.
 //!
 //! ⌥⌘T opens the tab from anywhere; a plain `t` does the same while the side
@@ -10,7 +10,7 @@ use crate::components::shell_parts::team_button;
 
 use crate::shell::chat_item_ui::{ChipTone, chip_palette};
 use crate::team::{
-    ITEM_TAB_WORKERS, SUGGEST_ARCHIVE_AT, TeamFacts, TeamInput, WorkerFacts, WorkerPr,
+    SUGGEST_ARCHIVE_AT, TeamFacts, TeamInput, WorkerFacts, WorkerPr,
     team,
 };
 use crate::tracker_cleanup::TrackerCleanup;
@@ -1856,7 +1856,7 @@ impl Shell {
         }
         let chat_id = self.active_chat.clone();
         let facts = self.team_facts(&chat_id, cx);
-        if !self.settings.team_tab_visibility.visible(!facts.is_empty() || !self.tracker.other_chats.is_empty() || !self.tracker.unassigned_rows.is_empty() || !self.tracker.unassigned_pending.is_empty() || self.tracker.linear_project_linked || self.tracker.can_link_linear_project || self.tracker_queue_for(&chat_id, cx).is_some() || !self.tracker_runs_for(&chat_id, cx).is_empty()) {
+        if !self.settings.team_tab_visibility.visible(!facts.is_empty() || !self.tracker.other_chats.is_empty() || !self.tracker.unassigned_rows.is_empty() || !self.tracker.unassigned_pending.is_empty() || self.tracker.linear_project_linked || self.tracker.can_link_linear_project || self.tracker_queue_for(&chat_id, cx).is_some() || !self.tracker_runs_for(&chat_id, cx).is_empty() || !self.state.read(cx).running_subagents(&chat_id).is_empty()) {
             return;
         }
         self.leave_overview_for_chat(cx);
@@ -1876,7 +1876,7 @@ impl Shell {
     pub(super) fn render_team_tab_chip(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat_id = self.active_chat.clone();
         let team = self.team_facts(&chat_id, cx);
-        if !self.settings.team_tab_visibility.visible(!team.is_empty() || !self.tracker.other_chats.is_empty() || !self.tracker.unassigned_rows.is_empty() || !self.tracker.unassigned_pending.is_empty() || self.tracker.linear_project_linked || self.tracker.can_link_linear_project || self.tracker_queue_for(&chat_id, cx).is_some() || !self.tracker_runs_for(&chat_id, cx).is_empty()) {
+        if !self.settings.team_tab_visibility.visible(!team.is_empty() || !self.tracker.other_chats.is_empty() || !self.tracker.unassigned_rows.is_empty() || !self.tracker.unassigned_pending.is_empty() || self.tracker.linear_project_linked || self.tracker.can_link_linear_project || self.tracker_queue_for(&chat_id, cx).is_some() || !self.tracker_runs_for(&chat_id, cx).is_empty() || !self.state.read(cx).running_subagents(&chat_id).is_empty()) {
             return None;
         }
         let theme = Theme::of(cx).clone();
@@ -1964,6 +1964,9 @@ impl Shell {
             col = col.child(
                 crate::components::shell_parts::team_notice(&theme, "team-coordinator-archived", "Coordinator archived — hand off or unarchive"),
             );
+        }
+        if let Some(subagents) = self.render_tracker_subagents(&chat_id, &theme, cx) {
+            col = col.child(subagents);
         }
         let queue = self.tracker_queue_for(&chat_id, cx);
         let runs = self.tracker_runs_for(&chat_id, cx);
@@ -2449,31 +2452,50 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The Item tab's block: the roll-up line, the first workers, and a link
-    /// to the Team tab.
-    pub(super) fn render_item_tab_team(
+    /// The active chat's running subagents, one row each; a click does what the
+    /// spawn chip does. `None` while nothing runs.
+    fn render_tracker_subagents(
         &mut self,
-        team: &TeamFacts,
+        chat_id: &str,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
+        let running = self.state.read(cx).running_subagents(chat_id);
+        if running.is_empty() {
+            return None;
+        }
+        let status = crate::status_style::Status::Working;
+        let color = crate::status_style::status_style(status, theme.appearance).color;
         let mut block = crate::components::linear_parts::team_column(theme, true)
-            .debug_selector(|| "chat-item-team".into())
-            .child(
-                crate::components::shell_parts::item_team_rollup(theme)
-                    .child(Self::render_team_summary(team, theme, cx))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_team_tab(cx))),
+            .debug_selector(|| "tracker-subagents".into())
+            .child(crate::components::shell_parts::section_label(
+                theme,
+                crate::icons::BOT,
+                "Running subagents",
+                "tracker-subagents-icon".into(),
+            ));
+        for subagent in running {
+            let doc_id = subagent.doc_id;
+            let indicator = crate::components::shell_parts::activity_indicator(
+                status,
+                format!("tracker-subagent-status-{doc_id}"),
+                theme,
+                cx.entity_id(),
+                cx,
             );
-        for worker in team.live().take(ITEM_TAB_WORKERS) {
-            block = block.child(self.render_worker_row(worker, true, theme, cx));
-        }
-        if team.live().count() > ITEM_TAB_WORKERS {
+            let open = subagent.open;
             block = block.child(
-                crate::components::shell_parts::item_team_all(theme, team.live().count())
-                    .on_click(cx.listener(|this, _, _, cx| this.open_team_tab(cx))),
+                crate::components::shell_parts::worker_row(theme, format!("tracker-subagent-{doc_id}"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.handle_transcript_event(&open, cx)))
+                    .child(
+                        crate::components::linear_parts::team_worker_header(theme)
+                            .child(div().flex_none().child(indicator))
+                            .child(crate::components::shell_parts::worker_title(theme, subagent.title))
+                            .child(crate::components::shell_parts::worker_metadata("running".into(), color)),
+                    ),
             );
         }
-        block.into_any_element()
+        Some(block.into_any_element())
     }
 
     fn chip(theme: &Theme, id: String, label: String, tone: ChipTone) -> gpui::Stateful<gpui::Div> {
@@ -2481,311 +2503,6 @@ impl Shell {
         crate::components::shell_parts::panel_chip(theme, id, label, border, text)
     }
 
-    fn pr_tone(pr: &WorkerPr) -> ChipTone {
-        use mast_engine::pr_ticket_cache::ChecksStatus;
-        match (pr.checks, pr.review) {
-            (Some(ChecksStatus::Failing), _) | (_, Some("changes requested")) => ChipTone::Warn,
-            _ => ChipTone::Link,
-        }
-    }
-
-    /// One worker. `compact` (the Item tab) is title, state and age plus the
-    /// activity line; the Team tab adds chips, diff stats and the
-    /// Ready-to-merge jump.
-    fn render_worker_row(
-        &mut self,
-        worker: &WorkerFacts,
-        compact: bool,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let prefix = if compact {
-            "chat-item-worker"
-        } else {
-            "team-worker"
-        };
-        let id = worker.chat_id.clone();
-        let selector = format!("{prefix}-{id}");
-        let now = chrono::Utc::now();
-        let age = worker
-            .last_active
-            .map(|at| mast_proto::view::format_time_ago(at, now))
-            .unwrap_or_default();
-        let status = crate::status_style::status_style(worker.state.into(), theme.appearance);
-        let indicator = crate::components::shell_parts::activity_indicator(worker.state.into(), format!("{prefix}-status-{id}"), theme, cx.entity_id(), cx);
-        let open_id = id.clone();
-        let changes_id = id.clone();
-        let changes_branch = worker.branch.clone();
-        let changes_selector = format!("{prefix}-changes-{id}");
-        let menu_id = id.clone();
-        let unseen = self.unseen_for_worker(&id);
-        let stalled = self.state.read(cx).session_for(&id).and_then(|session| {
-            if session.status == mast_proto::SessionStatus::AwaitingInput {
-                Some(("waiting for input".to_owned(), crate::status_style::status_style(crate::status_style::Status::Waiting, theme.appearance).color))
-            } else {
-                session
-                    .last_turn_tool_failures
-                    .as_ref()
-                    .map(|failure| (format!("{} tool calls failed", failure.count), theme.danger))
-            }
-        });
-        let mut row = crate::components::shell_parts::worker_row(theme, selector)
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                let closeable = crate::chat_closeout::is_closeout_candidate(this.state.read(cx).chats.iter()
-                    .find(|chat| chat.id == menu_id).and_then(|chat| chat.cwd.as_deref()));
-                this.chat_menu.open(ChatMenuState { chat_id: menu_id.clone(), position: event.position, page: ChatMenuPage::Root, closeable });
-                this.load_branch_review_target(menu_id.clone(), cx);
-                cx.notify();
-            }))
-            .on_click(cx.listener(move |this, _, _, cx| this.open_chat(open_id.clone(), cx)))
-            .child(
-                crate::components::linear_parts::team_worker_header(theme)
-                    .child(div().flex_none().child(indicator))
-                    .child(
-                        crate::components::shell_parts::worker_title(theme, worker.title.clone()),
-                    )
-                    .children(stalled.map(|(label, color)| {
-                        crate::components::shell_parts::worker_metadata(label, color)
-                            .debug_selector({
-                                let selector = format!("{prefix}-stalled-{id}");
-                                move || selector.clone()
-                            })
-                    }))
-                    .children((!unseen.is_empty()).then(|| {
-                        let tip = SharedString::from(format!(
-                            "Unseen by the orchestrator:\n{}",
-                            unseen.join("\n")
-                        ));
-                        crate::components::shell_parts::worker_unseen_badge(theme, format!("{prefix}-unseen-{id}"))
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| SurfaceTabTooltip { text: tip.clone() }).into()
-                            })
-                    }))
-                    .child(
-                        crate::components::shell_parts::worker_metadata(worker.state.label().to_owned(), status.color),
-                    )
-                    .child(
-                        crate::components::shell_parts::worker_metadata(age, theme.text_faint),
-                    )
-                    .child(
-                        crate::components::shell_parts::worker_action_link(theme, crate::icons::FILE_CODE, "Changes")
-                            .id(SharedString::from(changes_selector.clone()))
-                            .debug_selector(move || changes_selector.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.open_request_diff(changes_id.clone(), changes_branch.clone(), cx);
-                            })),
-                    ),
-            );
-        if let Some(report) = self.latest_report_for_worker(&id) {
-            // The worker's own report is its activity line; click for the full text.
-            let expanded = self.wakes.expanded_reports.contains(&id);
-            let line = crate::team::activity_line(&report).unwrap_or_default();
-            let toggle_id = id.clone();
-            row = row.child(
-                crate::components::shell_parts::worker_report_toggle(theme, format!("{prefix}-report-toggle-{id}"), format!("{prefix}-activity-{id}"), format!(
-                        "{} Report: {line}",
-                        if expanded { "\u{25be}" } else { "\u{25b8}" }
-                    ))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_report_expanded(&toggle_id, cx);
-                    })),
-            );
-            if expanded {
-                row = row.child(
-                    crate::components::shell_parts::worker_activity(theme, format!("{prefix}-report-{id}"), report, true),
-                );
-            }
-        } else if let Some(activity) = &worker.activity {
-            row = row.child(
-                crate::components::shell_parts::worker_activity(theme, format!("{prefix}-activity-{id}"), activity.clone(), false),
-            );
-        }
-        if !compact {
-            let mut chips = crate::components::linear_parts::team_worker_metadata(theme, true);
-            let mut any = false;
-            if let Some(branch) = &worker.branch {
-                any = true;
-                chips = chips.child(Self::chip(
-                    theme,
-                    format!("team-branch-{id}"),
-                    format!("\u{2387} {branch}"),
-                    ChipTone::Dim,
-                ));
-            }
-            for (ix, pr) in worker.prs.iter().enumerate() {
-                any = true;
-                let url = pr.url.clone();
-                chips = chips.child(
-                    Self::chip(
-                        theme,
-                        format!("team-pr-{id}-{ix}"),
-                        pr.label(),
-                        Self::pr_tone(pr),
-                    )
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        if !url.is_empty() {
-                            let external = window.modifiers().secondary();
-                            this.open_web_reference(&url, external, window, cx)
-                        }
-                    })),
-                );
-            }
-            if let Some(ticket) = &worker.ticket {
-                any = true;
-                let url = ticket.url.clone();
-                chips = chips.child(
-                    Self::chip(
-                        theme,
-                        format!("team-ticket-{id}"),
-                        ticket.identifier.clone(),
-                        ChipTone::Link,
-                    )
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        if let Some(url) = &url {
-                            let external = window.modifiers().secondary();
-                            this.open_web_reference(url, external, window, cx)
-                        }
-                    })),
-                );
-            }
-            if let Some((added, removed)) = worker.diff {
-                any = true;
-                chips = chips.child(
-                    crate::components::shell_parts::worker_diff(theme, format!("team-diff-{id}"), added, removed),
-                );
-            }
-            if any {
-                row = row.child(chips);
-            }
-        }
-        if !compact && let Some(verdict) = worker.archivable.as_ref().filter(|a| a.archivable) {
-            row = row.child(
-                crate::components::shell_parts::worker_archive_hint(theme, format!("team-archivable-{id}"), &verdict.reason),
-            );
-        }
-        if !compact && let Some(reason) = worker.retained.as_ref().filter(|_| !worker.archivable.as_ref().is_some_and(|a| a.archivable)) {
-            row = row.child(crate::components::shell_parts::worker_retained_hint(theme, format!("team-retained-{id}"), reason));
-        }
-        if let Some(ready) = &worker.ready {
-            let text = ready.text.clone();
-            let mut references = {
-                let state = self.state.read(cx);
-                state
-                    .work_outline(&ready.space_id)
-                    .snapshot()
-                    .and_then(|snapshot| snapshot.user_action_request(&ready.request_id))
-                    .map(|request| {
-                        request
-                            .links
-                            .iter()
-                            .filter_map(|link| match &link.target {
-                                mast_proto::work_outline_user_actions::RequestLinkTarget::Pr {
-                                    url,
-                                }
-                                | mast_proto::work_outline_user_actions::RequestLinkTarget::Url {
-                                    url,
-                                } => crate::work_outline::required_actions::parse_handoff_pr(url),
-                                _ => None,
-                            })
-                            .chain(
-                                request
-                                    .facts
-                                    .iter()
-                                    .filter(|fact| {
-                                        fact.label.eq_ignore_ascii_case("pr")
-                                            || fact.label.eq_ignore_ascii_case("pull request")
-                                    })
-                                    .filter_map(|fact| {
-                                        crate::work_outline::required_actions::parse_handoff_pr(
-                                            &fact.value,
-                                        )
-                                    }),
-                            )
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            };
-            if worker.branch.is_some() {
-                references.extend(worker.prs.iter().filter_map(|pr| {
-                    crate::work_outline::required_actions::parse_handoff_pr(&pr.url)
-                }));
-            }
-            for pr in references {
-                crate::github::store::request_status(&self.state, &pr, false, cx);
-            }
-            let lifecycle = {
-                let state = self.state.read(cx);
-                state
-                    .work_outline(&ready.space_id)
-                    .snapshot()
-                    .and_then(|snapshot| snapshot.user_action_request(&ready.request_id))
-                    .and_then(|request| {
-                        let explicit_pr = request.links.iter().any(|link| match &link.target {
-                            mast_proto::work_outline_user_actions::RequestLinkTarget::Pr {
-                                url,
-                            }
-                            | mast_proto::work_outline_user_actions::RequestLinkTarget::Url {
-                                url,
-                            } => crate::work_outline::required_actions::parse_handoff_pr(url)
-                                .is_some(),
-                            _ => false,
-                        }) || request.facts.iter().any(|fact| {
-                            (fact.label.eq_ignore_ascii_case("pr")
-                                || fact.label.eq_ignore_ascii_case("pull request"))
-                                && crate::work_outline::required_actions::parse_handoff_pr(
-                                    &fact.value,
-                                )
-                                .is_some()
-                        });
-                        let worker_prs: std::collections::HashSet<_> = worker
-                            .prs
-                            .iter()
-                            .filter_map(|pr| {
-                                crate::work_outline::required_actions::parse_handoff_pr(&pr.url)
-                            })
-                            .map(|pr| pr.key())
-                            .collect();
-                        crate::work_outline::required_actions::handoff_lifecycle_parts(
-                            request.effective_kind(),
-                            &request.links,
-                            &request.facts,
-                            state.github.ready_statuses().filter(|status| {
-                                explicit_pr || worker_prs.contains(&status.pr_ref.key())
-                            }),
-                        )
-                    })
-            };
-            let ready_color = crate::status_style::status_style(crate::status_style::Status::Ready, theme.appearance).color;
-            row = row.child(
-                crate::components::linear_parts::team_worker_metadata(theme, false)
-                    .child(
-                        crate::components::shell_parts::worker_ready_label(text, ready_color),
-                    )
-                    .when_some(lifecycle, |el, lifecycle| {
-                        el.child(Self::chip(
-                            theme,
-                            format!("team-handoff-lifecycle-{id}"),
-                            lifecycle.to_owned(),
-                            ChipTone::Dim,
-                        ))
-                    })
-                    .child(
-                        crate::components::shell_parts::worker_jump_button(format!("{prefix}-jump-{id}"), ready_color)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.open_item_tab(cx);
-                            })),
-                    ),
-            );
-        }
-        row.into_any_element()
-    }
 }
 
 /// Small text button used by the Team tab's archive controls.

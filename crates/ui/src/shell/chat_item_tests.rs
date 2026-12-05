@@ -588,7 +588,7 @@ fn the_keys_are_registered_and_listed_in_the_reference(_cx: &mut TestAppContext)
         "{keys:?}"
     );
     // Both parse and neither shadows a customizable default.
-    for combo in [OPEN_ITEM_TAB_COMBO, TOGGLE_ITEM_CARD_COMBO] {
+    for combo in [OPEN_ITEM_TAB_COMBO, TOGGLE_CHAT_INFO_COMBO] {
         assert!(gpui::Keystroke::parse(&crate::settings::platform_combo(combo)).is_ok());
         assert!(
             crate::settings::ShortcutId::ALL

@@ -203,8 +203,8 @@ pub fn apply_keymap(
             None,
         ),
         KeyBinding::new(
-            &platform_combo(TOGGLE_ITEM_CARD_COMBO),
-            ToggleItemCard,
+            &platform_combo(TOGGLE_CHAT_INFO_COMBO),
+            ToggleChatInfo,
             None,
         ),
         KeyBinding::new(

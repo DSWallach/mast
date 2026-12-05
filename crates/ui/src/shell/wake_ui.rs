@@ -298,37 +298,4 @@ impl Shell {
         }
         block.into_any_element()
     }
-
-    /// The Item tab's compact version: an accordion row with the switches,
-    /// and the held chip (with Deliver now) always visible below it.
-    pub(super) fn render_item_tab_wake(
-        &mut self,
-        chat_id: &str,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.ensure_wake_status(chat_id, cx);
-        let control = WakeControl::of(self.wakes.statuses.get(chat_id));
-        let prefix = "chat-item-wake";
-        let body = self.render_wake_toggles(chat_id, prefix, &control, theme, cx);
-        let accordion = self.item_accordion(
-            "wakes",
-            "Wakes",
-            control.summary(),
-            control.held.is_some(),
-            Some(body),
-            theme,
-            cx,
-        );
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(accordion)
-            .children(
-                self.render_wake_held(chat_id, prefix, &control, theme, cx)
-                    .map(|held| div().pl(px(15.0)).child(held)),
-            )
-            .into_any_element()
-    }
 }

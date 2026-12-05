@@ -1,7 +1,8 @@
-//! What the chat header, its hover card and the side panel's "Item" tab show
-//! about the selected Chat: one pure fact sheet ([`ChatItemFacts`]) built from
-//! snapshots, so every surface reads the same numbers and a change elsewhere in
-//! the state is a plain `==` away from "nothing to repaint".
+//! What the chat header and its Chat info popover show about the selected
+//! Chat: one pure fact sheet ([`ChatItemFacts`]) built from snapshots, so both
+//! read the same numbers and a change elsewhere in the state is a plain `==`
+//! away from "nothing to repaint". The chat's PRs are not here: PRs belong to
+//! work items and show in the Item tab (D-161).
 //!
 //! The Shell hosts (`shell/chat_item_ui.rs`) gather the snapshots and render;
 //! nothing here fetches.
@@ -10,7 +11,7 @@ use mast_proto::{
     ArtifactsSnapshot, Chat, ChatModelDisplay, WorkItemEffectiveStatus, WorkOutlineSnapshot,
 };
 
-use crate::chat_metadata::{HeaderLinks, HeaderPr, HeaderTicket};
+use crate::chat_metadata::{HeaderLinks, HeaderTicket};
 use crate::work_outline::instructions;
 
 /// Dedupe-key prefix of the Required Actions plan questions raise
@@ -168,7 +169,6 @@ pub(crate) struct ChatItemFacts {
     pub runs_in: Option<String>,
     pub branch: Option<String>,
     pub execution_root: Option<String>,
-    pub prs: Vec<HeaderPr>,
     pub ticket: Option<HeaderTicket>,
     pub reviews: Vec<PlanFacts>,
     pub item: Option<ItemSection>,
@@ -213,7 +213,6 @@ pub(crate) fn facts(input: &FactsInput<'_>) -> ChatItemFacts {
     };
     let execution_root =
         execution_root.filter(|root| checkout.bound && Some(root.as_str()) != checkout.path);
-    let mut prs = input.links.map(|l| l.prs.clone()).unwrap_or_default();
     let mut ticket = input.links.and_then(|l| l.ticket.clone());
     let item = input.snapshot.and_then(|snapshot| {
         let item_id = crate::chat_work_context::assigned_item(snapshot, &chat.id)?;
@@ -228,17 +227,6 @@ pub(crate) fn facts(input: &FactsInput<'_>) -> ChatItemFacts {
                 state: None,
             });
         }
-        if prs.is_empty() {
-            for pr in crate::github::item_pull_requests(snapshot, item_id) {
-                prs.push(HeaderPr {
-                    url: pr.url.clone(),
-                    number: pr.number,
-                    title: None,
-                    source: None,
-                    status: None,
-                });
-            }
-        }
         Some(section)
     });
     ChatItemFacts {
@@ -249,7 +237,6 @@ pub(crate) fn facts(input: &FactsInput<'_>) -> ChatItemFacts {
         runs_in,
         branch,
         execution_root,
-        prs,
         ticket,
         reviews: input
             .artifacts
@@ -362,107 +349,6 @@ fn item_section(
             role: snapshot.standing_role(mast_proto::StandingRoleKind::Manager, item_id).cloned(),
         }),
     })
-}
-
-/// Hover delay before the context card appears.
-pub(crate) const HOVER_DELAY_MS: u64 = 400;
-/// Grace before it hides once the pointer left both header and card, so
-/// crossing the gap between them does not flicker.
-pub(crate) const HIDE_GRACE_MS: u64 = 160;
-
-/// A timer the host must run, then hand back to [`CardState::fire`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CardTimer {
-    Show(u64),
-    Hide(u64),
-}
-
-impl CardTimer {
-    pub(crate) fn delay_ms(self) -> u64 {
-        match self {
-            Self::Show(_) => HOVER_DELAY_MS,
-            Self::Hide(_) => HIDE_GRACE_MS,
-        }
-    }
-}
-
-/// The hover card's show / hide / pin state machine. Pure: hover events and
-/// timer expiries go in, "does the card show now" comes out. Epochs make a
-/// stale timer (the pointer moved again meanwhile) a no-op.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct CardState {
-    shown: bool,
-    pinned: bool,
-    header_hover: bool,
-    card_hover: bool,
-    epoch: u64,
-}
-
-impl CardState {
-    pub(crate) fn visible(&self) -> bool {
-        self.shown || self.pinned
-    }
-
-    pub(crate) fn pinned(&self) -> bool {
-        self.pinned
-    }
-
-    fn hovered(&self) -> bool {
-        self.header_hover || self.card_hover
-    }
-
-    fn settle(&mut self) -> Option<CardTimer> {
-        self.epoch += 1;
-        if self.hovered() {
-            (!self.shown && !self.pinned).then_some(CardTimer::Show(self.epoch))
-        } else {
-            (self.shown && !self.pinned).then_some(CardTimer::Hide(self.epoch))
-        }
-    }
-
-    pub(crate) fn header_hover(&mut self, on: bool) -> Option<CardTimer> {
-        if self.header_hover == on {
-            return None;
-        }
-        self.header_hover = on;
-        self.settle()
-    }
-
-    pub(crate) fn card_hover(&mut self, on: bool) -> Option<CardTimer> {
-        if self.card_hover == on {
-            return None;
-        }
-        self.card_hover = on;
-        self.settle()
-    }
-
-    /// A timer ran out; true when the card's visibility changed.
-    pub(crate) fn fire(&mut self, timer: CardTimer) -> bool {
-        let before = self.visible();
-        match timer {
-            CardTimer::Show(epoch) if epoch == self.epoch && self.hovered() => self.shown = true,
-            CardTimer::Hide(epoch) if epoch == self.epoch && !self.hovered() => self.shown = false,
-            _ => {}
-        }
-        before != self.visible()
-    }
-
-    /// ⌥⌘I: pin the card open, or release it (it then follows the pointer).
-    pub(crate) fn toggle_pin(&mut self) {
-        self.epoch += 1;
-        self.pinned = !self.pinned;
-        self.shown = self.hovered();
-    }
-
-    /// Hide at once and forget the pin (a different chat, Esc).
-    pub(crate) fn dismiss(&mut self) -> bool {
-        let before = self.visible();
-        *self = Self {
-            epoch: self.epoch + 1,
-            ..Self::default()
-        };
-        before
-    }
 }
 
 #[cfg(test)]
@@ -627,55 +513,5 @@ mod tests {
             .user_action_requests
             .push(request("r10", "s1", API, CHAT_API, "Its own"));
         assert_ne!(sheet(&chat, &before), sheet(&chat, &after));
-    }
-
-    #[test]
-    fn the_card_waits_to_show_and_to_hide_and_stale_timers_do_nothing() {
-        let mut card = CardState::default();
-        let show = card.header_hover(true).expect("hover starts a show timer");
-        assert_eq!(show.delay_ms(), HOVER_DELAY_MS);
-        assert!(!card.visible());
-        assert!(card.fire(show));
-        assert!(card.visible());
-        // Leaving and re-entering before the grace ends cancels the hide.
-        let hide = card.header_hover(false).unwrap();
-        assert_eq!(hide.delay_ms(), HIDE_GRACE_MS);
-        card.header_hover(true);
-        assert!(!card.fire(hide));
-        assert!(card.visible());
-        // Moving from the header onto the card keeps it open.
-        let hide = card.header_hover(false).unwrap();
-        card.card_hover(true);
-        assert!(!card.fire(hide));
-        let hide = card.card_hover(false).unwrap();
-        assert!(card.fire(hide));
-        assert!(!card.visible());
-        // A pass shorter than the delay never shows it.
-        let show = card.header_hover(true).unwrap();
-        card.header_hover(false);
-        assert!(!card.fire(show));
-    }
-
-    #[test]
-    fn pinning_keeps_the_card_until_released() {
-        let mut card = CardState::default();
-        card.toggle_pin();
-        assert!(card.visible() && card.pinned());
-        assert!(card.header_hover(true).is_none());
-        assert!(card.header_hover(false).is_none());
-        assert!(card.visible());
-        card.toggle_pin();
-        assert!(!card.visible(), "released with the pointer away");
-        // Released while hovering: it stays until the pointer leaves.
-        card.toggle_pin();
-        card.header_hover(true);
-        card.toggle_pin();
-        assert!(card.visible());
-        let hide = card.header_hover(false).unwrap();
-        assert!(card.fire(hide));
-        // A different chat drops everything.
-        card.toggle_pin();
-        assert!(card.dismiss());
-        assert!(!card.visible() && !card.pinned());
     }
 }

@@ -82,11 +82,7 @@ impl Shell {
                     )
                 }),
                 RightSurface::Settings => Some((*surface, "Settings".into(), false, None)),
-                RightSurface::WorkItem(id) => self
-                    .work_item_tab_title(*id, cx)
-                    .map(|(title, detail)| (*surface, title, false, detail)),
                 RightSurface::Picker
-                | RightSurface::Details
                 | RightSurface::Item
                 | RightSurface::Team
                 | RightSurface::Review => None,
@@ -105,7 +101,6 @@ impl Shell {
         let path = match surface {
             RightSurface::File(id) => self.file_surface_paths.get(&id)?.clone(),
             RightSurface::Picker
-            | RightSurface::Details
             | RightSurface::Item
             | RightSurface::Team
             | RightSurface::Review
@@ -115,7 +110,6 @@ impl Shell {
             | RightSurface::Artifact(_)
             | RightSurface::SideChat(_)
             | RightSurface::Settings
-            | RightSurface::WorkItem(_)
             | RightSurface::Browser(_) => {
                 return None;
             }
@@ -169,10 +163,10 @@ impl Shell {
     /// go stale when their tab closes/exits — never render a dead surface.
     pub(super) fn resolved_right_active(&self, cx: &App) -> RightSurface {
         let picked = self.panels.get(&self.panel_key(cx)).right_active;
-        if matches!(picked, RightSurface::Item | RightSurface::Team) {
+        if picked == RightSurface::Team {
             return picked;
         }
-        if picked == RightSurface::Details && self.details_tab_present(cx) {
+        if picked == RightSurface::Item && self.item_tab_present(cx) {
             return picked;
         }
         let rows = self.right_surface_rows(cx);
@@ -240,11 +234,9 @@ impl Shell {
                 self.watch_tracker_sync(&chat_id, cx);
             }
             RightSurface::Picker
-            | RightSurface::Details
             | RightSurface::Item
             | RightSurface::Review
-            | RightSurface::Settings
-            | RightSurface::WorkItem(_) => {}
+            | RightSurface::Settings => {}
         }
         self.sync_explorer_selection(cx);
         cx.notify();
@@ -1433,10 +1425,6 @@ impl Shell {
         if surface == RightSurface::Review {
             return;
         }
-        if let RightSurface::WorkItem(id) = surface {
-            self.close_work_item_surface(id, cx);
-            return;
-        }
         let was_active = self.resolved_right_active(cx) == surface;
         let key = self.panel_key(cx);
         let files = match surface {
@@ -1489,12 +1477,10 @@ impl Shell {
             RightSurface::Artifact(id) => self.close_artifact_tab(id, cx),
             RightSurface::SideChat(id) => self.drop_side_chat(id, cx),
             RightSurface::Picker
-            | RightSurface::Details
             | RightSurface::Item
             | RightSurface::Team
             | RightSurface::Review
-            | RightSurface::Settings
-            | RightSurface::WorkItem(_) => {}
+            | RightSurface::Settings => {}
         }
         self.panels.update(&key, |p| {
             if p.right_active == surface {
@@ -1556,7 +1542,6 @@ impl Shell {
         }
         match self.resolved_right_active(cx) {
             RightSurface::Picker
-            | RightSurface::Details
             | RightSurface::Item
             | RightSurface::Team
             | RightSurface::Review => None,
@@ -1710,11 +1695,9 @@ impl Shell {
                         .into_any_element()
                 }
                 RightSurface::Review => self.render_review(false, cx),
-                RightSurface::Details => self.render_details_tab_surface(cx),
-                RightSurface::Item => self.render_item_tab(cx),
+                RightSurface::Item => self.render_details_tab_surface(cx),
                 RightSurface::Team => self.render_team_tab(cx),
                 RightSurface::Settings => self.render_settings_tab(cx),
-                RightSurface::WorkItem(id) => self.render_work_item_tab(id, cx),
                 RightSurface::Browser(id) => self
                     .browsers
                     .get(&id)
@@ -1895,15 +1878,6 @@ impl Shell {
                             ),
                         )
                     })
-                    .when(self.active_chat_work_item(cx).is_some(), |el| {
-                        el.child(
-                            row("surface-card-work-item", icons::CHECKLIST, "Work item")
-                                .debug_selector(|| "surface-card-work-item".into())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.add_work_item_surface(cx);
-                                })),
-                        )
-                    })
                     .child(
                         row("surface-card-settings", icons::SETTINGS_MINIMALISTIC, "Settings").on_click(
                             cx.listener(|this, _, _, cx| {
@@ -1952,9 +1926,9 @@ impl Shell {
             },
             open,
         );
-        // A role chat's Details tab is the one a fresh pane opens on.
-        if open && self.details_tab_present(cx) && self.panels.get(&key).right_active == RightSurface::Picker {
-            self.panels.update(&key, |p| p.right_active = RightSurface::Details);
+        // A chat with an item opens a fresh pane on its Item tab.
+        if open && self.item_tab_present(cx) && self.panels.get(&key).right_active == RightSurface::Picker {
+            self.panels.update(&key, |p| p.right_active = RightSurface::Item);
         }
         if !open {
             self.stop_tracker_sync();

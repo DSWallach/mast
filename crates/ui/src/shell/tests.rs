@@ -133,7 +133,7 @@ fn overview_navigation_shortcuts_parse_and_do_not_conflict_with_defaults() {
         "mod-k",
         "mod-shift-o",
         OPEN_ITEM_TAB_COMBO,
-        TOGGLE_ITEM_CARD_COMBO,
+        TOGGLE_CHAT_INFO_COMBO,
         running_ui::TOGGLE_RUNNING_CHATS_COMBO,
     ];
     for (index, combo) in fixed.iter().enumerate() {

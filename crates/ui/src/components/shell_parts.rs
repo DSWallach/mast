@@ -501,96 +501,6 @@ pub(crate) fn sidebar_frame(width: f32, inner: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
-pub(crate) fn item_hover_card(theme: &Theme, width: f32) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id("chat-item-card")
-        .debug_selector(|| "chat-item-card".into())
-        .absolute()
-        .top_full()
-        .left(px(12.0))
-        .w(px(width))
-        .max_w_full()
-        .mt(px(4.0))
-        .p(px(10.0))
-        .rounded(px(theme.ui_style.tokens.panel_radius.unwrap_or(8.0)))
-        .border_1()
-        .border_color(theme.border_strong)
-        .bg(theme.surface_raised)
-        .shadow_md()
-        .occlude()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-}
-
-pub(crate) fn item_card_footer(theme: &Theme, pinned: bool) -> gpui::Div {
-    div()
-        .debug_selector(|| "chat-item-card-footer".into())
-        .text_size(crate::typography::ui_rems(10.0))
-        .text_color(theme.text_faint)
-        .child(if pinned {
-            "⌥⌘I unpins · pinned open"
-        } else {
-            "⌥⌘I pins this card open"
-        })
-}
-
-pub(crate) fn item_needs_card(theme: &Theme, count: usize) -> gpui::Div {
-    div()
-        .debug_selector(|| "chat-item-needs-you".into())
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .p(px(8.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(if count > 0 {
-            theme.warning.opacity(0.6)
-        } else {
-            theme.border
-        })
-}
-
-pub(crate) fn item_needs_count(theme: &Theme, count: usize) -> gpui::Div {
-    div()
-        .debug_selector(|| "chat-item-needs-you-count".into())
-        .text_size(crate::typography::ui_rems(11.0))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(theme.warning)
-        .child(SharedString::from(count.to_string()))
-}
-
-pub(crate) fn item_account_badge(theme: &Theme, account: String) -> gpui::Div {
-    div()
-        .debug_selector(|| "chat-item-account-badge".into())
-        .flex_none()
-        .h(px(20.0))
-        .px(px(7.0))
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .rounded(px(5.0))
-        .border_1()
-        .border_color(theme.border_strong)
-        .bg(theme.element_hover.opacity(0.55))
-        .text_size(crate::typography::ui_rems(11.0))
-        .text_color(theme.text)
-        .child(
-            icon(crate::icons::KEY_MINIMALISTIC)
-                .size(px(11.0))
-                .text_color(theme.text),
-        )
-        .child(SharedString::from(account))
-}
-
-pub(crate) fn instruction_entry(theme: &Theme, entry: &str) -> gpui::Div {
-    div()
-        .line_clamp(2)
-        .text_size(crate::typography::ui_rems(11.5))
-        .text_color(theme.text)
-        .child(SharedString::from(format!("• {entry}")))
-}
-
 pub(crate) fn main_panel(theme: &Theme, main: AnyElement) -> AnyElement {
     // Main content sits on the opaque page background; only the Overview
     // rail keeps the sidebar grey and its glass (D-61).
@@ -1324,51 +1234,12 @@ pub(crate) fn team_notice(theme: &Theme, selector: &'static str, text: &'static 
         .child(text)
 }
 
-pub(crate) fn item_team_rollup(theme: &Theme) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id("chat-item-team-rollup")
-        .debug_selector(|| "chat-item-team-rollup".into())
-        .cursor_pointer()
-        .text_size(crate::typography::ui_rems(12.0))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(theme.text)
-        .hover(|el| el.text_color(theme.accent))
-        .flex()
-        .items_center()
-        .gap(px(Theme::SPACE_XS))
-        .child("Tracker ·")
-}
-
-pub(crate) fn item_team_all(theme: &Theme, count: usize) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id("chat-item-team-all")
-        .debug_selector(|| "chat-item-team-all".into())
-        .cursor_pointer()
-        .text_size(crate::typography::ui_rems(11.0))
-        .text_color(theme.accent)
-        .child(SharedString::from(format!("All {count} workers → Tracker")))
-}
-
 pub(crate) fn worker_metadata(label: String, color: gpui::Hsla) -> gpui::Div {
     div()
         .flex_none()
         .text_size(crate::typography::ui_rems(10.5))
         .text_color(color)
         .child(SharedString::from(label))
-}
-
-/// A small icon + label action at the worker row's metadata size (e.g. "Changes").
-pub(crate) fn worker_action_link(theme: &Theme, icon: &'static str, label: &'static str) -> gpui::Div {
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(Theme::SPACE_XS))
-        .cursor_pointer()
-        .text_size(crate::typography::ui_rems(10.5))
-        .text_color(theme.text_muted)
-        .child(crate::icons::icon(icon).size(px(12.0)))
-        .child(label)
 }
 
 pub(crate) fn worker_activity(
@@ -1388,25 +1259,6 @@ pub(crate) fn worker_activity(
             theme.text_muted
         })
         .child(SharedString::from(text))
-}
-
-pub(crate) fn worker_diff(theme: &Theme, selector: String, added: u32, removed: u32) -> gpui::Div {
-    div()
-        .debug_selector(move || selector.clone())
-        .flex_none()
-        .flex()
-        .gap(px(Theme::SPACE_XS))
-        .text_size(crate::typography::ui_rems(10.5))
-        .child(
-            div()
-                .text_color(theme.success)
-                .child(SharedString::from(format!("+{added}"))),
-        )
-        .child(
-            div()
-                .text_color(theme.danger)
-                .child(SharedString::from(format!("−{removed}"))),
-        )
 }
 
 pub(crate) fn worker_archive_hint(theme: &Theme, selector: String, reason: &str) -> gpui::Div {
@@ -1429,35 +1281,6 @@ pub(crate) fn worker_retained_hint(theme: &Theme, selector: String, reason: &str
         .text_size(crate::typography::ui_rems(10.5))
         .text_color(theme.text_faint)
         .child(SharedString::from(format!("not auto-archived · {reason}")))
-}
-
-pub(crate) fn worker_ready_label(text: String, color: gpui::Hsla) -> gpui::Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .truncate()
-        .text_size(crate::typography::ui_rems(11.0))
-        .text_color(color)
-        .child(SharedString::from(format!("→ {text}")))
-}
-
-pub(crate) fn worker_jump_button(
-    selector: String,
-    color: gpui::Hsla,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
-        .flex_none()
-        .px(px(6.0))
-        .rounded(px(4.0))
-        .border_1()
-        .border_color(color.opacity(0.5))
-        .text_size(crate::typography::ui_rems(10.5))
-        .text_color(color)
-        .cursor_pointer()
-        .hover(|el| el.bg(color.opacity(0.12)))
-        .child("Jump")
 }
 
 pub(crate) fn archive_confirmation(theme: &Theme, count: usize) -> gpui::Div {
@@ -1584,61 +1407,6 @@ pub(crate) fn archived_worker_row(selector: String) -> gpui::Stateful<gpui::Div>
         .py(px(3.0))
 }
 
-pub(crate) fn item_accordion_header(
-    theme: &Theme,
-    name: &'static str,
-    label: &'static str,
-    summary: String,
-    warn: bool,
-    open: bool,
-    icon_path: &'static str,
-) -> gpui::Stateful<gpui::Div> {
-    let toggle = format!("chat-item-{name}-toggle");
-    let height = match theme.ui_style.layout {
-        crate::ui_style::UiLayout::Minimal => 22.0,
-        crate::ui_style::UiLayout::Compact => 20.0,
-        crate::ui_style::UiLayout::Guided => 26.0,
-    };
-    div()
-        .id(SharedString::from(toggle.clone()))
-        .debug_selector(move || toggle.clone())
-        .h(px(height))
-        .flex()
-        .items_center()
-        .gap(px(5.0))
-        .cursor_pointer()
-        .rounded(px(4.0))
-        .hover(|el| el.bg(theme.element_hover.opacity(0.5)))
-        .child(
-            icon(if open {
-                crate::icons::ALT_ARROW_DOWN
-            } else {
-                crate::icons::ALT_ARROW_RIGHT
-            })
-            .size(px(10.0))
-            .text_color(theme.text_muted),
-        )
-        .child(section_label(
-            theme,
-            icon_path,
-            label,
-            format!("chat-item-{name}-icon"),
-        ))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(crate::typography::ui_rems(11.0))
-                .text_color(if warn {
-                    theme.warning
-                } else {
-                    theme.text_muted
-                })
-                .child(SharedString::from(summary)),
-        )
-}
-
 pub(crate) fn panel_text(theme: &Theme, value: String, muted: bool) -> gpui::Div {
     div()
         .min_w_0()
@@ -1696,53 +1464,6 @@ pub(crate) fn identifier_row(theme: &Theme) -> gpui::Div {
         .items_center()
         .gap(px(6.0))
         .text_size(crate::typography::ui_rems(size))
-}
-
-pub(crate) fn item_path_segment(
-    theme: &Theme,
-    index: usize,
-    title: String,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(("chat-item-path-segment", index))
-        .debug_selector(move || format!("chat-item-path-segment-{index}"))
-        .rounded(px(3.0))
-        .px(px(2.0))
-        .cursor_pointer()
-        .text_size(crate::typography::ui_rems(11.5))
-        .text_color(theme.text)
-        .hover(|el| el.bg(theme.element_hover))
-        .child(SharedString::from(title))
-}
-
-pub(crate) fn panel_reference_row(theme: &Theme, id: String) -> gpui::Stateful<gpui::Div> {
-    let selector = id.clone();
-    div()
-        .id(SharedString::from(id))
-        .debug_selector(move || selector.clone())
-        .w_full()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .px(px(4.0))
-        .rounded(px(3.0))
-        .cursor_pointer()
-        .text_size(crate::typography::ui_rems(11.5))
-        .text_color(theme.text)
-        .hover(|el| el.bg(theme.element_hover))
-}
-
-pub(crate) fn reference_label(label: SharedString, color: gpui::Hsla) -> gpui::Div {
-    div()
-        .flex_none()
-        .text_size(crate::typography::ui_rems(10.0))
-        .text_color(color)
-        .child(label)
-}
-
-pub(crate) fn reference_status_dot(color: gpui::Hsla) -> gpui::Div {
-    div().flex_none().size(px(6.0)).rounded_full().bg(color)
 }
 
 #[allow(clippy::too_many_arguments)] // flat parameters; a params struct would reshape every caller
