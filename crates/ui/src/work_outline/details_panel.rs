@@ -1418,7 +1418,7 @@ impl Render for WorkItemDetails {
             self.render_queue_section(&item, &snapshot, &theme, cx),
             self.render_swarm_section(&snapshot, &theme, cx),
             self.render_living_docs_section(&snapshot, &theme, cx),
-            self.render_waiting_section(&item, &snapshot, &theme, window, cx),
+            self.render_waiting_section(&item, &snapshot, &theme, cx),
         ];
         let models = vec![self.render_models_section(Some(&item), &snapshot, &theme, cx)];
         let context = vec![

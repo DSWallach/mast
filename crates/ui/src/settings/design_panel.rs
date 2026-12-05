@@ -331,7 +331,7 @@ impl Render for DesignPanel {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(format!("Design · {}", current.id.label()));
+            .child("Design · Default");
         for (index, token) in Token::ALL.into_iter().enumerate() {
             let value = token.base(current);
             let fraction = (value / token.max()).clamp(0.0, 1.0);

@@ -1812,7 +1812,7 @@ impl AppearancePage {
                 .gap(px(2.0))
                 .child(popover::menu_heading(
                     theme,
-                    &format!("Recommended for {}", style.label()),
+                    "Recommended for Default",
                 ))
                 .children(variants.into_iter().enumerate().map(|(index, variant)| {
                     let id = variant.id.clone();

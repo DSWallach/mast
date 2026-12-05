@@ -41,7 +41,6 @@ impl WorkItemDetails {
         item: &WorkItemView,
         _snapshot: &WorkOutlineSnapshot,
         theme: &Theme,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let summary: Vec<SummaryChip> = item

@@ -178,10 +178,6 @@ impl Shell {
         if width <= 0.0 {
             return div().w(px(0.0)).h_full().flex_none().into_any_element();
         }
-        let theme = Theme::of(cx).clone();
-        // The sidebar is part of the resolved theme. A second fixed-Zeron
-        // palette here made imported families look split in half and froze
-        // activity/glyph personality independently of the selected variant.
         // While a working chat's spinner is on screen, the pane must NOT be a
         // `.cached()` view: a spinner tick dirties the pane as an ancestor, and
         // gpui re-renders a dirty cached view with `refreshing` set for its whole
