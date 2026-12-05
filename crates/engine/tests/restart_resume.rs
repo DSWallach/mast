@@ -1708,8 +1708,14 @@ impl Harness for ToolsRecordingHarness {
 /// Bug 67202af1: a Space chat whose turn an engine restart interrupted is
 /// revived during assembly. The revived Run must relaunch WITH the agent
 /// tools (the `mast mcp` server dialing this engine's IPC port), not bare.
-/// The daemon binds its IPC port before assembling (`Engine::run`), which is
-/// what this drives: `bind_ipc`, then assembly with the default launch.
+///
+/// The restart goes through `assemble_and_serve_ipc`, the daemon's own
+/// startup sequence (`Engine::run` starts only through it). The assembly step
+/// keeps working until the revived Run has launched, as the daemon's
+/// `assemble_runtime` does (it awaits well after boot recovery spawns the
+/// revival). With the old order (assemble, then bind) the revival launches
+/// before any port is bound, gets `run` instead of `run_with_agent_tools`,
+/// and the `expect` below fails.
 #[tokio::test]
 async fn turn_revived_after_restart_keeps_agent_tools() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1738,18 +1744,30 @@ async fn turn_revived_after_restart_keeps_agent_tools() {
     // The engine dies mid-turn: a streaming entry and an open journal.
     seed_fresh_crash(&dir, 0);
 
-    // Restart, in the daemon's order: bind the IPC port, then assemble.
-    let ipc = mast_engine::bind_ipc(0).await.expect("bind IPC port");
-    let port = ipc.port().expect("bound port");
-    let registry = HarnessRegistry::new();
-    registry.register(Arc::new(ToolsRecordingHarness { runs: runs.clone() }));
-    let core = EngineCore::assemble(&dir, Arc::new(registry), HarnessId::Mock, None).unwrap();
-
-    wait_for(
-        || runs.lock().unwrap().iter().any(|(prompt, _)| prompt == "long task"),
-        "the interrupted turn to be revived",
+    // Restart through the daemon's startup sequence.
+    let served = mast_engine::assemble_and_serve_ipc(
+        0,
+        || {
+            let runs = runs.clone();
+            let dir = dir.clone();
+            async move {
+                let registry = HarnessRegistry::new();
+                registry.register(Arc::new(ToolsRecordingHarness { runs: runs.clone() }));
+                let core = EngineCore::assemble(&dir, Arc::new(registry), HarnessId::Mock, None)
+                    .map_err(anyhow::Error::from)?;
+                wait_for(
+                    || runs.lock().unwrap().iter().any(|(prompt, _)| prompt == "long task"),
+                    "the interrupted turn to be revived during assembly",
+                )
+                .await;
+                Ok::<_, anyhow::Error>(core)
+            }
+        },
+        |core: &EngineCore| -> Arc<dyn mast_rpc::RpcService> { core.rpc_service() },
     )
-    .await;
+    .await
+    .expect("engine assembles and serves");
+    let port = served.port.expect("bound port");
     let revived = runs
         .lock()
         .unwrap()
@@ -1768,6 +1786,6 @@ async fn turn_revived_after_restart_keeps_agent_tools() {
         "the injected server must dial the port this engine bound"
     );
     assert!(tools.env.contains_key(mast_proto::agent_tools::TOKEN_ENV));
-    core.shutdown().await;
-    drop(ipc);
+    served.server.abort();
+    served.assembled.shutdown().await;
 }

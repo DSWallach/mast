@@ -1992,18 +1992,20 @@ impl Engine {
 
         // A daemon exists to serve this port, so a bind failure is fatal here —
         // unlike the headed app, which can still work over its in-process
-        // transport (see `serve_ipc`). Bound BEFORE assembly: assembly revives
-        // turns an engine restart interrupted, and a Run started before the
-        // port is known gets no agent tools (see `bind_ipc`).
-        let ipc = bind_ipc(config.ipc_port).await?;
-        let runtime = Self::assemble_runtime(&config, auth, profile).await?;
-
+        // transport (see `serve_ipc`). The port is bound before assembly (see
+        // `assemble_and_serve_ipc`).
         let (stop_tx, mut stop_rx) = tokio::sync::mpsc::unbounded_channel();
-        let service: Arc<dyn RpcService> = Arc::new(HeadlessRpc {
-            inner: runtime.core().rpc_service(),
-            stop_tx,
-        });
-        let server = ipc.serve(service.clone());
+        let ServedIpc { assembled: runtime, service, server, .. } = assemble_and_serve_ipc(
+            config.ipc_port,
+            || Self::assemble_runtime(&config, auth, profile),
+            |runtime: &EngineRuntime| -> Arc<dyn RpcService> {
+                Arc::new(HeadlessRpc {
+                    inner: runtime.core().rpc_service(),
+                    stop_tx,
+                })
+            },
+        )
+        .await?;
         // Opt-in direct link for a paired peer (see `peer_link`): off unless
         // `MAST_PEER_LISTEN` names a loopback or tailnet address.
         let peer_listen = mast_proto::env::var("MAST_PEER_LISTEN")
@@ -2127,6 +2129,39 @@ pub async fn bind_ipc(port: u16) -> std::io::Result<IpcListener> {
     }
     tracing::info!(port, "IPC port bound");
     Ok(IpcListener { listener })
+}
+
+/// An engine assembled and served on the IPC port by [`assemble_and_serve_ipc`].
+pub struct ServedIpc<T> {
+    pub assembled: T,
+    /// The service now serving the port.
+    pub service: std::sync::Arc<dyn mast_rpc::RpcService>,
+    pub server: tokio::task::JoinHandle<()>,
+    /// The port actually bound.
+    pub port: Option<u16>,
+}
+
+/// The daemon's startup order: bind the IPC port, then `assemble`, then
+/// serve the assembled engine's service on that port.
+///
+/// The order is the point (bug 67202af1). Assembly starts Runs: boot
+/// recovery revives turns an engine restart interrupted, and queue drains and
+/// wakes fire. A Run started before this process has a bound port gets no
+/// agent tools ([`bind_ipc`]). [`Engine::run`] starts only through here.
+pub async fn assemble_and_serve_ipc<T, Fut>(
+    port: u16,
+    assemble: impl FnOnce() -> Fut,
+    service: impl FnOnce(&T) -> std::sync::Arc<dyn mast_rpc::RpcService>,
+) -> anyhow::Result<ServedIpc<T>>
+where
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let ipc = bind_ipc(port).await?;
+    let port = ipc.port();
+    let assembled = assemble().await?;
+    let service = service(&assembled);
+    let server = ipc.serve(service.clone());
+    Ok(ServedIpc { assembled, service, server, port })
 }
 
 /// A bound IPC port from [`bind_ipc`], not yet serving.
@@ -2603,26 +2638,3 @@ mod context_swap_ownership_tests {
 #[cfg(test)]
 #[path = "../../../test_support/isolation.rs"]
 mod test_isolation;
-
-#[cfg(test)]
-mod ipc_bind_order_tests {
-    /// Bug 67202af1: the daemon bound its IPC port only after assembly, and
-    /// assembly revives turns an engine restart interrupted. Those revived
-    /// Runs found no bound port and relaunched with no agent tools (no
-    /// `--mcp-config`). The port must be bound before assembly starts.
-    #[test]
-    fn daemon_binds_ipc_before_assembling_the_runtime() {
-        let lib = include_str!("lib.rs");
-        let run = lib
-            .split_once("    pub async fn run(self) -> anyhow::Result<()> {")
-            .expect("Engine::run")
-            .1
-            .split_once("\n    }\n")
-            .expect("Engine::run body")
-            .0;
-        let bind = run.find("bind_ipc(config.ipc_port)").expect("run binds the IPC port");
-        let assemble = run.find("Self::assemble_runtime(").expect("run assembles the runtime");
-        assert!(bind < assemble, "the IPC port must be bound before assembly revives turns");
-        assert!(!run.contains("serve_ipc("), "run must serve the port it bound early");
-    }
-}
