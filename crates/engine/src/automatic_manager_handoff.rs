@@ -323,6 +323,8 @@ fn start_inner(
             started_waits.retain(|operation, _| pending.iter().any(|intent| intent.request.operation_id == *operation));
             // A deferred-only pass does not visit every session. Do not mark
             // a concurrently arrived watch version seen until a full pass.
+            // The judging pass's cost, for the load bench (MAST_PERF_PROBE).
+            let pass = crate::perf_probe::span(if rescan_all { "handoff.pass.rescan" } else { "handoff.pass.deferred" });
             let rows: Vec<Session> = if rescan_all { rx.borrow_and_update().clone() } else { rx.borrow().clone() };
             // One registry decode per pass, and only when a candidate needs it.
             let mut roles_by_chat: Option<HashMap<String, StandingRole>> = None;
@@ -708,6 +710,7 @@ fn start_inner(
                     }
                 }
             }
+            drop(pass);
             rescan_all = tokio::select! {
                 _ = stopped.cancelled() => break,
                 _ = recheck.tick() => {

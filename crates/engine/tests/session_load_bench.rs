@@ -19,6 +19,11 @@
 //! `MAST_LOAD_CHATS` (1373, synthetic only), `MAST_LOAD_PHASES`
 //! (comma list of idle,traffic,waiters,callers,callers_only),
 //! `MAST_LOAD_EXTERNAL_RUNS=1` (start the external-runs poller; real `gh`).
+//! Hand-off load (off by default): `MAST_LOAD_COORDINATORS` role-less
+//! coordinators past their limit with live workers, their last turn complete
+//! and held at the quiet point by a running command, in a Space with
+//! `MAST_LOAD_ITEMS` (400) work items and `MAST_LOAD_DIRECTIVES` directives.
+//! The probe table then shows `handoff.pass.*` and the deferral memo counts.
 
 #![allow(clippy::disallowed_methods)] // spawn sites here are tests
 
@@ -235,6 +240,96 @@ fn seed_synthetic(core: &EngineCore, root: &std::path::Path, device: &str, chats
     out
 }
 
+fn user(device: &str) -> mast_proto::WorkOutlineActor {
+    mast_proto::WorkOutlineActor {
+        kind: mast_proto::WorkOutlineActorKind::User,
+        device_id: device.into(),
+        chat_id: None,
+        message_id: None,
+    }
+}
+
+/// The hand-off watcher's load on a busy laptop: chats it judges again on
+/// every pass. Each coordinator is a role-less chat past the absolute limit
+/// with two live workers it started, its last turn complete, held at the
+/// quiet point by a running command (the returned guards keep them running).
+/// Its Space has a sizeable outline and a directive ledger.
+fn seed_handoff_load(
+    core: &EngineCore, root: &std::path::Path, device: &str, coordinators: usize, items: usize, directives: usize,
+) -> Vec<impl Drop> {
+    use mast_proto::directives::{DirectiveKind, DirectiveScope, ProposeDirectiveParams};
+    use mast_proto::{CreateWorkItemParams, UpdateWorkItemParams, WorkItemChanges, WorkOutlineMutation, WorkOutlinePlacement};
+    let mut guards = Vec::new();
+    if coordinators == 0 && directives == 0 {
+        return guards;
+    }
+    let ws = &core.workspace;
+    let space = "handoff-space";
+    let path = root.join("handoff-repo");
+    std::fs::create_dir_all(&path).unwrap();
+    ws.create_space(space, device, path.to_str().unwrap(), Some("Hand-off load".into()), false).unwrap();
+    let mutate = |mutation: WorkOutlineMutation| ws.work_outline_mutate(&mutation, &user(device), &[]).unwrap();
+    let project = mutate(WorkOutlineMutation::CreateWorkItem(CreateWorkItemParams {
+        space_id: space.into(), parent_work_item_id: None, placement: WorkOutlinePlacement::Last,
+        title: "Load project".into(), description: None, status: None, operation_id: "load-project".into(),
+    }))
+    .work_item_id
+    .unwrap();
+    mutate(WorkOutlineMutation::UpdateWorkItem(UpdateWorkItemParams {
+        work_item_id: project.clone(),
+        changes: WorkItemChanges { is_project: Some(true), ..Default::default() },
+        operation_id: "load-project-mark".into(),
+    }));
+    for i in 0..items {
+        mutate(WorkOutlineMutation::CreateWorkItem(CreateWorkItemParams {
+            space_id: space.into(), parent_work_item_id: Some(project.clone()), placement: WorkOutlinePlacement::Last,
+            title: format!("Load item {i}"), description: Some(format!("Synthetic work item {i} with a short description.")),
+            status: None, operation_id: format!("load-item-{i}"),
+        }));
+    }
+    for i in 0..directives {
+        mutate(WorkOutlineMutation::ProposeDirective(Box::new(ProposeDirectiveParams {
+            space_id: Some(space.into()),
+            scope: DirectiveScope::space_root(),
+            kind: DirectiveKind::Rule,
+            topic: String::new(),
+            text: format!("Load rule {i}: keep slot {} free for the gate unless the Manager says otherwise.", i % 6),
+            source: None,
+            supersedes: Vec::new(),
+            expires_when: None,
+            rationale: None,
+            operation_id: format!("load-directive-{i}"),
+        })));
+    }
+    let cwd = path.to_string_lossy().into_owned();
+    let now = chrono::Utc::now();
+    for k in 0..coordinators {
+        let chat = format!("load-coord-{k:03}");
+        ws.create_chat(&chat, Some(space), Some(device), None, Some(cwd.clone())).unwrap();
+        ws.rename_chat(&chat, &format!("Load coordinator {k}")).unwrap();
+        for w in 0..2 {
+            ws.create_chat_with_parent(&format!("{chat}-w{w}"), Some(space), Some(device), None, Some(cwd.clone()), Some(chat.clone()))
+                .unwrap();
+        }
+        // Past the 250k absolute limit, short of the ceiling.
+        core.doc_host.open(&chat).unwrap().doc().update_context_usage(Some(260_000), Some(1_000_000)).unwrap();
+        guards.push(mast_engine::agent_tools::track_running_command_for_test(&chat, &format!("load-run-{k}")));
+        ws.record_session(&Session {
+            last_completed_turn: Some(format!("load-coord-turn-{k}")),
+            awaiting_input: None,
+            last_turn_tool_failures: None,
+            todo_progress: None,
+            job_wait: None,
+            chat_id: chat,
+            device_id: device.into(),
+            status: SessionStatus::Idle,
+            started_at: Some(now - chrono::Duration::hours(1)),
+            updated_at: now,
+        });
+    }
+    guards
+}
+
 #[derive(Default)]
 struct Latencies(std::sync::Mutex<std::collections::BTreeMap<String, (Vec<u128>, u64)>>);
 
@@ -265,7 +360,7 @@ impl Latencies {
 fn print_probe(phase: &str, secs: f64) {
     // The top entries, plus every registry write counter (they carry no
     // time, so they sort last): what changes the registry, and from where.
-    let writes = |label: &str| label.starts_with("registry.write ") || label.starts_with("registry.mutate_noop") || label == "registry.changed_bump";
+    let writes = |label: &str| label.starts_with("registry.write ") || label.starts_with("registry.mutate_noop") || label == "registry.changed_bump" || label.starts_with("handoff.");
     for (label, s) in perf_probe::snapshot().into_iter().enumerate().filter(|(i, (label, _))| *i < 45 || writes(label)).map(|(_, entry)| entry) {
         eprintln!(
             "LOAD probe phase={phase} count={} per_s={:.1} busy_ms={} wait_ms={} cpu_ms={} bytes={} | {label}",
@@ -325,9 +420,14 @@ async fn session_load_bench() {
         Some(_) => pick_real(&core, live_n, waiters_n),
         None => seed_synthetic(&core, &root, &device, env_num("MAST_LOAD_CHATS", 1373) as usize, live_n, waiters_n),
     };
+    let coordinators_n = env_num("MAST_LOAD_COORDINATORS", 0) as usize;
+    let directives_n = env_num("MAST_LOAD_DIRECTIVES", 0) as usize;
+    let _held_commands = seed_handoff_load(
+        &core, &root, &device, coordinators_n, env_num("MAST_LOAD_ITEMS", 400) as usize, directives_n,
+    );
     let chats = core.workspace.read_chats().unwrap();
     eprintln!(
-        "LOAD setup real={} chats={} archived={} sessions={} live={} waiters={} callers={} secs={:.1}",
+        "LOAD setup real={} chats={} archived={} sessions={} live={} waiters={} callers={} coordinators={coordinators_n} directives={directives_n} secs={:.1}",
         real.is_some(),
         chats.len(),
         chats.iter().filter(|c| c.archived).count(),
