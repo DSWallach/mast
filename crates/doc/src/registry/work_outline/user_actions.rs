@@ -455,10 +455,16 @@ pub(crate) fn materialize_user_actions(
     }
 }
 
+/// Dedupe keys the artifact question reconciler owns.
+fn is_artifact_question_key(key: &str) -> bool {
+    ["artq:", "artplan:", "artsheet:", "artopt:"].iter().any(|prefix| key.starts_with(prefix))
+}
+
 impl RegistryDoc {
     /// The request portion of a Work Outline snapshot, without materializing
-    /// unrelated outline rows. Keep ordering, deduplication and the resolved
-    /// history limit identical to `materialize_user_actions`.
+    /// unrelated outline rows. Ordering and deduplication match
+    /// `materialize_user_actions`; the resolved history cap does too, except
+    /// that resolved artifact-keyed requests are always kept.
     pub fn artifact_question_requests(&self, space_id: &str) -> Vec<UserActionRequestView> {
         if self.row_state(KIND_SPACES, space_id) != RowState::Live {
             return Vec::new();
@@ -475,8 +481,16 @@ impl RegistryDoc {
             let at = |r: &UserActionRequestView| r.resolution.as_ref().map_or(0, |res| res.at);
             at(b).cmp(&at(a)).then_with(|| a.id.cmp(&b.id))
         });
-        resolved.truncate(user_action_limits::MAX_RECENT_RESOLVED_REQUESTS);
-        open.extend(resolved);
+        // Artifact-keyed requests (`artq:`, `artplan:`, `artsheet:`,
+        // `artopt:`) are kept past the display cap: the reconciler reads a
+        // resolved one as "already asked for this revision", and losing it
+        // to newer traffic re-raises questions the user already settled.
+        let (artifact_keyed, mut recent): (Vec<_>, Vec<_>) = resolved.into_iter()
+            .partition(|request| request.dedupe_key.as_deref().is_some_and(is_artifact_question_key));
+        recent.truncate(user_action_limits::MAX_RECENT_RESOLVED_REQUESTS);
+        let recent_ids: BTreeSet<String> = recent.iter().map(|request| request.id.clone()).collect();
+        open.extend(recent);
+        open.extend(artifact_keyed.into_iter().filter(|request| !recent_ids.contains(&request.id)));
         open.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
         open
     }

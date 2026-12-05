@@ -2926,16 +2926,134 @@ async fn sheet_has_one_required_action_that_tracks_open_rows() {
     assert_eq!(first[0].text, "Decide 2 open rows in Sheet");
     let request_id = first[0].id.clone();
     rig.client.call(methods::ARTIFACT_SUBMIT_SHEET_DECISIONS, json!({"artifactId": id, "revision": 1, "decisions": [{"rowId":"D-2", "outcome":"decided"}]})).await.unwrap();
-    assert_eq!(open()[0].text, "Decide 1 open rows in Sheet");
+    assert_eq!(open()[0].text, "D-4: Proceed?");
     assert_eq!(open()[0].id, request_id);
     rig.client.call(methods::ARTIFACT_SUBMIT_SHEET_DECISIONS, json!({"artifactId": id, "revision": 1, "decisions": [{"rowId":"D-4", "outcome":"rejected"}]})).await.unwrap();
     assert!(open().is_empty());
+    // Only the row whose question changed opens again; D-4 stays decided.
     std::fs::write(&path, source.replace("Flow", "Updated flow")).unwrap();
     publish(&rig, &rig.token, json!({"path": path, "title": "Sheet", "kind": "decision-sheet", "note": "reopen", "idempotencyKey": "sheet-action-reopen"})).await;
     sync.reconcile(id);
     assert_eq!(open().len(), 1);
-    assert_eq!(open()[0].text, "Decide 2 open rows in Sheet");
+    assert_eq!(open()[0].text, "D-2: Proceed?");
     assert!(open()[0].info.as_deref().unwrap().contains("Revision 2"));
+}
+
+const OPTION_SHEET: &str = r#"{"kind":"decision-sheet","title":"T","flows":[{"id":"D-1","title":"Storage","status":{"state":"open"},"recommendation":null,"question":"Where do sheets live?","options":[{"id":"repo","label":"In the repo","detail":"Versioned with code"},{"id":"store","label":"In the artifact store","detail":null}],"recommendedOption":"store","steps":[]},{"id":"D-2","title":"Flow","status":{"state":"open"},"recommendation":"Proceed","question":"Proceed?","steps":[]}]}"#;
+
+fn sheet_cards(rig: &Rig, id: &str) -> Vec<mast_proto::work_outline_user_actions::UserActionRequestView> {
+    mast_engine::work_outline::WorkOutlineService::new(rig.core.workspace.clone()).snapshot(SPACE)
+        .user_action_requests.into_iter().filter(|r| r.is_open() && r.dedupe_key.as_deref() == Some(format!("artsheet:{id}").as_str())).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sheet_card_shows_open_questions_inline() {
+    let rig = rig().await;
+    let path = rig.worktree.join("sheet.json");
+    std::fs::write(&path, OPTION_SHEET).unwrap();
+    let published = publish(&rig, &rig.token, json!({"path": path, "title": "Sheet", "kind": "decision-sheet", "note": "test", "idempotencyKey": "sheet-inline"})).await;
+    let id = published["artifactId"].as_str().unwrap();
+    let sync = ArtifactQuestionSync::new(rig.core.artifacts.clone());
+    sync.reconcile(id);
+    let cards = sheet_cards(&rig, id);
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].text, "Decide 2 open rows in Sheet");
+    let info = cards[0].info.as_deref().unwrap();
+    for expected in ["**D-1 · Storage**", "Where do sheets live?", "- In the repo: Versioned with code",
+        "- In the artifact store **(recommended)**", "**D-2 · Flow**", "Proceed?", "Recommended: Proceed", "[Open sheet](", "Revision 1"] {
+        assert!(info.contains(expected), "{expected:?} missing from {info}");
+    }
+    assert!(!info.contains("In the repo **(recommended)**"));
+    rig.client.call(methods::ARTIFACT_SUBMIT_SHEET_DECISIONS, json!({"artifactId": id, "revision": 1, "decisions": [{"rowId":"D-2", "outcome":"decided"}]})).await.unwrap();
+    let cards = sheet_cards(&rig, id);
+    assert_eq!(cards[0].text, "D-1: Where do sheets live?");
+    assert!(!cards[0].info.as_deref().unwrap().contains("D-2"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decided_sheet_rows_stay_decided_across_republish_and_hand_off() {
+    let rig = rig().await;
+    let path = rig.worktree.join("sheet.json");
+    std::fs::write(&path, OPTION_SHEET).unwrap();
+    let args = |key: &str| json!({"path": path, "title": "Sheet", "kind": "decision-sheet", "note": "test", "idempotencyKey": key});
+    let published = publish(&rig, &rig.token, args("sheet-keep-1")).await;
+    let id = published["artifactId"].as_str().unwrap().to_owned();
+    let sync = ArtifactQuestionSync::new(rig.core.artifacts.clone());
+    sync.reconcile(&id);
+    rig.client.call(methods::ARTIFACT_SUBMIT_SHEET_DECISIONS, json!({"artifactId": id, "revision": 1, "decisions": [
+        {"rowId":"D-1", "outcome":"option", "optionId":"store", "label":"In the artifact store"},
+        {"rowId":"D-2", "outcome":"decided"}]})).await.unwrap();
+    sync.reconcile(&id);
+    assert!(sheet_cards(&rig, &id).is_empty());
+    // A re-publish that leaves the rows "open" in the JSON (only the sheet
+    // title changed) does not ask again.
+    std::fs::write(&path, OPTION_SHEET.replace(r#""title":"T""#, r#""title":"T2""#)).unwrap();
+    publish(&rig, &rig.token, args("sheet-keep-2")).await;
+    sync.reconcile(&id);
+    assert_eq!(artifact(&rig, &id).current_revision, 2);
+    assert!(sheet_cards(&rig, &id).is_empty());
+    // Hand-off: another Chat takes the item and publishes revision 3.
+    rig.client.call(methods::WORK_OUTLINE_MUTATE, json!({"op":"assignChatToWorkItem", "chatId":OTHER_CHAT, "workItemId":rig.item, "operationId":"assign-sheet-keeper"})).await.unwrap();
+    std::fs::write(&path, OPTION_SHEET.replace(r#""title":"T""#, r#""title":"T3""#)).unwrap();
+    publish(&rig, &rig.other_token, args("sheet-keep-3")).await;
+    sync.reconcile(&id);
+    sync.reconcile(&id);
+    assert_eq!(artifact(&rig, &id).current_revision, 3);
+    assert!(sheet_cards(&rig, &id).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_copy_of_a_decided_sheet_raises_nothing() {
+    let rig = rig().await;
+    let first = rig.worktree.join("sheet.json");
+    std::fs::write(&first, OPTION_SHEET).unwrap();
+    let published = publish(&rig, &rig.token, json!({"path": first, "title": "Sheet", "kind": "decision-sheet", "note": "test", "idempotencyKey": "sheet-copy-1"})).await;
+    let id = published["artifactId"].as_str().unwrap().to_owned();
+    rig.client.call(methods::ARTIFACT_SUBMIT_SHEET_DECISIONS, json!({"artifactId": id, "revision": 1, "decisions": [
+        {"rowId":"D-1", "outcome":"option", "optionId":"store", "label":"In the artifact store"}]})).await.unwrap();
+    let second = rig.worktree.join("copy").join("decision-sheet.json");
+    std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+    std::fs::write(&second, OPTION_SHEET).unwrap();
+    let copy = publish(&rig, &rig.token, json!({"path": second, "title": "Sheet copy", "kind": "decision-sheet", "note": "copy", "idempotencyKey": "sheet-copy-2"})).await;
+    let copy = copy["artifactId"].as_str().unwrap().to_owned();
+    assert_ne!(copy, id);
+    let sync = ArtifactQuestionSync::new(rig.core.artifacts.clone());
+    sync.reconcile(&copy);
+    let cards = sheet_cards(&rig, &copy);
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].text, "D-2: Proceed?", "D-1 was decided on the first copy");
+    // A copy whose D-1 asks something else is a new question.
+    std::fs::write(&second, OPTION_SHEET.replace("Where do sheets live?", "Where do sheets go?")).unwrap();
+    publish(&rig, &rig.token, json!({"path": second, "title": "Sheet copy", "kind": "decision-sheet", "note": "changed", "idempotencyKey": "sheet-copy-3"})).await;
+    sync.reconcile(&copy);
+    assert_eq!(sheet_cards(&rig, &copy)[0].text, "Decide 2 open rows in Sheet copy");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resolved_sheet_card_is_remembered_past_the_resolved_history_cap() {
+    let rig = rig().await;
+    let path = rig.worktree.join("sheet.json");
+    std::fs::write(&path, OPTION_SHEET).unwrap();
+    let published = publish(&rig, &rig.token, json!({"path": path, "title": "Sheet", "kind": "decision-sheet", "note": "test", "idempotencyKey": "sheet-cap"})).await;
+    let id = published["artifactId"].as_str().unwrap().to_owned();
+    let sync = ArtifactQuestionSync::new(rig.core.artifacts.clone());
+    sync.reconcile(&id);
+    let card = sheet_cards(&rig, &id)[0].id.clone();
+    outline(&rig.client, json!({"op":"resolveUserActionRequest", "userActionRequestId":card,
+        "note":"Settled in another chat", "operationId":"sheet-cap-resolve"})).await;
+    sync.reconcile(&id);
+    assert!(sheet_cards(&rig, &id).is_empty());
+    // Bury the resolved card under more resolved requests than the cap keeps.
+    for n in 0..mast_proto::work_outline_user_actions::user_action_limits::MAX_RECENT_RESOLVED_REQUESTS + 5 {
+        let created = outline(&rig.client, json!({"op":"createUserActionRequest", "workItemId":rig.item,
+            "origin":{"kind":"chat", "chatId":CHAT}, "text":format!("Filler {n}"),
+            "dedupeKey":format!("filler-{n}"), "operationId":format!("filler-create-{n}")})).await;
+        outline(&rig.client, json!({"op":"resolveUserActionRequest", "userActionRequestId":created["userActionRequestId"],
+            "note":"done", "operationId":format!("filler-resolve-{n}")})).await;
+    }
+    sync.reconcile(&id);
+    sync.reconcile_all();
+    assert!(sheet_cards(&rig, &id).is_empty(), "a resolved sheet card must not come back after newer requests push it out of the history cap");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4200,4 +4318,23 @@ async fn a_new_revision_tells_the_publish_hook_and_an_unchanged_one_does_not() {
     assert_eq!(row.revisions.len(), 2);
     let expected: Vec<_> = row.revisions.iter().rev().map(|r| (id.clone(), r.hash.clone())).collect();
     assert_eq!(seen, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_item_chat_reads_a_child_items_sheet_decisions() {
+    let rig = rig().await;
+    outline(&rig.client, json!({ "op": "createWorkItem", "spaceId": SPACE, "title": "Child spec",
+        "parentWorkItemId": rig.item, "operationId": "op-sheet-child" })).await;
+    let child = derive_id("op-sheet-child", roles::ITEM);
+    outline(&rig.client, json!({"op":"assignChatToWorkItem", "chatId":OTHER_CHAT, "workItemId":child, "operationId":"assign-sheet-child"})).await;
+    let path = rig.worktree.join("child-sheet.json");
+    std::fs::write(&path, OPTION_SHEET).unwrap();
+    let published = publish(&rig, &rig.other_token, json!({"path": path, "title": "Child sheet", "kind": "decision-sheet", "note": "test", "idempotencyKey": "child-sheet"})).await;
+    let id = published["artifactId"].as_str().unwrap();
+    assert_eq!(artifact(&rig, id).work_item_id.as_deref(), Some(child.as_str()));
+    rig.client.call(methods::ARTIFACT_SUBMIT_SHEET_DECISIONS, json!({"artifactId": id, "revision": 1, "decisions": [{"rowId":"D-2", "outcome":"decided"}]})).await.unwrap();
+    let parent = tool(&rig, &rig.token, "artifact_get_decisions", json!({"artifactId": id})).await.unwrap();
+    assert_eq!(parent["decisions"][0]["rowId"], "D-2");
+    let own = tool(&rig, &rig.other_token, "artifact_get_decisions", json!({"artifactId": id})).await.unwrap();
+    assert_eq!(own["decisions"][0]["rowId"], "D-2");
 }

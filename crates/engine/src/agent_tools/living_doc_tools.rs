@@ -132,6 +132,38 @@ impl AgentToolsService {
         chain
     }
 
+    /// The caller scoped to the decision sheet's own item when that item is
+    /// an ancestor or a descendant of the caller's (a Manager or Lead
+    /// reading a child's sheet, a Worker reading its project's). Otherwise
+    /// the caller unchanged, so the usual scope check refuses it.
+    pub(super) fn decision_sheet_reader(&self, service: &crate::artifacts::ArtifactsService, caller: &crate::artifacts::AgentCaller, arguments: &serde_json::Value) -> crate::artifacts::AgentCaller {
+        let Some(mine) = caller.work_item_id.as_deref() else { return caller.clone() };
+        let Some(sheet_item) = arguments.get("artifactId").and_then(serde_json::Value::as_str)
+            .and_then(|id| service.workspace().artifact(id))
+            .filter(|artifact| artifact.space_id == caller.space_id)
+            .and_then(|artifact| artifact.work_item_id) else { return caller.clone() };
+        if sheet_item == mine {
+            return caller.clone();
+        }
+        let snapshot = self.work_outline.snapshot(&caller.space_id);
+        let above = |from: &str, target: &str| {
+            let mut cursor = snapshot.item(from).and_then(|item| item.parent_work_item_id.clone());
+            let mut steps = 0;
+            while let Some(id) = cursor {
+                if id == target { return true; }
+                steps += 1;
+                if steps > snapshot.items.len() { return false; }
+                cursor = snapshot.item(&id).and_then(|item| item.parent_work_item_id.clone());
+            }
+            false
+        };
+        if above(&sheet_item, mine) || above(mine, &sheet_item) {
+            crate::artifacts::AgentCaller { work_item_id: Some(sheet_item), ..caller.clone() }
+        } else {
+            caller.clone()
+        }
+    }
+
     /// The Living Doc ledger rows of the caller's project, for `artifact_get_plan`.
     /// A Lead, Manager or admin sees every row of the project; any other role
     /// only the rows owned by its own item or an ancestor. `None` outside a

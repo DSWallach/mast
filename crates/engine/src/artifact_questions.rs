@@ -122,6 +122,52 @@ pub fn rollup_key(artifact_id: &str) -> String {
     question_key(artifact_id, "rollup")
 }
 
+/// A sheet card's title: the question itself when one row is open.
+fn sheet_card_text(open: &[mast_proto::decision_sheet::DecisionRow<'_>], title: &str) -> String {
+    match open {
+        [row] => format!("{}: {}", row.id, one_line(row.question.unwrap_or(row.title))),
+        rows => format!("Decide {} open row{} in {}", rows.len(), if rows.len() == 1 { "" } else { "s" }, one_line(title)),
+    }
+}
+
+/// A sheet card's body: every open row's question, options and the
+/// recommended one inline, then the sheet link and the `Revision N` line
+/// the reconciler reads back. Rows that do not fit are counted, not cut.
+fn sheet_card_info(open: &[mast_proto::decision_sheet::DecisionRow<'_>], artifact: &ArtifactView) -> String {
+    let footer = format!("[Open sheet]({})\nRevision {}", artifact.url(), artifact.current_revision);
+    let budget = user_action_limits::MAX_REQUEST_INFO_CHARS.saturating_sub(footer.chars().count() + 80);
+    let mut body = String::new();
+    let mut shown = 0;
+    for row in open {
+        let mut block = format!("**{} · {}**\n", row.id, one_line(row.title));
+        if let Some(question) = row.question.filter(|q| !q.trim().is_empty()) {
+            block.push_str(&one_line(question));
+            block.push('\n');
+        }
+        for option in row.options {
+            let recommended = row.recommended_option == Some(option.id.as_str());
+            block.push_str(&format!("- {}{}", one_line(&option.label), if recommended { " **(recommended)**" } else { "" }));
+            if let Some(detail) = option.detail.as_deref().filter(|d| !d.trim().is_empty()) {
+                block.push_str(&format!(": {}", one_line(detail)));
+            }
+            block.push('\n');
+        }
+        if let Some(recommendation) = row.recommendation.filter(|r| !r.trim().is_empty()) {
+            block.push_str(&format!("Recommended: {}\n", one_line(recommendation)));
+        }
+        block.push('\n');
+        if body.chars().count() + block.chars().count() > budget {
+            break;
+        }
+        body.push_str(&block);
+        shown += 1;
+    }
+    if shown < open.len() {
+        body.push_str(&format!("…and {} more in the sheet.\n\n", open.len() - shown));
+    }
+    body + &footer
+}
+
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
@@ -467,15 +513,16 @@ impl ArtifactQuestionSync {
         let Ok(bytes) = self.artifacts.current_bytes(artifact) else { return 0; };
         let Ok(source) = std::str::from_utf8(&bytes) else { return 0; };
         let Ok(sheet) = mast_proto::decision_sheet::DecisionSheet::parse(source) else { return 0; };
+        let decided = self.artifacts.decided_sheet_rows(artifact, &sheet);
         let open: Vec<_> = sheet.decision_rows().into_iter()
-            .filter(|row| row.status.state == "open" && !artifact.decisions.iter().any(|decision| decision.row_id == row.id && decision.revision == artifact.current_revision)).collect();
+            .filter(|row| row.status.state == "open" && !decided.contains(row.id)).collect();
         let key = format!("artsheet:{}", artifact.id);
         let requests_in_space = self.question_requests(&artifact.space_id);
         let requests: Vec<_> = requests_in_space.iter()
             .filter(|request| request.work_item_id == item && request.dedupe_key.as_deref() == Some(key.as_str()))
             .collect();
-        let text = truncate(&format!("Decide {} open rows in {}", open.len(), one_line(&artifact.title)), user_action_limits::MAX_REQUEST_TEXT_CHARS);
-        let info = format!("[Open sheet]({})\nRevision {}", artifact.url(), artifact.current_revision);
+        let text = truncate(&sheet_card_text(&open, &artifact.title), user_action_limits::MAX_REQUEST_TEXT_CHARS);
+        let info = sheet_card_info(&open, artifact);
         let mut current = false;
         let mut changes = 0;
         for request in requests.iter().copied().filter(|request| request.is_open()) {
@@ -492,7 +539,7 @@ impl ArtifactQuestionSync {
         }
         let resolved: Vec<_> = requests.iter().filter(|request| !request.is_open()).collect();
         let newest_revision = resolved.iter().filter_map(|request| request.info.as_deref().unwrap_or_default().lines()
-            .find_map(|line| line.strip_prefix("Revision ").and_then(|value| value.parse::<u32>().ok()))).max();
+            .filter_map(|line| line.strip_prefix("Revision ").and_then(|value| value.parse::<u32>().ok())).last()).max();
         let newer_revision = resolved.is_empty() || newest_revision.is_some_and(|revision| artifact.current_revision > revision);
         if !open.is_empty() && !current && newer_revision {
             changes += self.create(item, &self.origin_for(artifact, chats), text, info, key) as usize;

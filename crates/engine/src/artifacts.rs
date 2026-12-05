@@ -17,7 +17,7 @@
 //!   `WatchArtifactRenderRequests` open; a request goes to the newest live
 //!   subscriber and waits up to 30 s for `ArtifactRenderResult`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::process::Command;
@@ -746,6 +746,9 @@ struct Inner {
     /// Questions of each artifact's current revision, by artifact id and
     /// revision hash.
     questions: Mutex<HashMap<String, (String, Vec<mast_proto::PlanQuestion>)>>,
+    /// Row fingerprints of a decision sheet revision, by (artifact id,
+    /// revision hash). Revisions are immutable, so entries never go stale.
+    sheet_rows: Mutex<HashMap<(String, String), Option<Arc<HashMap<String, String>>>>>,
     /// Serializes every artifact write and the watcher; holds the watcher
     /// cache keyed by stored path.
     gate: Mutex<HashMap<String, SeenFile>>,
@@ -832,6 +835,7 @@ impl ArtifactsService {
                 workspace,
                 snapshots,
                 questions: Mutex::new(HashMap::new()),
+                sheet_rows: Mutex::new(HashMap::new()),
                 gate: Mutex::new(HashMap::new()),
                 agent_publish_serial: Mutex::new(()),
                 manager_publish_hook: Mutex::new(None),
@@ -1689,6 +1693,63 @@ impl ArtifactsService {
         })
     }
 
+    /// Row id → question fingerprint for one revision of a decision sheet,
+    /// or `None` when that revision's content is gone or does not parse.
+    fn sheet_rows_at(&self, artifact: &ArtifactView, revision: u32) -> Option<Arc<HashMap<String, String>>> {
+        let hash = artifact.revisions.iter().find(|r| r.id == revision)?.hash.clone();
+        let key = (artifact.id.clone(), hash.clone());
+        if let Some(rows) = lock(&self.inner.sheet_rows).get(&key) {
+            return rows.clone();
+        }
+        let bytes = std::fs::read(self.snapshot_path(&artifact.id, &hash)).ok().or_else(|| {
+            (revision == artifact.current_revision).then(|| self.revision_bytes(artifact).ok()).flatten()
+        });
+        let rows = bytes.and_then(|bytes| {
+            let text = String::from_utf8(bytes).ok()?;
+            let sheet = mast_proto::decision_sheet::DecisionSheet::parse(&text).ok()?;
+            Some(Arc::new(sheet.decision_rows().iter().map(|row| (row.id.to_owned(), row.question_fingerprint())).collect()))
+        });
+        lock(&self.inner.sheet_rows).insert(key, rows.clone());
+        rows
+    }
+
+    /// Ids of the rows in `sheet` (this artifact's current content) that a
+    /// recorded decision already settles: one sent on the current revision,
+    /// one sent on an earlier revision whose row asked the same question, or
+    /// one sent on another live copy of the sheet on the same work item for
+    /// the same question. A row whose question changed is open again.
+    pub(crate) fn decided_sheet_rows(&self, artifact: &ArtifactView, sheet: &mast_proto::decision_sheet::DecisionSheet) -> HashSet<String> {
+        let rows = sheet.decision_rows();
+        let mut decided: HashSet<String> = HashSet::new();
+        let mut earlier = Vec::new();
+        for decision in &artifact.decisions {
+            if decision.revision == artifact.current_revision {
+                decided.insert(decision.row_id.clone());
+            } else {
+                earlier.push((artifact, decision));
+            }
+        }
+        let copies: Vec<ArtifactView> = match artifact.work_item_id.as_deref() {
+            Some(item) => self.workspace().artifacts_of_space(&artifact.space_id).into_iter()
+                .filter(|other| other.id != artifact.id && other.kind == ArtifactKind::DecisionSheet
+                    && other.archived_at.is_none() && other.work_item_id.as_deref() == Some(item) && !other.decisions.is_empty())
+                .collect(),
+            None => Vec::new(),
+        };
+        earlier.extend(copies.iter().flat_map(|copy| copy.decisions.iter().map(move |decision| (copy, decision))));
+        for (source, decision) in earlier {
+            if decided.contains(&decision.row_id) {
+                continue;
+            }
+            let Some(row) = rows.iter().find(|row| row.id == decision.row_id) else { continue };
+            if self.sheet_rows_at(source, decision.revision)
+                .is_some_and(|then| then.get(&decision.row_id) == Some(&row.question_fingerprint())) {
+                decided.insert(decision.row_id.clone());
+            }
+        }
+        decided
+    }
+
     /// The last immutable review revision for this chat and SHA available
     /// when the verdict was saved. Later publishes cannot change its yield.
     pub(crate) fn review_at_verdict(
@@ -1956,9 +2017,10 @@ impl ArtifactsService {
                 && let Ok(text) = std::str::from_utf8(&bytes)
                 && let Ok(document) = mast_proto::decision_sheet::DecisionSheet::parse(text) {
                 let rows = document.decision_rows();
+                let decided = self.decided_sheet_rows(&sheet, &document);
                 for (question, source) in questions.iter_mut().zip(plan.questions.unwrap_or_default()) {
                     if rows.iter().find(|row| row.id == source.row).is_some_and(|row| {
-                        row.status.state != "open" || sheet.decisions.iter().any(|decision| decision.row_id == row.id && decision.revision == sheet.current_revision)
+                        row.status.state != "open" || decided.contains(row.id)
                     }) {
                         question.status = mast_proto::PlanQuestionStatus::Resolved;
                     }
@@ -2138,7 +2200,7 @@ impl ArtifactsService {
         by: WorkOutlineActor,
     ) -> Outcome<mast_proto::artifacts::ArtifactAnswerQuestionsReply> {
         use mast_proto::artifacts::{ArtifactQuestionAnswer, PlanQuestionStatus, ArtifactAnswerQuestionsReply};
-        use std::collections::HashSet;
+
         let _gate = lock(&self.inner.gate);
         let artifact = self.workspace().artifact(&params.artifact_id)
             .ok_or_else(|| ArtifactError::not_found("artifact not found"))?;
@@ -2175,7 +2237,7 @@ impl ArtifactsService {
         params: &mast_proto::decision_sheet::SubmitSheetDecisionsParams,
     ) -> Outcome<mast_proto::decision_sheet::SubmitSheetDecisionsReply> {
         use mast_proto::decision_sheet::{DecisionSheet, SheetDecision, SubmitSheetDecisionsReply};
-        use std::collections::HashSet;
+
         let _gate = lock(&self.inner.gate);
         let artifact = self
             .workspace()

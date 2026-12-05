@@ -2436,6 +2436,7 @@ impl AgentToolsService {
             }
             tools::ARTIFACT_GET_DECISIONS => {
                 let (service, caller) = self.artifact_call(context)?;
+                let caller = self.decision_sheet_reader(&service, &caller, arguments);
                 Ok(service.agent_get_decisions(&caller, arguments)?)
             }
             tools::BRIEFING_READ => self.briefing_read(context, arguments),

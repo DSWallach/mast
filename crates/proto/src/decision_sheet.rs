@@ -342,6 +342,19 @@ pub struct DecisionRow<'a> {
     pub recommended_option: Option<&'a str>,
 }
 
+impl DecisionRow<'_> {
+    /// What the user is asked, without the row's status: two rows with the
+    /// same fingerprint pose the same question, so a decision on one
+    /// settles the other (a re-publish, or a second copy of the sheet).
+    pub fn question_fingerprint(&self) -> String {
+        let options: Vec<_> = self.options.iter()
+            .map(|option| (option.id.as_str(), option.label.as_str(), option.detail.as_deref()))
+            .collect();
+        serde_json::json!([self.id, self.title, self.question, self.recommendation, self.optional,
+            self.has_options, options, self.recommended_option]).to_string()
+    }
+}
+
 /// Render the sheet and its recorded answers for sharing as Markdown.
 pub fn markdown(sheet: &DecisionSheet, decisions: &[SheetDecision]) -> String {
     use std::fmt::Write;
