@@ -2904,6 +2904,25 @@ impl WorkspaceHost {
         self.read(|doc| doc.coordinator_judgement_generation())
     }
 
+    /// The Space's absolute coordinator hand-off limit (`0`: the percentage
+    /// rule alone), read from its settings row without materializing the
+    /// Work Outline.
+    pub fn space_coordinator_handoff_tokens(&self, space_id: &str) -> u64 {
+        self.read(|doc| doc.space_coordinator_handoff_tokens(space_id))
+    }
+
+    /// Whether any unarchived chat names `parent` as its parent, without
+    /// decoding every chat.
+    pub fn has_live_child_chat(&self, parent: &str) -> bool {
+        self.read(|doc| doc.has_live_child_chat(parent))
+    }
+
+    /// Change marker of the standing-role rows (role adoption, rotation,
+    /// state). Moves only when a role row is written.
+    pub fn standing_roles_generation(&self) -> u64 {
+        self.read(|doc| doc.kinds_generation(&[mast_doc::KIND_STANDING_ROLES]))
+    }
+
     pub(crate) fn automatic_land_assignment(
         &self,
         worker: &str,

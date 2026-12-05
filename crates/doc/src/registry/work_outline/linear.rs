@@ -443,6 +443,21 @@ impl RegistryDoc {
         )
     }
 
+    /// The Space's absolute coordinator hand-off limit, as the materialized
+    /// Work Outline reports it in `space_settings.coordinator_handoff_tokens`,
+    /// read from the settings row alone (no materialization). A Space that is
+    /// not live has the default, as its unavailable snapshot does.
+    pub fn space_coordinator_handoff_tokens(&self, space_id: &str) -> u64 {
+        if self.row_state(crate::registry::KIND_SPACES, space_id) != RowState::Live {
+            return WorkOutlineSpaceSettings::default().coordinator_handoff_tokens;
+        }
+        decode_space_settings(
+            self.overlay_row(KIND_WORK_OUTLINE_SPACE_SETTINGS, space_id)
+                .as_ref(),
+        )
+        .coordinator_handoff_tokens
+    }
+
     /// Whether the Space has Linear turned on (its settings row says so).
     pub fn space_linear_enabled(&self, space_id: &str) -> bool {
         decode_space_settings(

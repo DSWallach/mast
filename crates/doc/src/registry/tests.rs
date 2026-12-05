@@ -442,6 +442,50 @@ fn replaying_a_hand_off_moves_a_chat_made_under_the_source_since() {
     assert_eq!(parent_of(&doc, "early").as_deref(), Some("b"));
 }
 
+/// The hand-off loop asks whether a chat still has live workers without
+/// decoding every chat; the answer must be the one `read_chats` gives.
+#[test]
+fn has_live_child_chat_matches_read_chats() {
+    let from_chats = |doc: &RegistryDoc, parent: &str| {
+        doc.read_chats().unwrap().iter().any(|c| !c.archived && c.parent_chat_id.as_deref() == Some(parent))
+    };
+    let parents = ["boss", "other", "idle", "gone", "w1", "nobody"];
+    let check = |doc: &RegistryDoc, why: &str| {
+        for parent in parents {
+            assert_eq!(doc.has_live_child_chat(parent), from_chats(doc, parent), "{why}: {parent}");
+        }
+    };
+    let mut doc = chain_doc(&[
+        ("boss", None, false),
+        ("other", None, false),
+        ("idle", None, false),
+        ("gone", None, true),
+        ("w1", Some("boss"), false),
+        ("w2", Some("other"), true),
+        ("w3", Some("gone"), false),
+    ]);
+    check(&doc, "pending rows");
+    assert!(doc.has_live_child_chat("boss") && !doc.has_live_child_chat("other") && doc.has_live_child_chat("gone"));
+    // A child row that does not decode is skipped by both.
+    doc.write(KIND_CHATS, "broken", OpKind::Upsert, fields([("parentChatId", json!("idle")), ("archived", json!("no"))]));
+    check(&doc, "malformed child");
+    assert!(!doc.has_live_child_chat("idle"));
+    // Synced to a peer with nothing pending, then archived and restored.
+    let mut peer = RegistryDoc::new("dev-b");
+    let (mut server, mut seq) = (HashMap::new(), 0);
+    server_round(&mut server, &mut seq, &mut [&mut doc, &mut peer]);
+    check(&doc, "synced");
+    check(&peer, "peer");
+    doc.set_chat_archived("w1", true).unwrap();
+    check(&doc, "child archived");
+    assert!(!doc.has_live_child_chat("boss"));
+    doc.set_chat_archived("w2", false).unwrap();
+    check(&doc, "child restored");
+    server_round(&mut server, &mut seq, &mut [&mut doc, &mut peer]);
+    check(&peer, "peer after archive");
+    assert!(peer.has_live_child_chat("other") && !peer.has_live_child_chat("boss"));
+}
+
 #[test]
 fn live_parent_follows_recorded_hand_offs_through_archived_chats() {
     let mut doc = chain_doc(&[("a", None, false), ("b", None, false), ("c", None, false), ("w", Some("a"), false)]);

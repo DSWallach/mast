@@ -140,9 +140,7 @@ pub(crate) fn status_of(
 /// Whether `chat` has live workers it started: a chat that is not archived
 /// and was started by it.
 pub(crate) fn has_live_workers(workspace: &WorkspaceHost, chat: &str) -> bool {
-    workspace.read_chats().is_ok_and(|chats| {
-        chats.iter().any(|worker| !worker.archived && worker.parent_chat_id.as_deref() == Some(chat))
-    })
+    workspace.has_live_child_chat(chat)
 }
 
 /// The quiet point: the chat is between turns with nothing queued or pending

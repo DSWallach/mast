@@ -119,6 +119,10 @@ fn start_inner(
         // recheck judges it once usage arrives (the notice is written once).
         let mut unmeasured: HashMap<String, String> = HashMap::new();
         let mut judged_generation = workspace.coordinator_judgement_generation();
+        // Chats held back at the quiet point or for their usage, with what the
+        // judgement read: not judged again until that changes (or
+        // DEFERRAL_RECHECK passes).
+        let mut deferral_memo: HashMap<String, DeferralMemo> = HashMap::new();
         loop {
             if stopped.is_cancelled() { break; }
             // Durable intents are independent of the current completion and
@@ -346,6 +350,29 @@ fn start_inner(
                     tracing::trace!(chat = %session.chat_id, %turn, status = ?session.status, "automatic hand-off waits for an idle session");
                     continue;
                 }
+                // A deferred chat's inputs are read before anything else, so
+                // a change while it is judged shows on the next pass. A fresh
+                // candidate (most are role-less workers, never deferred) reads
+                // them only once it is deferred. A memo that missed a change
+                // can only hold a chat back, never act: at worst it is judged
+                // DEFERRAL_RECHECK later.
+                let now = tokio::time::Instant::now();
+                let early_inputs = if deferred.contains(&session.chat_id) {
+                    let inputs = DeferralInputs::read(
+                        &workspace, &host, &sessions, &wakes, &session.chat_id,
+                        &checkpoints, &restored, &unmeasured,
+                    );
+                    if deferral_memo.get(&session.chat_id).is_some_and(|memo| memo.holds(turn, &inputs, now)) {
+                        crate::perf_probe::count("handoff.deferral_memo.hit", 0);
+                        tokens.manager_status().test_hook("handoff_deferral_memo_hit", &session.chat_id);
+                        continue;
+                    }
+                    crate::perf_probe::count("handoff.deferral_memo.miss", 0);
+                    Some(inputs)
+                } else {
+                    None
+                };
+                deferral_memo.remove(&session.chat_id);
                 tracing::debug!(chat = %session.chat_id, %turn, rescan_all, "automatic hand-off checks a completed turn");
                 let roles = roles_by_chat.get_or_insert_with(|| {
                     workspace.standing_roles().into_iter()
@@ -401,6 +428,10 @@ fn start_inner(
                     crate::directives::nudge::nudge_if_due(&host, &session.chat_id);
                 }
                 deferred.insert(session.chat_id.clone());
+                let inputs = early_inputs.unwrap_or_else(|| DeferralInputs::read(
+                    &workspace, &host, &sessions, &wakes, &session.chat_id,
+                    &checkpoints, &restored, &unmeasured,
+                ));
                 let manager_reserved = role.role == StandingRoleKind::Manager
                     && role.state == StandingRoleState::HandingOff;
                 if role.state != StandingRoleState::Idle && !manager_reserved { tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check skipped: the role is handing off"); continue; }
@@ -412,6 +443,9 @@ fn start_inner(
                 // The deferred set retries this candidate on the next tick.
                 let Ok(_source_queue) = source_handle.drain_lock.try_lock() else {
                     tracing::debug!(chat = %session.chat_id, %turn, "automatic hand-off check waits for the queue drain");
+                    // Not memoized: the lock is not an input, so the next
+                    // tick judges the chat again.
+                    tokens.manager_status().test_hook("handoff_drain_busy", &session.chat_id);
                     continue;
                 };
                 // The role may have changed while waiting for the queue gate.
@@ -454,15 +488,22 @@ fn start_inner(
                 // Read at each completed turn, so a limit edited since the last
                 // one moves the threshold. Thresholds are fractions of the
                 // chosen limit, not of the model's native window.
-                let limit = workspace
-                    .chat_config(&session.chat_id)
+                let limit = chat
+                    .config
+                    .as_ref()
                     .and_then(|config| mast_proto::context_limit_tokens(&config.model_options));
                 let measured = context.map(|value| value.within_limit(limit));
                 let usage = measured.and_then(|value| value.fraction());
-                let absolute = crate::coordinator_handoff::absolute_limit(
-                    if coordinator { StandingRoleKind::Lead } else { role.role },
-                    cached_limit(&workspace, &mut space_limits, space),
-                );
+                // With no usage reported the verdict is "not due" whatever the
+                // limit, so the Space limit is read only for a measured chat.
+                let absolute = if measured.is_some() {
+                    crate::coordinator_handoff::absolute_limit(
+                        if coordinator { StandingRoleKind::Lead } else { role.role },
+                        cached_limit(&workspace, &mut space_limits, space),
+                    )
+                } else {
+                    0
+                };
                 let mut verdict = crate::coordinator_handoff::judge(measured, absolute);
                 // A compaction after the status request leaves nothing to wait
                 // for: hand off now. On the first crossing the compaction made
@@ -485,6 +526,7 @@ fn start_inner(
                         report_in_flight = wakes.report_in_flight(&session.chat_id), "automatic hand-off deferred to a quiet point");
                     // Tells a test that the gate held this chat back.
                     tokens.manager_status().test_hook("handoff_deferred", &session.chat_id);
+                    deferral_memo.insert(session.chat_id.clone(), DeferralMemo::new(turn, inputs, now));
                     continue;
                 }
                 if manager_reserved {
@@ -508,7 +550,10 @@ fn start_inner(
                     continue;
                 }
                 if usage.is_none() && !verdict.warn {
-                    if unmeasured.get(&session.chat_id).is_some_and(|noticed| noticed == turn) { continue; }
+                    if unmeasured.get(&session.chat_id).is_some_and(|noticed| noticed == turn) {
+                        deferral_memo.insert(session.chat_id.clone(), DeferralMemo::new(turn, inputs, now));
+                        continue;
+                    }
                     let id = mast_proto::derive_id(&session.chat_id, &format!("{}-context-window-unavailable", role.role.as_str()));
                     let label = match role.role {
                         _ if coordinator => "coordinator",
@@ -711,6 +756,7 @@ fn start_inner(
                 }
             }
             drop(pass);
+            deferral_memo.retain(|chat, _| deferred.contains(chat));
             rescan_all = tokio::select! {
                 _ = stopped.cancelled() => break,
                 _ = recheck.tick() => {
@@ -739,14 +785,91 @@ fn start_inner(
 
 /// The Space's absolute coordinator token limit (`0`: the percentage rule
 /// alone). Read at each completed turn, so an edit applies from the next one.
+/// Read from the Space's settings row: the same value the materialized Work
+/// Outline reports, without materializing it.
 fn coordinator_limit(workspace: &WorkspaceHost, space: &str) -> u64 {
-    mast_doc::materialize_work_outline(space, &workspace.work_outline_inputs(space))
-        .space_settings.coordinator_handoff_tokens
+    workspace.space_coordinator_handoff_tokens(space)
 }
 
 /// [`coordinator_limit`] read once per Space for one pass over the sessions.
 fn cached_limit(workspace: &WorkspaceHost, limits: &mut HashMap<String, u64>, space: &str) -> u64 {
     *limits.entry(space.to_owned()).or_insert_with(|| coordinator_limit(workspace, space))
+}
+
+/// The longest a deferred chat goes unjudged while its inputs stay the same:
+/// a backstop, so an input the fingerprint missed can only delay a hand-off.
+const DEFERRAL_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What judging a deferred chat reads, scoped to the chat where it can be.
+/// Equal inputs for the same completed turn give the same deferral. Only the
+/// standing-role rows are read as a kind-wide marker: which chat a role row
+/// names is only known by decoding them, and they change rarely.
+#[derive(PartialEq)]
+struct DeferralInputs {
+    /// The chat row: Space, device, archive state and model options.
+    chat: Option<mast_proto::Chat>,
+    /// The chat doc: its queue, commands, context usage and transcript.
+    doc: Option<loro::Frontiers>,
+    roles: u64,
+    peer_lead: Option<String>,
+    /// The chat's Space limit (its settings row).
+    limit: Option<u64>,
+    /// Its children's rows, as far as a live worker is concerned.
+    live_workers: bool,
+    turn_in_flight: bool,
+    steer_recovery: bool,
+    report_in_flight: bool,
+    running_command: bool,
+    checkpoint: Option<ManagerCheckpoint>,
+    restored: bool,
+    unmeasured: Option<String>,
+}
+
+impl DeferralInputs {
+    #[allow(clippy::too_many_arguments)] // the loop's own state, read in place
+    fn read(
+        workspace: &WorkspaceHost, host: &DocHost, sessions: &SessionsEngine, wakes: &OrchestratorWakes,
+        chat_id: &str, checkpoints: &HashMap<String, ManagerCheckpoint>, restored: &HashSet<String>,
+        unmeasured: &HashMap<String, String>,
+    ) -> Self {
+        let chat = workspace.chat(chat_id).ok().flatten();
+        let limit = chat.as_ref().and_then(|chat| chat.space_id.as_deref())
+            .map(|space| workspace.space_coordinator_handoff_tokens(space));
+        Self {
+            chat,
+            doc: host.open(chat_id).ok().map(|handle| handle.doc().doc().state_frontiers()),
+            roles: workspace.standing_roles_generation(),
+            peer_lead: workspace.peer_lead_item(chat_id),
+            limit,
+            live_workers: workspace.has_live_child_chat(chat_id),
+            turn_in_flight: sessions.turn_in_flight(chat_id),
+            steer_recovery: sessions.has_queued_steer_recovery(chat_id),
+            report_in_flight: wakes.report_in_flight(chat_id),
+            running_command: crate::agent_tools::command_run::chat_has_running_command(chat_id),
+            checkpoint: checkpoints.get(chat_id).cloned(),
+            restored: restored.contains(chat_id),
+            unmeasured: unmeasured.get(chat_id).cloned(),
+        }
+    }
+}
+
+/// A deferral and what it was judged on.
+struct DeferralMemo {
+    turn: String,
+    inputs: DeferralInputs,
+    at: tokio::time::Instant,
+}
+
+impl DeferralMemo {
+    fn new(turn: &str, inputs: DeferralInputs, at: tokio::time::Instant) -> Self {
+        Self { turn: turn.to_owned(), inputs, at }
+    }
+
+    /// Whether judging `turn` again on `inputs` at `now` would repeat this
+    /// deferral.
+    fn holds(&self, turn: &str, inputs: &DeferralInputs, now: tokio::time::Instant) -> bool {
+        self.turn == turn && self.inputs == *inputs && now.duration_since(self.at) < DEFERRAL_RECHECK
+    }
 }
 
 /// A role-less chat that is over its context rule and has live workers it
@@ -761,7 +884,7 @@ fn roleless_coordinator(
         return None;
     }
     let measured = host.open(chat_id).ok()?.doc().context_usage_at_peak()?;
-    let limit = workspace.chat_config(chat_id).and_then(|config| mast_proto::context_limit_tokens(&config.model_options));
+    let limit = chat.config.as_ref().and_then(|config| mast_proto::context_limit_tokens(&config.model_options));
     let verdict = crate::coordinator_handoff::judge(Some(measured.within_limit(limit)), cached_limit(workspace, limits, space));
     if !verdict.warn || !crate::coordinator_handoff::has_live_workers(workspace, chat_id) {
         return None;
@@ -903,6 +1026,58 @@ fn notify_handoff_retry(
         &format!("[Mast system message: {message}]"),
         chrono::Utc::now().timestamp_millis(),
     )
+}
+
+#[cfg(test)]
+mod deferral_memo_tests {
+    use super::{DEFERRAL_RECHECK, DeferralInputs, DeferralMemo};
+
+    fn inputs() -> DeferralInputs {
+        DeferralInputs {
+            chat: None,
+            doc: None,
+            roles: 1,
+            peer_lead: None,
+            limit: Some(250_000),
+            live_workers: false,
+            turn_in_flight: false,
+            steer_recovery: false,
+            report_in_flight: false,
+            running_command: true,
+            checkpoint: None,
+            restored: false,
+            unmeasured: None,
+        }
+    }
+
+    #[test]
+    fn a_memo_holds_only_for_the_same_turn_and_inputs_until_the_backstop() {
+        let at = tokio::time::Instant::now();
+        let memo = DeferralMemo::new("turn-1", inputs(), at);
+        assert!(memo.holds("turn-1", &inputs(), at));
+        assert!(memo.holds("turn-1", &inputs(), at + DEFERRAL_RECHECK - std::time::Duration::from_millis(1)));
+        assert!(!memo.holds("turn-1", &inputs(), at + DEFERRAL_RECHECK), "the backstop re-judges");
+        assert!(!memo.holds("turn-2", &inputs(), at), "a new turn is judged");
+        let changed: [fn(&mut DeferralInputs); 12] = [
+            |i| i.doc = Some(loro::Frontiers::default()),
+            |i| i.roles += 1,
+            |i| i.peer_lead = Some("item".into()),
+            |i| i.limit = Some(0),
+            |i| i.live_workers = true,
+            |i| i.turn_in_flight = true,
+            |i| i.steer_recovery = true,
+            |i| i.report_in_flight = true,
+            |i| i.running_command = false,
+            |i| i.restored = true,
+            |i| i.unmeasured = Some("turn-1".into()),
+            |i| i.limit = None,
+        ];
+        for (index, change) in changed.iter().enumerate() {
+            let mut next = inputs();
+            change(&mut next);
+            assert!(!memo.holds("turn-1", &next, at), "change {index} must re-judge");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -349,6 +349,56 @@ fn coordinator_handoff_setter_stores_default_as_null_and_is_user_only() {
     assert_eq!(limit(&doc), 250_000);
 }
 
+/// The hand-off loop reads the limit straight from the settings row; it must
+/// match the full snapshot for every stored shape, pending or synced, and for
+/// Spaces that are gone.
+#[test]
+fn coordinator_handoff_tokens_read_matches_the_snapshot() {
+    use crate::registry::tests::server_round;
+    use mast_proto::work_outline::SetCoordinatorHandoffTokensParams;
+    let set = |doc: &mut RegistryDoc, tokens: Option<u64>, key: &str| {
+        apply(doc, WorkOutlineMutation::SetCoordinatorHandoffTokens(SetCoordinatorHandoffTokensParams {
+            space_id: SPACE.into(), tokens, operation_id: key.into(),
+        }))
+        .unwrap();
+    };
+    let same = |doc: &RegistryDoc, space: &str, why: &str| {
+        let full = doc.work_outline_snapshot(space, true).space_settings.coordinator_handoff_tokens;
+        assert_eq!(doc.space_coordinator_handoff_tokens(space), full, "{why} ({space})");
+        full
+    };
+    let mut doc = doc();
+    let mut peer = RegistryDoc::new("dev-b");
+    let mut server = std::collections::HashMap::new();
+    let mut seq = 0;
+    assert_eq!(same(&doc, SPACE, "absent row"), 250_000);
+    assert_eq!(same(&doc, "sp-unknown", "unknown Space"), 250_000);
+    for (tokens, key, want) in [
+        (Some(400_000), "count", 400_000),
+        (Some(0), "off", 0),
+        (None, "default", 250_000),
+        (Some(123_456), "count-again", 123_456),
+    ] {
+        set(&mut doc, tokens, key);
+        assert_eq!(same(&doc, SPACE, &format!("pending {key}")), want);
+        server_round(&mut server, &mut seq, &mut [&mut doc, &mut peer]);
+        assert_eq!(same(&doc, SPACE, &format!("synced {key}")), want);
+        assert_eq!(same(&peer, SPACE, &format!("peer {key}")), want);
+    }
+    assert_eq!(same(&doc, OFF_SPACE, "other Space"), 250_000);
+
+    // A malformed value falls back the same way in both reads.
+    let mut row = doc.overlay_row(KIND_WORK_OUTLINE_SPACE_SETTINGS, SPACE).unwrap();
+    seq += 1;
+    row.seq = seq;
+    row.fields.insert("coordinatorHandoffTokens".into(), json!("lots"));
+    let _ = doc.apply_rows(seq, vec![row]);
+    same(&doc, SPACE, "malformed value");
+
+    doc.delete_space(SPACE).unwrap();
+    assert_eq!(same(&doc, SPACE, "deleted Space"), 250_000);
+}
+
 #[test]
 fn role_default_model_setter_stores_empty_as_null_and_is_user_only() {
     use mast_proto::work_outline::{DefaultModelRole, SetRoleDefaultModelParams};

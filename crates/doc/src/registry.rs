@@ -1643,6 +1643,21 @@ impl RegistryDoc {
         found
     }
 
+    /// Whether any live (unarchived) chat names `parent` as its parent: the
+    /// answer [`Self::read_chats`] gives, without decoding or sorting every
+    /// chat. Only rows whose `parentChatId` matches are decoded, so a
+    /// malformed child is skipped as `read_chats` skips it.
+    pub fn has_live_child_chat(&self, parent: &str) -> bool {
+        let mut found = false;
+        self.visit_rows(KIND_CHATS, |row| {
+            found = found
+                || (row.fields.get("parentChatId").and_then(Value::as_str) == Some(parent)
+                    && parse_row_fields::<crate::workspace::RawChat>(row)
+                        .is_ok_and(|raw| !Chat::from(raw).archived));
+        });
+        found
+    }
+
     pub fn read_chats(&self) -> Result<Vec<Chat>, DocError> {
         let mut chats: Vec<Chat> = self
             .read_kind::<crate::workspace::RawChat>(KIND_CHATS)
