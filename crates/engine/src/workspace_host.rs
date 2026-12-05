@@ -6099,7 +6099,8 @@ mod tests {
 
     /// The archive publishes the chat list before it returns. On a registry
     /// of laptop size (hundreds of chats) that must stay cheap. Timed under
-    /// the budget profile only; other profiles just print the numbers.
+    /// the budget profile (or with MAST_LATENCY_BUDGETS set) only; other
+    /// profiles just print the numbers.
     #[tokio::test]
     async fn archive_publish_stays_cheap_on_a_large_registry() {
         use super::*;
@@ -6130,7 +6131,7 @@ mod tests {
         calls.sort();
         let (median, max) = (calls[calls.len() / 2], calls[calls.len() - 1]);
         eprintln!("archive with publish, 500 chats: median {median:?}, max {max:?}");
-        if std::env::var("NEXTEST_PROFILE").as_deref() == Ok("budget") {
+        if std::env::var_os("MAST_LATENCY_BUDGETS").is_some() || std::env::var("NEXTEST_PROFILE").as_deref() == Ok("budget") {
             assert!(median < std::time::Duration::from_millis(25), "median {median:?}");
             assert!(max < std::time::Duration::from_millis(100), "max {max:?}");
         }
