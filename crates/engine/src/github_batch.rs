@@ -545,9 +545,12 @@ impl PrBatcher {
 const OWNER_SCAN: u32 = 100;
 const OWNER_PICKS: usize = 3;
 
+/// One planned call: the host and the repos it asks about, with their targets.
+type PlannedCall<'a> = (&'a str, Vec<(&'a RepoId, Vec<Target>)>);
+
 /// Group targets by host and split them into calls of at most
 /// [`MAX_TARGETS_PER_CALL`], in a stable order.
-fn plan_calls(wanted: &HashMap<RepoId, Vec<Target>>) -> Vec<(&str, Vec<(&RepoId, Vec<Target>)>)> {
+fn plan_calls(wanted: &HashMap<RepoId, Vec<Target>>) -> Vec<PlannedCall<'_>> {
     let mut by_host: HashMap<&str, Vec<(&RepoId, Vec<Target>)>> = HashMap::new();
     for (repo, targets) in wanted {
         let mut targets = targets.clone();
