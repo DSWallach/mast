@@ -17,8 +17,13 @@ steps:
     caption: Open Settings.
   - click: "#settings-nav-Appearance"
     caption: Open Appearance.
-  - scroll: { at: "#appearance-page", dy: -600 }
-    caption: Scroll down to the Layout chooser.
+  - scroll: { at: "#appearance-page", dy: -1400 }
+    caption: Scroll down past Accent, Role colours and Fonts to the Layout chooser.
+  - expect:
+      visible: "#layout-card-Guided"
+      bounds:
+        layout-card-Guided: { top_edge_within: [0, 700] }
+    caption: The Guided card is on screen before the click.
   - click: "#layout-card-Guided"
     caption: Pick the Guided layout.
   - expect:
@@ -47,7 +52,7 @@ steps:
     caption: Open Settings.
   - click: "#settings-nav-Appearance"
     caption: Open Appearance.
-  - scroll: { at: "#appearance-page", dy: -800 }
+  - scroll: { at: "#appearance-page", dy: -1600 }
     caption: Scroll down to the Help cards row under the Layout chooser.
   - expect:
       visible: "#show-help-cards-again"
