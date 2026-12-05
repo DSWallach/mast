@@ -2844,10 +2844,19 @@ fn watch_stream<T>(rx: watch::Receiver<T>) -> BoxStream<'static, serde_json::Val
 where
     T: serde::Serialize + Clone + Send + Sync + 'static,
 {
-    futures::stream::unfold((rx, false), |(mut rx, emitted)| async move {
+    watch_stream_probed("", rx)
+}
+
+/// [`watch_stream`] whose frames count under `label` in [`crate::perf_probe`].
+fn watch_stream_probed<T>(label: &'static str, rx: watch::Receiver<T>) -> BoxStream<'static, serde_json::Value>
+where
+    T: serde::Serialize + Clone + Send + Sync + 'static,
+{
+    futures::stream::unfold((rx, false), move |(mut rx, emitted)| async move {
         if emitted {
             rx.changed().await.ok()?;
         }
+        let _span = (!label.is_empty()).then(|| crate::perf_probe::span(label));
         let value = {
             let borrowed = rx.borrow_and_update();
             serde_json::to_value(&*borrowed).ok()?
@@ -3691,7 +3700,7 @@ impl RpcService for EngineRpc {
                 Ok(RpcReply::Stream(Box::pin(stream)))
             }
             methods::WATCH_CHATS => {
-                Ok(RpcReply::Stream(watch_stream(self.workspace.watch_chats())))
+                Ok(RpcReply::Stream(watch_stream_probed("rpc.frame.WatchChats", self.workspace.watch_chats())))
             }
             methods::GET_FRICTION_SETTINGS => RpcReply::value(&self.registry.friction_settings()),
             methods::SET_FRICTION_SETTINGS => {
@@ -4706,7 +4715,8 @@ impl RpcService for EngineRpc {
             methods::WATCH_DEVICES => Ok(RpcReply::Stream(watch_stream(
                 self.workspace.watch_devices(),
             ))),
-            methods::WATCH_SPACES => Ok(RpcReply::Stream(watch_stream(
+            methods::WATCH_SPACES => Ok(RpcReply::Stream(watch_stream_probed(
+                "rpc.frame.WatchSpaces",
                 self.workspace.watch_spaces(),
             ))),
             methods::WATCH_SESSIONS => {
@@ -4714,7 +4724,7 @@ impl RpcService for EngineRpc {
                 let merged = self
                     .workspace
                     .merged_sessions_watch(self.sessions.watch_sessions());
-                Ok(RpcReply::Stream(watch_stream(merged)))
+                Ok(RpcReply::Stream(watch_stream_probed("rpc.frame.WatchSessions", merged)))
             }
             methods::LOCAL_DEVICE => {
                 RpcReply::value(&serde_json::json!({ "deviceId": self.doc_host.device_id() }))

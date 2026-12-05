@@ -2152,7 +2152,10 @@ impl AgentToolsService {
         }
         // Reminder tracking is disabled along with the watcher. In particular,
         // ordinary tool calls must not retain per-chat state indefinitely.
-        let result = self.dispatch(&context, &params.tool, &arguments);
+        let result = {
+            let _span = crate::perf_probe::span_dyn("agent_tool.", &params.tool);
+            self.dispatch(&context, &params.tool, &arguments)
+        };
         result.map_err(|error| match error {
             AgentToolError::Refused {
                 code: AgentToolErrorCode::Invalid,
