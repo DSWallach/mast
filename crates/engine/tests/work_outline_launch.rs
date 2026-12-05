@@ -167,6 +167,7 @@ async fn rig_with_extra(mock: InstructionMockHarness, instructions: bool, extra:
 }
 
 async fn rig_with_harnesses(mock: InstructionMockHarness, instructions: bool, extras: Vec<Arc<dyn mast_harness::Harness>>) -> Rig {
+    crate::test_log();
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let repo = root.join("repo");
@@ -2204,7 +2205,7 @@ async fn assistant_context_threshold_hands_off_and_moves_designation() {
 
     rig.mock.hold_matching(Some("At threshold"));
     continue_chat(&rig, &source, "assistant-at", "At threshold").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn").await;
+    wait_for_prompt(&rig, "At threshold", "threshold turn").await;
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(80), Some(100)).unwrap();
     rig.mock.hold_matching(None);
     rig.mock.release();
@@ -2232,7 +2233,7 @@ async fn assistant_below_context_threshold_keeps_its_role() {
     settle(&rig, &source).await;
     rig.mock.hold_matching(Some("Below threshold"));
     continue_chat(&rig, &source, "assistant-below", "Below threshold").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "below-threshold turn").await;
+    wait_for_prompt(&rig, "Below threshold", "below-threshold turn").await;
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(79), Some(100)).unwrap();
     let evaluations = Evaluations::watch(&rig.core, &source);
     rig.mock.hold_matching(None);
@@ -2308,7 +2309,7 @@ async fn manager_critical_context_without_status_keeps_predecessor_context() {
     settle(&rig, &source).await;
     rig.mock.hold_matching(Some("Recent decision context"));
     rig.client.call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, json!({ "chatId": source, "prompt": { "text": "Recent decision context" }, "operationId": "no-status-turn" })).await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn start").await;
+    wait_for_prompt(&rig, "Recent decision context", "threshold turn start").await;
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
     rig.mock.hold_matching(None);
     rig.mock.release();
@@ -2905,7 +2906,11 @@ async fn automatic_handoff_retries_rejected_first_turn_on_same_successor() {
     assert!(commands.iter().any(|command| command.status == mast_doc::SessionCommandStatus::Applied));
     let logical_message = derive_id(&pending.operation_id, roles::MESSAGE);
     assert_eq!(successor.doc().read_entries().unwrap().iter().filter(|entry| entry.id == logical_message).count(), 1);
-    assert_eq!(rig.mock.turns().iter().filter(|turn| turn.prompt.contains("coordinator hand-off")).count(), 1);
+    // The role commits when the successor's command is applied; the harness
+    // records the turn once the spawned driver starts it.
+    let hand_off_turns = || rig.mock.turns().iter().filter(|turn| turn.prompt.contains("coordinator hand-off")).count();
+    wait_for(|| hand_off_turns() >= 1, "the successor's hand-off turn to start").await;
+    assert_eq!(hand_off_turns(), 1);
     rig.core.shutdown().await;
 }
 
@@ -4569,6 +4574,33 @@ async fn manager_unknown_context_window_explains_manual_handoff() {
     let entries = rig.core.doc_host.open(&source).unwrap().doc().read_entries().unwrap();
     assert!(entries.iter().any(|entry| entry.role == MessageRole::System && entry.parts.iter().any(|part| matches!(part, mast_doc::MessagePart::Text { text, .. } if text.contains("did not report its context window")))));
     assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    rig.core.shutdown().await;
+}
+
+/// Usage can settle after a turn ends. A turn judged before its usage
+/// arrived is judged again once it does, so the hand-off still fires.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manager_whose_usage_arrives_after_the_turn_ends_is_still_handed_off() {
+    let rig = rig().await;
+    mark_project(&rig).await;
+    let source = launch(&rig, &manager_params(&rig, "late-usage-manager", "Start managing")).await.unwrap().chat_id;
+    wait_for(|| manager_chat(&rig).as_deref() == Some(source.as_str()), "Manager role").await;
+    settle(&rig, &source).await;
+    let lease = rig.core.sessions.agent_tokens().mint(&source, "late-usage-status", SPACE, &rig.core.device_id);
+    let sections = mast_proto::MANAGER_STATUS_SECTIONS.iter().map(|section| format!("## {section}\nlate usage evidence\n\n")).collect::<String>();
+    rig.client.call(mast_proto::agent_tools::TOOL_CALL_METHOD, json!({ "token": lease.token(), "tool": "artifact_publish", "arguments": {
+        "title": "Manager status", "role": "manager-status", "content": format!("Updated: 2026-01-01 12:00\n\n{sections}"),
+        "note": "checkpoint", "idempotencyKey": "late-usage-status"
+    }})).await.unwrap();
+    rig.client.call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, json!({ "chatId": source, "prompt": { "text": "Usage settles late [hold]" }, "operationId": "late-usage-turn" })).await.unwrap();
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains("Usage settles late")), "turn start").await;
+    rig.mock.release();
+    let notice = |rig: &Rig| rig.core.doc_host.open(&source).unwrap().doc().read_entries().unwrap().iter().any(|entry| entry.parts.iter()
+        .any(|part| matches!(part, mast_doc::MessagePart::Text { text, .. } if text.contains("did not report its context window"))));
+    wait_for(|| notice(&rig), "the turn judged without usage").await;
+    assert_eq!(manager_chat(&rig).as_deref(), Some(source.as_str()));
+    rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
+    wait_for(|| manager_chat(&rig).is_some_and(|chat| chat != source), "automatic successor after the late usage").await;
     rig.core.shutdown().await;
 }
 
@@ -8308,6 +8340,12 @@ async fn queue_send_does_not_treat_a_rejected_command_as_delivered() {
     settle(&rig, &chat).await;
     continue_chat(&rig, &chat, "op-reject-busy", "Working [hold]").await.unwrap();
     wait_for(|| rig.core.sessions.turn_in_flight(&chat), "the busy turn").await;
+    // Keep the command pending until the test rejects it: a drain could
+    // otherwise steer it into the busy turn first.
+    let held = chat.clone();
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        event == "hold_command_drain" && chat == held
+    })));
     let pending = continue_chat(&rig, &chat, "op-rejected", "Re: the answer").await.unwrap();
     let command_id = pending["commandId"].as_str().unwrap().to_owned();
     let doc = rig.core.doc_host.open(&chat).unwrap();
@@ -9924,6 +9962,8 @@ async fn scheduled_run_parent(rig: &Rig, id: &str, item: &str) -> Option<String>
     rig.core.scheduled_tasks.tick(chrono::Utc::now().timestamp_millis()).await.unwrap();
     let snapshot = rig.core.scheduled_tasks.request(mast_proto::ScheduledTasksRequest::List).await.unwrap();
     let chat = snapshot.runs.iter().find(|run| run.task_id == id).and_then(|run| run.chat_id.clone())?;
+    // The run names its chat before the dispatch that `RunNow` started creates it.
+    wait_for(|| rig.core.workspace.chat(&chat).unwrap().is_some(), "the scheduled run's chat").await;
     rig.core.workspace.chat(&chat).unwrap().unwrap().parent_chat_id
 }
 
@@ -10383,7 +10423,7 @@ async fn coordinator_with_worker(rig: &Rig, op: &str) -> (String, String) {
 async fn finish_turn_at(rig: &Rig, chat: &str, op: &str, tokens: u64, hold_next: Option<&str>) {
     rig.mock.hold_matching(Some(op));
     continue_chat(rig, chat, op, op).await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(chat), "the turn to start").await;
+    wait_for_prompt(rig, op, "the turn to start").await;
     rig.core.doc_host.open(chat).unwrap().doc().update_context_usage(Some(tokens), Some(1_000_000)).unwrap();
     rig.mock.hold_matching(hold_next);
     rig.mock.release();
@@ -10405,7 +10445,7 @@ async fn a_coordinating_chat_hands_off_at_the_absolute_limit_from_its_status_wit
     // pattern is swapped while a turn is starting.
     rig.mock.hold_matching(Some("for the Coordinator status"));
     continue_chat(&rig, &source, "abs-turn", "abs-turn [hold]").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "the limit turn to start").await;
+    wait_for_prompt(&rig, "abs-turn [hold]", "the limit turn to start").await;
     // 250k of a 1M window is 25%: only the absolute limit has fired.
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(250_000), Some(1_000_000)).unwrap();
     rig.mock.release();
@@ -10845,7 +10885,10 @@ async fn manager_handoff_with_held_rows(rig: &Rig) -> (String, String) {
     settle(rig, &source).await;
     rig.mock.hold_matching(Some("Recent decision context"));
     rig.client.call(methods::CONTINUE_CHAT_FOR_WORK_ITEM, json!({ "chatId": source, "prompt": { "text": "Recent decision context" }, "operationId": "held-turn" })).await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn start").await;
+    // The harness has the turn's prompt: a chat shows a turn in flight before
+    // it takes the message off its queue, and held notes queued in that gap
+    // are delivered with the work instead of staying held.
+    wait_for_prompt(rig, "Recent decision context", "threshold turn start").await;
     for (id, text) in [("held-1", "held one"), ("held-2", "held two")] {
         rig.core.doc_host.hold_message(&source, id, text, "peer-chat").await.unwrap();
     }
@@ -10865,7 +10908,9 @@ fn held_queue_ids(rig: &Rig, chat: &str) -> Vec<String> {
 async fn a_successor_takes_each_held_row_exactly_once() {
     let rig = rig().await;
     let (source, successor) = manager_handoff_with_held_rows(&rig).await;
-    wait_for(|| held_queue_ids(&rig,&successor) == ["held-1", "held-2"], "the held rows at the successor").await;
+    // The forward saves the successor's copy before it removes the source's rows.
+    wait_for(|| held_queue_ids(&rig,&successor) == ["held-1", "held-2"] && held_queue_ids(&rig,&source).is_empty(),
+        "the held rows to move to the successor").await;
     let rows = rig.core.doc_host.open(&successor).unwrap().doc().read_queue().unwrap();
     assert!(rows.iter().all(|row| matches!(row.delivery_gate, Some(mast_doc::QueueDeliveryGate::HeldUntilWork { .. }))));
     assert_eq!(rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(), ["held one", "held two"], "not wrapped in any answer-now text");
@@ -10883,8 +10928,15 @@ async fn a_successor_takes_each_held_row_exactly_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forwarded_held_row_does_not_wake_the_successor() {
     let rig = rig().await;
-    let (_source, successor) = manager_handoff_with_held_rows(&rig).await;
-    wait_for(|| held_queue_ids(&rig,&successor) == ["held-1", "held-2"], "the held rows at the successor").await;
+    let (source, successor) = manager_handoff_with_held_rows(&rig).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while held_queue_ids(&rig,&successor) != ["held-1", "held-2"] {
+        assert!(tokio::time::Instant::now() < deadline, "the held rows at the successor: successor queue {:?}, source queue {:?}, successor entries {:?}, source entries {:?}",
+            held_queue_ids(&rig, &successor), held_queue_ids(&rig, &source),
+            rig.core.doc_host.open(&successor).unwrap().doc().read_entries().unwrap().iter().map(|entry| entry.id.clone()).collect::<Vec<_>>(),
+            rig.core.doc_host.open(&source).unwrap().doc().read_entries().unwrap().iter().map(|entry| entry.id.clone()).collect::<Vec<_>>());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while rig.core.sessions.turn_in_flight(&successor) {
         assert!(tokio::time::Instant::now() < deadline, "successor did not settle");
@@ -10894,6 +10946,57 @@ async fn a_forwarded_held_row_does_not_wake_the_successor() {
     assert!(!rig.mock.turns().iter().any(|turn| turn.prompt.contains("held one") || turn.prompt.contains("held two")));
     assert_eq!(held_queue_ids(&rig,&successor), ["held-1", "held-2"]);
     rig.core.shutdown().await;
+}
+
+/// Held rows reach a successor that had a command pending when the
+/// predecessor's queue was forwarded. `kick`: the successor's command drain
+/// wakes the predecessor (the backoff is off). Otherwise the kick is lost and
+/// the capped backoff alone moves the rows.
+async fn held_rows_follow_a_pending_successor(kick: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = rig().await;
+    let (source, successor) = handed_off_manager(&rig, if kick { "kicked" } else { "lost-kick" }).await;
+    let (holding, waited) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+    let (hold, wait, target) = (holding.clone(), waited.clone(), successor.clone());
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| match event {
+        // The successor's next command stays pending until the test lets it run.
+        "hold_command_drain" => chat == target && hold.load(SeqCst),
+        "queue_forward_waits" => { wait.store(true, SeqCst); false }
+        "drop_forward_kick" => !kick,
+        "no_forward_backoff" => kick,
+        _ => false,
+    })));
+    queue_run(&rig, &successor, "pending successor command", &rig.repo.to_string_lossy());
+    // Left on the predecessor (`hold_message` would route them to the successor).
+    let source_handle = rig.core.doc_host.open(&source).unwrap();
+    for (id, text) in [("held-1", "held one"), ("held-2", "held two")] {
+        source_handle.doc().push_queued(&mast_doc::QueuedMessage {
+            delivery_gate: Some(mast_doc::QueueDeliveryGate::HeldUntilWork { since_ms: 1 }),
+            source_chat_id: Some("peer-chat".into()),
+            hold_for_turn_end: false,
+            ..left_behind(id, text)
+        }).unwrap();
+    }
+    rig.core.doc_host.drain_queue(&source_handle).await;
+    wait_for(|| waited.load(SeqCst), "the forward to wait for the successor's command").await;
+    assert!(held_queue_ids(&rig, &successor).is_empty(), "nothing moves while its command is pending: {:?}",
+        rig.core.doc_host.open(&successor).unwrap().doc().read_commands().unwrap().iter()
+            .map(|command| (command.id.clone(), command.status, command.resolution.clone())).collect::<Vec<_>>());
+    holding.store(false, SeqCst);
+    rig.core.doc_host.drain_commands(&rig.core.doc_host.open(&successor).unwrap()).await;
+    wait_for(|| held_queue_ids(&rig, &successor) == ["held-1", "held-2"] && held_queue_ids(&rig, &source).is_empty(),
+        "the held rows to move to the successor").await;
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_successors_first_command_kicks_the_held_rows_forward() {
+    held_rows_follow_a_pending_successor(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_kick_still_moves_the_held_rows_on_the_capped_backoff() {
+    held_rows_follow_a_pending_successor(false).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -10919,7 +11022,9 @@ async fn chat_mid_turn(rig: &Rig, name: &str) -> String {
     let busy = format!("{name}-busy");
     rig.mock.hold_matching(Some(&busy));
     continue_chat(rig, &chat, &busy, &busy).await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&chat), "the turn to start").await;
+    // The harness has the prompt too: a stop that beats it on a loaded host
+    // would end a turn the mock never saw.
+    wait_for(|| rig.core.sessions.turn_in_flight(&chat) && mock_turns_with(&rig.mock, &busy) == 1, "the turn to start").await;
     chat
 }
 
@@ -11016,6 +11121,9 @@ async fn replaying_a_hand_off_returns_the_same_successor_and_still_ends_the_pred
     let again = hand_off_by_tool(&rig, lease.token(), "Continue replay", "replay-key").await;
     assert_eq!(again, successor);
     assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats, "no second successor");
+    // The successor's first turn may start late under load: wait for it, then
+    // give a second one time to show up.
+    wait_for(|| mock_turns_with(&rig.mock, "Continue replay") >= 1, "the successor's first turn").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(mock_turns_with(&rig.mock, "Continue replay"), 1, "no second first turn");
     assert!(!rig.core.sessions.turn_in_flight(&source));
@@ -11191,7 +11299,8 @@ async fn after_takeover_only_the_successor_can_act_for_a_delegated_hand_off() {
     rig.mock.hold_matching(Some("deleg-busy"));
     continue_chat(&rig, &worker, "deleg-busy-worker", "deleg-busy-worker").await.unwrap();
     continue_chat(&rig, &coordinator, "deleg-busy-coordinator", "deleg-busy-coordinator").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&worker) && rig.core.sessions.turn_in_flight(&coordinator), "both turns to start").await;
+    wait_for_prompt(&rig, "deleg-busy-worker", "the worker turn to start").await;
+    wait_for_prompt(&rig, "deleg-busy-coordinator", "the coordinator turn to start").await;
     let worker_lease = rig.core.sessions.agent_tokens().mint(&worker, "deleg-worker", SPACE, &rig.core.device_id);
     let lease = rig.core.sessions.agent_tokens().mint(&coordinator, "deleg-key", SPACE, &rig.core.device_id);
     let reply = call_tool(&rig, lease.token(), "hand_off_orchestrator", json!({
@@ -11876,9 +11985,11 @@ async fn a_mutation_sent_after_the_commit_is_refused_for_the_predecessor_and_wor
     let successor_lease = rig.core.sessions.agent_tokens().mint(&successor, "stale-successor", SPACE, &rig.core.device_id);
     call_tool(&rig, successor_lease.token(), "agent_rpc", agent_send(&target, "succ-1", "from the successor")).await.unwrap();
     wait_for(|| mock_turns_with(&rig.mock, "from the successor") == 1, "the successor's send to land").await;
-    rig.client.call(methods::QUEUE_MESSAGE, json!({ "chatId": target, "messageId": "user-1", "text": "from the user",
+    // Not "from the user": every hand-off prompt says "not from the user", and
+    // on a loaded host the successor's hand-off turn can start before this check.
+    rig.client.call(methods::QUEUE_MESSAGE, json!({ "chatId": target, "messageId": "user-1", "text": "plain user call",
         "attachments": [], "holdForTurnEnd": false })).await.unwrap();
-    wait_for(|| mock_turns_with(&rig.mock, "from the user") == 1, "the user's send to land").await;
+    wait_for(|| mock_turns_with(&rig.mock, "plain user call") == 1, "the user's send to land").await;
     rig.mock.release();
     rig.core.shutdown().await;
 }
@@ -12302,7 +12413,7 @@ async fn a_coordinator_successor_gets_the_directive_list_and_a_substituted_statu
     let (old, new) = seed_slot_supersession(&rig).await;
     rig.mock.hold_matching(Some("for the Coordinator status"));
     continue_chat(&rig, &source, "dir-coord-turn", "dir-coord-turn [hold]").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "the limit turn to start").await;
+    wait_for_prompt(&rig, "dir-coord-turn [hold]", "the limit turn to start").await;
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(250_000), Some(1_000_000)).unwrap();
     rig.mock.release();
     wait_for(|| coordinator_nudges(&rig.mock) == 1, "the status request").await;

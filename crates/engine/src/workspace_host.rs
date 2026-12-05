@@ -313,6 +313,10 @@ struct WorkspaceHostInner {
     /// Registry generations of the chat/session/space rows last published,
     /// so `publish_lists` re-reads only the kinds that changed.
     published_generations: Mutex<PublishedGenerations>,
+    /// Held across a publish's read and send. Without it, a publish that read
+    /// first could send after one that read later, leaving the lists on the
+    /// older rows with the newer generation recorded as published.
+    publish_lock: Mutex<()>,
     sidebar_preferences_tx: watch::Sender<SidebarPreferencesState>,
     #[cfg(feature = "ui-driver-hooks")]
     writer_cancel: tokio_util::sync::CancellationToken,
@@ -374,7 +378,15 @@ struct WorkspaceHostInner {
     /// generation: each walks every row of its kind, so it is reused until
     /// one of those rows changes. Lock order: `reg` before this.
     outline_fingerprint: Mutex<OutlineFingerprints>,
+    /// Who holds which standing role, with the role rows' generation it was
+    /// built at: every agent call looks its chat up here, so the rows are
+    /// decoded once per change, not once per lookup. Lock order: `reg`
+    /// before this.
+    role_holders: Mutex<Option<RoleHolders>>,
 }
+
+/// `(standing role rows' generation, holder chat id → role)`.
+type RoleHolders = (u64, Arc<std::collections::HashMap<String, mast_proto::StandingRole>>);
 
 /// Change marker of one Space's Work Outline inputs: `(generation of the
 /// outline row kinds, fingerprint of the Chat and session fields the outline
@@ -686,6 +698,7 @@ impl WorkspaceHost {
                 sessions_tx,
                 spaces_tx,
                 published_generations: Mutex::new(PublishedGenerations::default()),
+                publish_lock: Mutex::new(()),
                 sidebar_preferences_tx,
                 #[cfg(feature = "ui-driver-hooks")]
                 writer_cancel: tokio_util::sync::CancellationToken::new(),
@@ -707,6 +720,7 @@ impl WorkspaceHost {
                 fail_reparent: std::sync::atomic::AtomicBool::new(false),
                 outline_cache: Mutex::new(std::collections::HashMap::new()),
                 outline_fingerprint: Mutex::new(OutlineFingerprints::default()),
+                role_holders: Mutex::new(None),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -1322,9 +1336,36 @@ impl WorkspaceHost {
         self.read(|doc| doc.chat_role_flags())
     }
 
+    /// [`Self::chat_role_flags`] for these chats only, from per-chat reads:
+    /// cheaper than the full pass when a caller looks at a handful.
+    pub fn chat_role_flags_of<'a>(&self, chat_ids: impl IntoIterator<Item = &'a str>) -> mast_doc::ChatRoleFlags {
+        self.read(|doc| {
+            let holders = self.role_holders(doc);
+            let mut flags = mast_doc::ChatRoleFlags::default();
+            for id in chat_ids {
+                if let Some(role) = holders.get(id) {
+                    flags.held.insert(id.to_owned(), role.role);
+                }
+                if doc.chat_is_space_manager(id) || doc.chat_was_space_manager(id) {
+                    flags.space_managers.insert(id.to_owned());
+                }
+            }
+            flags
+        })
+    }
+
     /// The Space `chat_id` administers as its Space Manager right now.
     pub fn space_manager_space_of_chat(&self, chat_id: &str) -> Option<String> {
-        self.read(|doc| doc.space_manager_space_of_chat(chat_id))
+        self.read(|doc| {
+            let role = self.role_holders(doc).get(chat_id).cloned()?;
+            doc.space_manager_space_of_role(chat_id, &role)
+        })
+    }
+
+    /// [`Self::space_manager_space_of_chat`] for a chat whose role the
+    /// caller already read.
+    pub fn space_manager_space_of_role(&self, chat_id: &str, role: &mast_proto::StandingRole) -> Option<String> {
+        self.read(|doc| doc.space_manager_space_of_role(chat_id, role))
     }
 
     /// The Space Manager's instruction entries (built-in role text, then the
@@ -1412,7 +1453,22 @@ impl WorkspaceHost {
 
     /// The role `chat_id` holds right now; a superseded chat holds none.
     pub fn standing_role_of_chat(&self, chat_id: &str) -> Option<mast_proto::StandingRole> {
-        self.read(|doc| doc.standing_role_of_chat(chat_id))
+        self.read(|doc| self.role_holders(doc).get(chat_id).cloned())
+    }
+
+    /// The holder index at `doc`'s current role rows, rebuilt only when a
+    /// role row changed since it was last built.
+    fn role_holders(&self, doc: &RegistryDoc) -> Arc<std::collections::HashMap<String, mast_proto::StandingRole>> {
+        let generation = doc.kinds_generation(&[mast_doc::KIND_STANDING_ROLES]);
+        let mut memo = lock(&self.inner.role_holders);
+        match memo.as_ref() {
+            Some((at, holders)) if *at == generation => holders.clone(),
+            _ => {
+                let holders = Arc::new(doc.standing_roles_by_holder());
+                *memo = Some((generation, holders.clone()));
+                holders
+            }
+        }
     }
 
     pub fn adopt_standing_role(
@@ -4207,6 +4263,9 @@ impl WorkspaceHost {
         *lock(&self.inner.before_ensure_chat_work_item) = Some(hook);
     }
 
+    /// Archive or restore `chat_id`. A change is in the chat list when this
+    /// returns: a Lead's slot and lease are judged from that list, so a start
+    /// right after an archive must see it.
     pub fn set_chat_archived(&self, chat_id: &str, archived: bool) -> Result<bool, EngineError> {
         let changed = {
             let _transition = lock(&self.inner.chat_archive_transition);
@@ -4216,6 +4275,7 @@ impl WorkspaceHost {
             }
             self.mutate(|doc| doc.set_chat_archived(chat_id, archived))?
         };
+        if changed { self.inner.publish(); }
         if archived && changed { self.settle_archived(chat_id); }
         Ok(changed)
     }
@@ -4245,7 +4305,10 @@ impl WorkspaceHost {
             }
             self.mutate(|doc| doc.set_chat_archived(chat_id, true))?
         };
-        if changed { self.settle_archived(chat_id); }
+        if changed {
+            self.inner.publish();
+            self.settle_archived(chat_id);
+        }
         Ok(changed)
     }
 
@@ -4346,6 +4409,16 @@ impl WorkspaceHost {
         &self,
     ) -> std::collections::HashMap<String, mast_doc::registry::retention::ChatRetentionStamps> {
         self.read(RegistryDoc::chat_retention_stamps)
+    }
+
+    /// True when the final hand-back archived `chat_id`.
+    pub(crate) fn chat_archived_by_final_handback(&self, chat_id: &str) -> bool {
+        self.read(|doc| doc.chat_archived_by_final_handback(chat_id))
+    }
+
+    /// When `chat_id` was archived by an archive that stamped its own time.
+    pub(crate) fn chat_archived_since(&self, chat_id: &str) -> Option<i64> {
+        self.read(|doc| doc.chat_archived_since(chat_id))
     }
 
     /// Chats a standing role holds or has held in its chain.
@@ -5077,6 +5150,7 @@ impl WorkspaceHostInner {
     }
 
     fn publish_lists(&self, clock_tick: bool) {
+        let _publishing = lock(&self.publish_lock);
         let registry_synced = lock(&self.room)
             .as_ref()
             .is_some_and(|room| room.stats().synced);
@@ -6205,6 +6279,80 @@ mod tests {
             let message = error.to_string();
             assert!(message.contains("injected DNS lookup failure"), "{message}");
             assert!(!message.contains("token-secret"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_archive_is_in_the_chat_list_when_the_call_returns() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = WorkspaceHost::open(
+            Arc::new(DocsStore::open(dir.path()).unwrap()),
+            WorkspaceHostConfig {
+                device_id: "test-device".into(),
+                device_name: "Test device".into(),
+                platform: "macos".into(),
+                org_id: "test-org".into(),
+                user_id: "test-user".into(),
+                edge: None,
+            },
+        )
+        .unwrap();
+        host.create_chat("lead", None, Some("test-device"), None, None).unwrap();
+        host.inner.publish();
+        let chats = host.watch_chats();
+        let archived = |chats: &watch::Receiver<Vec<Chat>>| {
+            chats.borrow().iter().find(|chat| chat.id == "lead").map(|chat| chat.archived)
+        };
+        assert_eq!(archived(&chats), Some(false));
+        // No await in between: the list must not wait for the background publish.
+        assert!(host.set_chat_archived("lead", true).unwrap());
+        assert_eq!(archived(&chats), Some(true), "a start right after the archive reads this list");
+        let ingress = Mutex::new(());
+        assert!(host.set_chat_archived("lead", false).unwrap());
+        assert_eq!(archived(&chats), Some(false));
+        assert!(host.archive_chat_unless("lead", &ingress, || false).unwrap());
+        assert_eq!(archived(&chats), Some(true));
+    }
+
+    /// The archive publishes the chat list before it returns. On a registry
+    /// of laptop size (hundreds of chats) that must stay cheap. Timed under
+    /// the budget profile (or with MAST_LATENCY_BUDGETS set) only; other
+    /// profiles just print the numbers.
+    #[tokio::test]
+    async fn archive_publish_stays_cheap_on_a_large_registry() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = WorkspaceHost::open(
+            Arc::new(DocsStore::open(dir.path()).unwrap()),
+            WorkspaceHostConfig {
+                device_id: "test-device".into(),
+                device_name: "Test device".into(),
+                platform: "macos".into(),
+                org_id: "test-org".into(),
+                user_id: "test-user".into(),
+                edge: None,
+            },
+        )
+        .unwrap();
+        for n in 0..500 {
+            host.create_chat(&format!("chat-{n}"), None, Some("test-device"), None, None).unwrap();
+        }
+        host.inner.publish();
+        let mut calls = Vec::new();
+        for n in 0..40 {
+            let started = std::time::Instant::now();
+            assert!(host.set_chat_archived(&format!("chat-{}", n % 20), n < 20).unwrap());
+            calls.push(started.elapsed());
+        }
+        calls.sort();
+        let (median, max) = (calls[calls.len() / 2], calls[calls.len() - 1]);
+        eprintln!("archive with publish, 500 chats: median {median:?}, max {max:?}");
+        if std::env::var_os("MAST_LATENCY_BUDGETS").is_some() || std::env::var("NEXTEST_PROFILE").as_deref() == Ok("budget") {
+            assert!(median < std::time::Duration::from_millis(25), "median {median:?}");
+            assert!(max < std::time::Duration::from_millis(100), "max {max:?}");
         }
     }
 

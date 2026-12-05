@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.3.36]
+
+- Engine: agent tool calls no longer read the whole registry to find the calling chat's role. The role of every chat comes from one index, rebuilt only when a role changes, and each call reads it once.
+- Engine: when a worker's turn ends, the engine reads only that worker's chat, its parent and its project's Managers instead of every chat, and a chat-list change touching a few chats reads only those.
+- Engine: reading a chat's diff targets no longer rewrites the registry or checks every chat's paths. Only a chat whose worktree is gone is pruned.
+- Agent tools: naming a chat by its full id reads only that chat (and the caller's own) instead of the full chat list, and one-off chat and session reads end their stream after the first snapshot, so they no longer leave a subscriber that serializes every later change.
+
+## [0.3.35]
+
+- Quota behaviour change, pinned policy: under the pinned (freeze) quota policy, the hard-cap drain no longer moves a worker to another provider at a turn boundary. Pinned work now stays on its provider and waits for room, as the policy says. Before, a worker was moved whenever another provider happened to have a reading with room. The balanced policy and an explicit worker swap are unchanged.
+- Behaviour change, worker swap: a message queued for or sent to a swapped-out worker goes to the worker that replaced it. Once a swap succeeds (its successor started), rows still queued on the old chat move to the successor behind its first turn, and later sends to the old chat follow the swap, as they do across a hand-off. Held notes move still held. A row the old chat already took runs there once and is not forwarded. A refused, cancelled or failed swap leaves the queue on the old chat, which runs it. Before, a row that reached the old chat during the swap ran there after the swap finished, so two workers worked one item in one checkout.
+- Behaviour change, archiving: a message waiting for quota on a chat you archive no longer brings the chat back. It stays waiting, holds no quota, and runs once if you un-archive the chat, unless it has expired meanwhile. A new send to the archived chat still revives it, and the waiting message then runs first. Hand-off and worker-swap archives still forward to the successor, and a final hand-back archive is still restored by new work. Before, the waiting message could start when quota freed up, which un-archived the chat.
+- Tests and hand-off: engine tests that failed under desktop load now wait for events instead of wall-clock time.
+  - Automatic hand-off, missed under load: a fresh harness session cleared the chat's context usage only once its driver started, after the turn already showed as in flight. A usage report written in between was wiped, the turn was judged with no usage, and the hand-off never fired. The clear now happens before the run is published.
+  - Automatic hand-off, late usage: a turn judged before its context usage arrived was marked judged for good. Usage that settles after the turn ends is now judged on the next recheck, and the "did not report its context window" notice is written once per turn.
+  - Hand-off: rows held behind a successor's pending command now move forward as soon as the successor drains it, via a kick from the drain. A missed kick still lands on a backoff that is now capped at 8 s, where before it doubled up to 60 s.
+  - Archived side chats: an archived side chat no longer re-drains its queue. A queued row whose drain started just before the archive is now refused when it tries to start, instead of un-archiving the side chat and running.
+  - Mast Manager hand-off: a Mast Manager successor that handed the designation on before its own first turn ran was given a Personal Space by that turn, so its hand-off was refused as crossing Spaces. A chat that held the designation, or handed it on, now stays spaceless.
+  - Queue reads: reading a chat's queue could fail with "invalid queued message" when it caught a row another task had added but not yet filled in. The queue is now read under the same lock its writers hold.
+  - Worker swap: a queue drain that checked the old worker while its swap was still running could start the queued row there after the swap had finished, alongside the successor. A queued row is now refused on a worker a finished swap replaced, and the swap's forward moves it to the successor.
+  - Archive then start: a Lead started right after its predecessor's archive could be refused for the lease and Lead slot the archived chat still seemed to hold, because the chat list it is judged from was updated in the background. Archiving or restoring a chat now updates that list before the call returns. The list is also no longer able to settle on an older snapshot when two updates race.
+  - Wall-clock budget tests:
+    - The tests: `mutations_stay_fast_on_a_large_local_registry`, `checkout_index_budget_and_no_changes`, `layout_budget_reuses_revision_and_bucket` and the new `archive_publish_stays_cheap_on_a_large_registry` (archive with its chat-list publish, 500 chats).
+    - They are now enforced only under the new nextest `budget` profile, which runs one test at a time. `scripts/run_release_tests.sh` runs that profile in its budget step.
+    - In the parallel suites they print their times but no longer fail on a loaded host.
+  - Test fixes:
+    - Rigs: the work_outline_launch, quota_probes and agent_tools rigs now wait for the chat, the turn, the hold or the live feed they then read, instead of assuming the order things happen in.
+    - The run_command limit test gates its commands on files instead of `sleep`.
+    - The delayed old-session closure reminder test waits for the new run's spawn, which the harness records after the run confirms the reminder. Its hook no longer panics when a failed assertion drops the sender, so a failure is reported instead of aborting the test binary.
+    - Tests that hold a turn now wait until the harness has its prompt, not only until the chat shows a turn in flight. A chat shows the turn before the harness gets the prompt. In that gap, held notes were delivered with the work, and a hold released early carried over to the next turn.
+
 ## [0.3.34]
 
 - Engine: an idle engine no longer burns CPU. Each Space's outline pass cleared the "final status sent" marker of item roles in other Spaces, and the next Space's pass set it again: several registry writes a second with no activity, each one rebuilding every Work Outline and the chat lists, and each synced to other devices. On a copy of a large real registry (1,370 chats), idle engine CPU drops from 120% to 7%.

@@ -2479,7 +2479,11 @@ mod session_lifecycle_tests {
             prompt_transform: spec.prompt_transform,
             effort_values: spec.effort_values,
             interrupt_grace: Duration::from_millis(50),
-            kill_grace: Duration::from_millis(500),
+            // The child exits from its own SIGTERM handler, which writes the marker first. A short
+            // grace let SIGKILL land before a starved handler had created or written the marker
+            // (an empty or missing file on a loaded host). The grace is only a bound here: the
+            // handler's exit ends the wait as soon as it runs.
+            kill_grace: Duration::from_secs(20),
             handshake_timeout: Duration::from_secs(5),
             stderr_tail: crate::StderrTail::default(),
         }));
@@ -2495,7 +2499,7 @@ mod session_lifecycle_tests {
         .unwrap();
         assert!(scratch_path.is_dir());
         drop(event_rx);
-        tokio::time::timeout(Duration::from_secs(5), task)
+        tokio::time::timeout(Duration::from_secs(30), task)
             .await
             .unwrap()
             .unwrap();
