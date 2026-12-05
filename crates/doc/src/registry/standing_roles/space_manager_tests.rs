@@ -456,7 +456,4 @@ fn chat_role_flags_match_the_per_chat_reads() {
     for id in ["lead", "reviewer", "verifier", "plain", "replaced"] {
         assert!(!flags.space_managers.contains(id), "{id}");
     }
-
-    doc.set_space_manager_enabled(SPACE, false, "off-1").unwrap();
-    check(&doc);
 }

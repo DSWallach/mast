@@ -370,16 +370,24 @@ struct WorkspaceHostInner {
     /// materialization instead of running their own. Lock order: a slot
     /// before `reg`.
     outline_cache: Mutex<std::collections::HashMap<String, Arc<Mutex<Option<OutlineCacheEntry>>>>>,
-    /// `(chat and session generation, fingerprint)` last computed: the
-    /// fingerprint walks every Chat and session row, so it is reused until
+    /// The Chat and session fingerprints last computed, each with its kind's
+    /// generation: each walks every row of its kind, so it is reused until
     /// one of those rows changes. Lock order: `reg` before this.
-    outline_fingerprint: Mutex<Option<(u64, u64)>>,
+    outline_fingerprint: Mutex<OutlineFingerprints>,
 }
 
 /// Change marker of one Space's Work Outline inputs: `(generation of the
 /// outline row kinds, fingerprint of the Chat and session fields the outline
 /// reads, registry synced)`. Equal markers ⇒ equal inputs.
 pub type OutlineMarker = (u64, u64, bool);
+
+/// Memoized halves of the outline's Chat/session fingerprint, each as
+/// `(kind generation, fingerprint)`.
+#[derive(Default)]
+struct OutlineFingerprints {
+    chats: Option<(u64, u64)>,
+    sessions: Option<(u64, u64)>,
+}
 
 struct OutlineCacheEntry {
     /// `work_outline_inputs_generation` when the marker was last confirmed:
@@ -698,7 +706,7 @@ impl WorkspaceHost {
                 briefing_writes: std::sync::atomic::AtomicBool::new(mast_proto::capabilities::briefing_enabled()),
                 fail_reparent: std::sync::atomic::AtomicBool::new(false),
                 outline_cache: Mutex::new(std::collections::HashMap::new()),
-                outline_fingerprint: Mutex::new(None),
+                outline_fingerprint: Mutex::new(OutlineFingerprints::default()),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -2117,17 +2125,24 @@ impl WorkspaceHost {
     /// generation and the Chat fingerprint are both registry-wide (an
     /// outline reads items and Chats beyond its own Space).
     fn outline_marker(&self, doc: &RegistryDoc, _space_id: &str, synced: bool) -> OutlineMarker {
-        let generation = doc.kinds_generation(&[mast_doc::KIND_CHATS, mast_doc::KIND_SESSIONS]);
-        let fingerprint = {
-            let mut memo = lock(&self.inner.outline_fingerprint);
-            match *memo {
+        // Each half is recomputed only when its own kind moved: session
+        // heartbeats never re-decode the Chat rows.
+        let memo = |slot: &mut Option<(u64, u64)>, kind: &str, compute: &dyn Fn() -> u64| {
+            let generation = doc.kinds_generation(&[kind]);
+            match *slot {
                 Some((at, fingerprint)) if at == generation => fingerprint,
                 _ => {
-                    let fingerprint = doc.work_outline_chat_session_fingerprint();
-                    *memo = Some((generation, fingerprint));
+                    let fingerprint = compute();
+                    *slot = Some((generation, fingerprint));
                     fingerprint
                 }
             }
+        };
+        let fingerprint = {
+            let mut memos = lock(&self.inner.outline_fingerprint);
+            let chats = memo(&mut memos.chats, mast_doc::KIND_CHATS, &|| doc.work_outline_chat_fingerprint());
+            let sessions = memo(&mut memos.sessions, mast_doc::KIND_SESSIONS, &|| doc.work_outline_session_fingerprint());
+            chats.rotate_left(1) ^ sessions
         };
         (doc.work_outline_structure_generation(), fingerprint, synced)
     }

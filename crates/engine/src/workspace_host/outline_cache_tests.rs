@@ -333,7 +333,11 @@ fn random_write(
         }
         14 => {
             let Some(chat) = rng.pick(chats).cloned() else { return "preview (none)" };
-            let at = chrono::DateTime::from_timestamp(1_700_000_000 + step as i64, 0).unwrap();
+            let at = 1_700_000_000_000_i64 + step as i64 * 1_000;
+            // Now and then a value this build cannot decode (a newer
+            // peer's), which drops the Chat from the outline until a later
+            // write repairs it.
+            let seen = if rng.below(8) == 0 { json!("not millis") } else { json!(at) };
             host.mutate(|doc| {
                 raw_set(
                     doc,
@@ -342,7 +346,7 @@ fn random_write(
                     vec![
                         ("lastMessagePreview", json!(format!("preview {step}"))),
                         ("lastMessageAt", json!(at)),
-                        ("lastSeenAt", json!(at)),
+                        ("lastSeenAt", seen),
                     ],
                 )
             });
