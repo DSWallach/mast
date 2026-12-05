@@ -9801,6 +9801,48 @@ async fn only_the_leads_own_workers_are_exempt_from_its_subtree_lease() {
     rig.core.shutdown().await;
 }
 
+/// C42 for a Lead: a manual hand-off that failed after moving its Worker, and
+/// whose reserved successor was then archived, recovers like a Manager's. The
+/// same key runs a fresh attempt; a new key releases the dead reservation and
+/// starts over. Either way the Worker follows the new Lead and nothing is left
+/// reserved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_lead_handoff_is_retried_with_the_same_key_or_a_new_one() {
+    for same_key in [true, false] {
+        let (rig, manager) = lead_rig().await;
+        let slice = lead_item(&rig, "Slice", None, json!({ "ownedPaths": ["crates/engine/**"] })).await;
+        let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+        settle(&rig, &lead).await;
+        let leaf = lead_item(&rig, "Leaf", Some(&slice), json!({ "ownedPaths": ["crates/engine/src/a.rs"] })).await;
+        let worker = start_worker(&rig, &leaf, "leaf", &lead).await.unwrap();
+        let op = "lead-failed-handoff";
+        rig.core.test_inject_work_item_launch_fault(LaunchStep::WorkersTransferred);
+        assert!(rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+            "chatId": lead, "summary": "Continue the slice", "operationId": op, "archive": true,
+        })).await.is_err());
+        let failed = derive_id(op, roles::CHAT);
+        assert_eq!(rig.core.workspace.standing_role_chat(Lead, &slice).as_deref(), Some(lead.as_str()));
+        if rig.core.workspace.chat(&failed).unwrap().is_some() {
+            rig.core.workspace.set_chat_archived(&failed, true).unwrap();
+        }
+
+        let retry = if same_key { op } else { "lead-failed-handoff-new" };
+        let reply = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
+            "chatId": lead, "summary": "Continue the slice", "operationId": retry, "archive": true,
+        })).await.unwrap_or_else(|err| panic!("same key {same_key}: the retry recovers: {err:?}"));
+        let fresh = reply["chatId"].as_str().unwrap().to_owned();
+        assert_ne!(fresh, failed, "same key {same_key}: the dead successor is never the result");
+        if !same_key {
+            assert_eq!(fresh, derive_id(retry, roles::CHAT));
+        }
+        assert!(!rig.core.workspace.chat(&fresh).unwrap().unwrap().archived);
+        wait_for(|| rig.core.workspace.standing_role_chat(Lead, &slice).as_deref() == Some(fresh.as_str()), "the new Lead").await;
+        assert_eq!(rig.core.workspace.live_parent(&worker).as_deref(), Some(fresh.as_str()), "the Worker follows the new Lead");
+        assert!(rig.core.workspace.pending_standing_hand_off(Lead, &slice).is_none());
+        rig.core.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lead_handed_off_keeps_its_role_slice_and_workers() {
     let (rig, manager) = lead_rig().await;

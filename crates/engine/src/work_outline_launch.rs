@@ -1526,8 +1526,8 @@ impl WorkItemLaunchService {
             .as_ref()
             .filter(|role| role.role == mast_proto::StandingRoleKind::Manager);
         let submitted_hash = launch_inputs_hash(&successor, origin.archive_choice());
-        // A retry of a hand-off that committed replays it: the key's own
-        // successor, or the successor of a fresh attempt the same key ran
+        // A retry of a hand-off that committed replays it: a Manager's own
+        // successor, or (for any standing role) the successor of a fresh attempt the same key ran
         // after an earlier successor died (see `live_hand_off_attempt`).
         if !swap
             && let Some(to) = self.workspace.superseded_by(source)
@@ -1535,7 +1535,7 @@ impl WorkItemLaunchService {
             && self
                 .workspace
                 .standing_role_of_chat(&to)
-                .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Manager)
+                .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Manager || attempt != p.operation_id)
             && self.operation_claimed(&p.operation_id)
             && self.operation_claimed(&attempt)
         {
@@ -1572,10 +1572,10 @@ impl WorkItemLaunchService {
             let manual = !matches!(origin, HandOffOrigin::User { automatic: true, .. });
             // The same key after its successor died runs a fresh attempt; the
             // dead reservation is then released below like any other.
-            if manual && let Some(manager) = manager {
+            if manual && let Some(held) = role.as_ref() {
                 let reserved = self
                     .workspace
-                    .pending_standing_hand_off(manager.role, &manager.scope_item_id)
+                    .pending_standing_hand_off(held.role, &held.scope_item_id)
                     .filter(|reserved| reserved.from_chat_id == source)
                     .map(|reserved| reserved.to_chat_id);
                 let attempt = self.live_hand_off_attempt(source, reserved.as_deref(), &successor.operation_id);
@@ -1587,10 +1587,10 @@ impl WorkItemLaunchService {
                 }
             }
             if manual
-                && let Some(manager) = manager
+                && let Some(held) = role.as_ref()
                 && let Some(reserved) = self
                     .workspace
-                    .pending_standing_hand_off(manager.role, &manager.scope_item_id)
+                    .pending_standing_hand_off(held.role, &held.scope_item_id)
                 && reserved.from_chat_id == source
                 && reserved.operation_id != successor.operation_id
                 && let Some(parked) = tokens
@@ -1610,12 +1610,13 @@ impl WorkItemLaunchService {
             // archived or deleted before it took the role) can never finish
             // either. A new key, or the same key (which runs a fresh attempt
             // above), starts over: the old reservation is released and its
-            // Workers come back first.
+            // Workers come back first. This holds for every standing role
+            // (Manager, Lead, Coordinator): each reserves its successor.
             if manual
-                && let Some(manager) = manager
+                && let Some(held) = role.as_ref()
                 && let Some(reserved) = self
                     .workspace
-                    .pending_standing_hand_off(manager.role, &manager.scope_item_id)
+                    .pending_standing_hand_off(held.role, &held.scope_item_id)
                 && reserved.from_chat_id == source
                 && reserved.operation_id != successor.operation_id
                 && !tokens.pending_handoffs.automatic_successor(source, &reserved.operation_id)
