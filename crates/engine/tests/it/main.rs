@@ -26,6 +26,18 @@ pub(crate) fn require_process_per_test(test: &str) {
     );
 }
 
+/// Engine logs for one test process, opt-in: `MAST_TEST_LOG=mast_engine=debug` (any `EnvFilter`
+/// directive). nextest keeps a test's output and prints it when the test fails, so a stress run
+/// shows what the engine did before a timeout. Without the variable this does nothing.
+pub(crate) fn test_log() {
+    if let Ok(filter) = std::env::var("MAST_TEST_LOG") {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_test_writer()
+            .try_init();
+    }
+}
+
 #[path = "../acp_lifecycle.rs"]
 mod acp_lifecycle;
 #[path = "../archived_wake.rs"]
