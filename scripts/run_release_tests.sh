@@ -18,7 +18,8 @@
 # libtest suites (mast, mast-ui) rerun each failed test alone, up to 2 more times
 # (scripts/release_flaky.py). The FLAKY: section lists every such test, and the perf-gate stamp
 # records them (flaky_tests, flaky_count). A test that fails every attempt still fails the run, and so
-# does a run with more than --max-flaky flaky tests (default 3). The budget tests are never retried.
+# does a run with more than --max-flaky flaky tests (default 3). Budget tests are never retried, and
+# one that passed only on retry fails the run.
 #
 # Options:
 #   --all               run every suite regardless of the diff
@@ -185,10 +186,15 @@ compile_and_test() {
 }
 if [ ${#non_ui_packages[@]} -gt 0 ]; then
   command -v cargo-nextest >/dev/null || { echo "cargo-nextest missing: cargo install cargo-nextest --locked" >&2; exit 3; }
-  # The JUnit report lists the tests nextest retried; drop any left from an earlier run first.
+  # The JUnit report lists the tests nextest retried; drop any left from an earlier run first. A
+  # missing report after the test step fails the run (its flaky tests could not be listed).
   rm -f "$nextest_junit"
-  compile_and_test "Nextest release" cargo nextest run --profile release "${non_ui_packages[@]}" || status=1
-  python3 -I "$flaky_helper" junit "$nextest_junit" "$flaky_list" || status=1
+  if run_step "Nextest release compile" with_time_limit cargo nextest run --profile release "${non_ui_packages[@]}" --no-run; then
+    run_step "Nextest release test" with_time_limit cargo nextest run --profile release "${non_ui_packages[@]}" || status=1
+    python3 -I "$flaky_helper" junit "$nextest_junit" "$flaky_list" || status=1
+  else
+    status=1
+  fi
   if [ "$run_quarantine" = 1 ]; then
     compile_and_test "Nextest quarantine" cargo nextest run --profile quarantine --no-tests=pass "${non_ui_packages[@]}" ||
       echo "quarantine: some tests failed (not fatal)"
@@ -196,7 +202,9 @@ if [ ${#non_ui_packages[@]} -gt 0 ]; then
 fi
 if [ "$run_mast" = 1 ]; then
   if run_step "Mast unit and first-run compile" with_time_limit cargo test -p mast --bin mast --test first_run --no-run; then
-    run_step "Mast unit and first-run test" libtest_retry mast cargo test -p mast --bin mast --test first_run -- || status=1
+    # --no-fail-fast: a failure in the mast binary must not skip first_run (the retries cover only
+    # the tests that ran).
+    run_step "Mast unit and first-run test" libtest_retry mast cargo test --no-fail-fast -p mast --bin mast --test first_run -- || status=1
   else
     status=1
   fi

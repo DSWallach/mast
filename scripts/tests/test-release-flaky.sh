@@ -44,7 +44,13 @@ assert got == [
   {"suite": "nextest", "name": "mast-mcp::peer peer_worker_handoff_lease", "attempts": 2},
   {"suite": "nextest", "name": "mast-engine::engine timed_out_then_passed", "attempts": 3},
 ], got' "$out" && ok "junit: flaky passes listed with attempts; hard failure and plain pass are not" || bad "junit parse: $out"
-H junit "$tmp/missing.xml" "$tmp/list1" 2>/dev/null && ok "junit: a missing report records nothing" || bad "junit: missing report"
+out="$(H junit "$tmp/missing.xml" "$tmp/list1" 2>&1)"; code=$?
+[ $code = 1 ] && ok "junit: a missing report is an error, not zero flaky tests" || bad "junit: missing report exit $code"
+has "$out" "no JUnit report" "junit: says the report is missing"
+sed 's/peer_worker_handoff_lease/idle_spawn_budget::idle_engine_stays_within_budget/' "$tmp/junit.xml" > "$tmp/junit-budget.xml"
+out="$(H junit "$tmp/junit-budget.xml" "$tmp/list-budget" 2>&1)"; code=$?
+[ $code = 1 ] && ok "junit: a budget test that passed only on retry fails" || bad "junit: budget flaky exit $code"
+has "$out" "budget test(s) passed only on retry" "junit: names the budget flaky test"
 
 # --- report and the flaky cap.
 out="$(H report "$tmp/list1" 3 2>&1)"; code=$?
@@ -57,7 +63,8 @@ has "$out" "more than the limit of 1" "report: says why it failed"
 out="$(H report "$tmp/none" 3 2>&1)"
 has "$out" "FLAKY: 0 test(s)" "report: an empty run says so"
 
-# --- libtest retries with a fake test command. MODE: pass | flaky | hard | crash | nomatch.
+# --- libtest retries with a fake test command.
+# MODE: pass | flaky | hard | crash | nomatch | twobin | midcrash | budget.
 cat > "$tmp/faketest" <<'SH'
 #!/usr/bin/env bash
 # faketest MODE -- [libtest args]; a retry is "-- ... --exact NAME".
@@ -68,13 +75,20 @@ case " $* " in *" --exact "*)
   case "$mode" in
     flaky) echo "test $name ... ok"; exit 0 ;;
     nomatch) echo "running 0 tests"; exit 0 ;;
-    *) echo "test $name ... FAILED"; echo; echo "failures:"; echo "    $name"; echo; echo "test result: FAILED"; exit 101 ;;
-  esac ;;
+    twobin) case "$name" in a::two) echo "test $name ... ok"; exit 0 ;; esac ;;
+  esac
+  printf 'test %s ... FAILED\n\nfailures:\n    %s\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n' "$name" "$name"; exit 101 ;;
 esac
+bin1='running 2 tests\ntest a::one ... ok\ntest a::two ... FAILED\n\nfailures:\n\n---- a::two stdout ----\npanicked\n\nfailures:\n    a::two\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n\n'
 case "$mode" in
-  pass) echo "test a::one ... ok"; echo "test result: ok"; exit 0 ;;
-  crash) echo "error: process didn't exit successfully (signal: 6, SIGABRT)"; exit 101 ;;
-  *) printf 'test a::one ... ok\ntest a::two ... FAILED\n\nfailures:\n\n---- a::two stdout ----\npanicked\n\nfailures:\n    a::two\n\ntest result: FAILED. 1 passed; 1 failed\n'; exit 101 ;;
+  pass) printf 'running 1 test\ntest a::one ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n'; exit 0 ;;
+  crash) echo "running 3 tests"; echo "error: process didn't exit successfully (signal: 6, SIGABRT)"; exit 101 ;;
+  # Two binaries (cargo test --no-fail-fast): both have failures, the second's must be retried too.
+  twobin) printf "$bin1"'running 1 test\ntest first_run::boots ... FAILED\n\nfailures:\n    first_run::boots\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n'; exit 101 ;;
+  # The second binary dies mid-run: its unrun tests cannot be retried by name.
+  midcrash) printf "$bin1"'running 4 tests\ntest first_run::boots ... ok\nerror: test failed (signal: 11, SIGSEGV)\n'; exit 101 ;;
+  budget) printf 'running 1 test\ntest ui::change_request_retries_stay_within_a_budget ... FAILED\n\nfailures:\n    ui::change_request_retries_stay_within_a_budget\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n'; exit 101 ;;
+  *) printf "$bin1"; exit 101 ;;
 esac
 SH
 chmod +x "$tmp/faketest"
@@ -94,6 +108,17 @@ out="$(L crash "$tmp/lc" 2>&1)"; code=$?
 lacks "$out" "RETRY" "libtest: nothing retried after a crash"
 out="$(L nomatch "$tmp/ln" 2>&1)"; code=$?
 [ $code = 101 ] && ok "libtest: a retry that runs no test is not a pass" || bad "libtest nomatch exit $code"
+out="$(L twobin "$tmp/l2" 2>&1)"; code=$?
+[ $code = 101 ] && ok "libtest: a hard failure in the second binary still fails the step" || bad "libtest twobin exit $code"
+has "$out" "RETRY 1/2 first_run::boots" "libtest: failures from every binary are retried"
+has "$out" "failed on every attempt: first_run::boots" "libtest: names the second binary's hard failure"
+out="$(L midcrash "$tmp/lm" 2>&1)"; code=$?
+[ $code = 101 ] && ok "libtest: a binary that dies mid-run fails the step" || bad "libtest midcrash exit $code"
+lacks "$out" "RETRY" "libtest: nothing retried when a binary did not finish"
+out="$(L budget "$tmp/lb" 2>&1)"; code=$?
+[ $code = 101 ] && ok "libtest: a failed budget test fails the step" || bad "libtest budget exit $code"
+lacks "$out" "RETRY" "libtest: budget tests are never retried"
+[ ! -s "$tmp/lb" ] && ok "libtest: a budget failure is not recorded as flaky" || bad "libtest budget recorded"
 
 # --- End to end: run_release_tests.sh --all in a throwaway repo with a mock cargo.
 repo="$tmp/repo"; mkdir -p "$repo/scripts/tests" "$repo/crates/core" "$repo/bin"
@@ -104,7 +129,8 @@ printf '#!/bin/sh\necho containment ok\n' > "$repo/scripts/check-installed-clean
 chmod +x "$repo/scripts/"*.sh "$repo/scripts/tests/"*.sh
 cat > "$repo/bin/cargo" <<'SH'
 #!/usr/bin/env bash
-# Mock cargo. MOCK_NEXTEST: pass | flaky | hard | many.  MOCK_UI: pass | flaky | hard.
+# Mock cargo. MOCK_NEXTEST: pass | flaky | hard | many | nojunit | budgetflaky.
+# MOCK_UI: pass | flaky | hard.  MOCK_MAST: pass | firstrun (bin mast flaky, first_run hard).
 args=" $* "
 case "$args" in *" metadata "*)
   printf '{"workspace_root":"%s","target_directory":"%s/target","packages":[
@@ -132,17 +158,32 @@ case "$args" in *" nextest run "*)
     pass) junit '<testcase name="steady" classname="core::t"/>'; exit 0 ;;
     flaky) junit "$(flaky_case lease_conflict)"; echo "TRY 2 PASS core::t lease_conflict"; exit 0 ;;
     many) junit "$(flaky_case f1)" "$(flaky_case f2)" "$(flaky_case f3)" "$(flaky_case f4)"; exit 0 ;;
+    nojunit) echo "nextest ran but wrote no report"; exit 0 ;;
+    budgetflaky) junit "$(flaky_case 'idle_spawn_budget::idle')"; exit 0 ;;
     hard) junit '<testcase name="broken" classname="core::t"><failure type="x"/><rerunFailure type="x"/><rerunFailure type="x"/></testcase>'; exit 100 ;;
   esac ;;
+esac
+case "$args" in *" -p mast --bin mast --test first_run "*)
+  # Without --no-fail-fast cargo stops after the first failing binary and first_run never runs.
+  case "$args" in *" --no-fail-fast "*) ;; *) nff=0 ;; esac
+  case "$args" in *" --exact "*)
+    name="${args##* --exact }"; name="${name%% *}"
+    if [ "$name" = mast::flaky ]; then echo "test $name ... ok"; exit 0; fi
+    printf 'test %s ... FAILED\n\nfailures:\n    %s\n\ntest result: FAILED. 0 passed; 1 failed\n' "$name" "$name"; exit 101 ;;
+  esac
+  if [ "${MOCK_MAST:-pass}" = pass ]; then printf 'running 1 test\ntest mast::a ... ok\n\ntest result: ok. 1 passed; 0 failed\n'; exit 0; fi
+  printf 'running 1 test\ntest mast::flaky ... FAILED\n\nfailures:\n    mast::flaky\n\ntest result: FAILED. 0 passed; 1 failed\n\n'
+  [ "${nff:-1}" = 0 ] && exit 101
+  printf 'running 1 test\ntest first_run::boots ... FAILED\n\nfailures:\n    first_run::boots\n\ntest result: FAILED. 0 passed; 1 failed\n'; exit 101 ;;
 esac
 case "$args" in *" -p mast-ui --lib "*)
   case "$args" in *" --exact "*)
     name="${args##* --exact }"; name="${name%% *}"
     if [ "${MOCK_UI:-pass}" = flaky ]; then echo "test $name ... ok"; exit 0; fi
-    printf 'test %s ... FAILED\n\nfailures:\n    %s\n\ntest result: FAILED\n' "$name" "$name"; exit 101 ;;
+    printf 'test %s ... FAILED\n\nfailures:\n    %s\n\ntest result: FAILED. 0 passed; 1 failed\n' "$name" "$name"; exit 101 ;;
   esac
-  if [ "${MOCK_UI:-pass}" = pass ]; then echo "test ui::a ... ok"; exit 0; fi
-  printf 'test ui::a ... FAILED\n\nfailures:\n    ui::a\n\ntest result: FAILED. 0 passed; 1 failed\n'; exit 101 ;;
+  if [ "${MOCK_UI:-pass}" = pass ]; then printf 'running 1 test\ntest ui::a ... ok\n\ntest result: ok. 1 passed; 0 failed\n'; exit 0; fi
+  printf 'running 1 test\ntest ui::a ... FAILED\n\nfailures:\n    ui::a\n\ntest result: FAILED. 0 passed; 1 failed\n'; exit 101 ;;
 esac
 echo "test result: ok. 1 passed"; exit 0
 SH
@@ -156,7 +197,7 @@ stamp="$repo/target/perf-gate/$(git -C "$repo" rev-parse HEAD).json"
 gate() { # gate NEXTEST_MODE UI_MODE [args]
   local n="$1" u="$2"; shift 2
   rm -rf "$repo/target"
-  (cd "$repo" && PATH="$repo/bin:$PATH" MOCK_NEXTEST="$n" MOCK_UI="$u" bash scripts/run_release_tests.sh --all "$@" HEAD 2>&1)
+  (cd "$repo" && PATH="$repo/bin:$PATH" MOCK_NEXTEST="$n" MOCK_UI="$u" MOCK_MAST="${MOCK_MAST:-pass}" bash scripts/run_release_tests.sh --all "$@" HEAD 2>&1)
 }
 stamp_has() { python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1])); assert eval(sys.argv[2]), s' "$stamp" "$1" 2>/dev/null; }
 
@@ -194,5 +235,20 @@ has "$out" "more than the limit of 3" "gate: says the flaky limit failed it"
 [ ! -e "$stamp" ] && ok "gate: no stamp when there are too many flaky tests" || bad "gate many wrote a stamp"
 out="$(gate many pass --max-flaky 4)"; code=$?
 [ $code = 0 ] && ok "gate: --max-flaky raises the limit" || bad "gate --max-flaky exit $code"
+
+out="$(gate nojunit pass)"; code=$?
+[ $code = 1 ] && ok "gate: a missing nextest JUnit report fails the run" || bad "gate nojunit exit $code"
+has "$out" "no JUnit report" "gate: says the JUnit report is missing"
+[ ! -e "$stamp" ] && ok "gate: no stamp (and no zero-flaky claim) without the JUnit report" || bad "gate nojunit wrote a stamp"
+
+out="$(gate budgetflaky pass)"; code=$?
+[ $code = 1 ] && ok "gate: a budget test that passed only on retry fails the run" || bad "gate budgetflaky exit $code"
+[ ! -e "$stamp" ] && ok "gate: no stamp after a budget flaky pass" || bad "gate budgetflaky wrote a stamp"
+
+out="$(MOCK_MAST=firstrun gate pass pass)"; code=$?
+[ $code = 1 ] && ok "gate: a mast failure does not skip first_run (its hard failure fails the run)" || bad "gate firstrun exit $code"
+has "$out" "mast: FLAKY mast::flaky passed on attempt 2" "gate: the mast binary's flaky test is retried"
+has "$out" "mast: failed on every attempt: first_run::boots" "gate: first_run ran and its failure is reported"
+[ ! -e "$stamp" ] && ok "gate: no stamp when first_run fails" || bad "gate firstrun wrote a stamp"
 
 [ "$fails" = 0 ] && echo "release flaky tests passed" || { echo "$fails release flaky test(s) failed"; exit 1; }

@@ -15,6 +15,10 @@ recorded in the perf-gate stamp. A test that fails every attempt still fails the
   release_flaky.py json    LIST                    the list as a JSON array (for the stamp)
 
 LIST is a JSON-lines file, one {"suite", "name", "attempts"} object per flaky test.
+
+Budget tests (names matching BUDGET_RE) are never retried: a budget that passes only on a retry is a
+failure. libtest does not rerun them, and `junit` fails when nextest reports one as flaky (the release
+profile sets retries = 0 for them, so that means the config drifted).
 """
 import json
 import os
@@ -25,6 +29,7 @@ import xml.etree.ElementTree as ET
 
 FLAKY_TAGS = ("flakyFailure", "flakyError")
 FAIL_TAGS = ("failure", "error")
+BUDGET_RE = re.compile(r"budget|the_index_is_built_once_per_snapshot")
 
 
 def append(path, entries):
@@ -58,15 +63,22 @@ def junit_flaky(xml_path):
 
 
 def libtest_failures(text):
-    """Failed test names from libtest output: the indented names in the last `failures:` list
-    (the one after the captured output, just before `test result: FAILED`)."""
+    """Failed test names from libtest output, or None when the failure cannot be retried test by
+    test. Each test binary that fails ends with a `failures:` list of indented names (after the
+    captured output) and `test result: FAILED. ... N failed`; with --no-fail-fast every binary runs,
+    so there may be several. Retrying is only safe when every started binary printed its summary (a
+    binary that crashed or was killed mid-run did not, and its unrun tests would be lost) and the
+    named failures account for every failed count."""
+    started = len(re.findall(r"^running \d+ tests?$", text, re.M))
+    finished = re.findall(r"^test result: (ok|FAILED)\..*?(\d+) failed", text, re.M)
+    if not started or started != len(finished):
+        return None
     names = []
     for block in re.findall(r"^failures:\n((?:    \S+\n)+)", text, re.M):
-        names = block.split()
-    if names:
-        return names
-    # No summary list (e.g. a run cut short); fall back to the per-test result lines.
-    return re.findall(r"^test (\S+) \.\.\. FAILED$", text, re.M)
+        names += [n for n in block.split() if n not in names]
+    if not names or len(names) != sum(int(n) for _, n in finished):
+        return None
+    return names
 
 
 def run(cmd):
@@ -94,7 +106,13 @@ def cmd_libtest(argv):
     failed = libtest_failures(text)
     if not failed:
         # A build error, a crash or a timeout: nothing to retry test by test.
-        print(f"{suite}: exit {code} with no failed test names; not retrying", file=sys.stderr)
+        print(f"{suite}: exit {code} without a complete list of failed tests (build error, crash or "
+              "timeout); not retrying", file=sys.stderr)
+        return code
+    budget = [n for n in failed if BUDGET_RE.search(n)]
+    if budget:
+        print(f"{suite}: budget test(s) failed; budget tests are never retried: {' '.join(budget)}",
+              file=sys.stderr)
         return code
     # Rerun each failure alone (fresh process, one thread), keeping the libtest flags but not the
     # name filters: --exact NAME selects exactly that test.
@@ -138,10 +156,17 @@ def main(argv):
     cmd, args = argv[0], argv[1:]
     if cmd == "junit" and len(args) == 2:
         if not os.path.exists(args[0]):
-            print(f"release_flaky: no JUnit report at {args[0]}; no flaky tests recorded for nextest",
-                  file=sys.stderr)
-            return 0
-        append(args[1], junit_flaky(args[0]))
+            # Without the report the flaky tests cannot be listed, so the run cannot pass.
+            print(f"release_flaky: no JUnit report at {args[0]}; cannot tell which nextest tests "
+                  "passed only on retry", file=sys.stderr)
+            return 1
+        flaky = junit_flaky(args[0])
+        append(args[1], flaky)
+        budget = [e["name"] for e in flaky if BUDGET_RE.search(e["name"])]
+        if budget:
+            print(f"release_flaky: budget test(s) passed only on retry: {', '.join(budget)}; "
+                  "a budget test must pass first time", file=sys.stderr)
+            return 1
         return 0
     if cmd == "libtest":
         return cmd_libtest(args)

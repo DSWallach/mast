@@ -93,14 +93,19 @@ One load flake used to throw away a whole ~25 minute gate run. Now the release g
 - **nextest** (`retries = 2` in `profile.release`, no delay or backoff): a failed test runs up to twice
   more. Each attempt still has the 3 minute `slow-timeout`, so a real hang costs at most 9 minutes and
   still fails. The JUnit report (`target/nextest/release/junit.xml`) marks a test that passed on a retry
-  with `<flakyFailure>`.
+  with `<flakyFailure>`. A missing report after the test step fails the run: without it the gate cannot
+  say which tests were flaky.
 - **libtest suites** (`mast`, `mast-ui`, UI preview provenance) cannot retry one test inside a
   `cargo test` run. `scripts/release_flaky.py libtest` runs the suite as before; when it fails, it reruns
   each failed test alone (`-- --exact NAME --test-threads=1`, a fresh process) up to twice more. A
-  rerun counts as a pass only when it prints `test NAME ... ok`. A crash or build error with no failed
-  test names is not retried. A test that fails only after other tests ran in the same process shows up
+  rerun counts as a pass only when it prints `test NAME ... ok`. The `mast` suite runs with
+  `--no-fail-fast`, so a failure in the `mast` binary cannot skip `first_run`. Retries happen only when
+  every binary that started printed its summary and the named failures account for every failed count;
+  a crash, a binary killed mid-run or a build error is not retried. A test that fails only after other tests ran in the same process shows up
   as flaky, which is what it is.
-- **Budget tests are not retried** (`--retries 0`): a budget that passes only on retry is a failure.
+- **Budget tests are never retried**: a budget that passes only on retry is a failure. The release
+  profile sets `retries = 0` for `test(/budget/)`, the budget step runs with `--retries 0`, libtest
+  never reruns a failed budget test, and a budget test that nextest still reports as flaky fails the run.
 
 Every flaky pass is listed in the run's `FLAKY:` section and recorded in the perf-gate stamp
 (`flaky_tests`, `flaky_count`); `perf-gate.py check` (and so `land-main.sh`) prints them. A test that

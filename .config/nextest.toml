@@ -200,6 +200,12 @@ not (
 )
 '''
 
+# Budget tests assert exact counts or limits; one that passes only on a retry is a failure, so they
+# are never retried (scripts/release_flaky.py also fails the run if one shows up as flaky).
+[[profile.release.overrides]]
+filter = 'test(/budget/)'
+retries = 0
+
 # Written to target/nextest/release/junit.xml (under the workspace, whatever CARGO_TARGET_DIR is).
 # Tests that passed on a retry carry <flakyFailure>/<flakyError> elements.
 [profile.release.junit]
