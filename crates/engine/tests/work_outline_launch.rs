@@ -11987,9 +11987,11 @@ async fn a_mutation_sent_after_the_commit_is_refused_for_the_predecessor_and_wor
     let successor_lease = rig.core.sessions.agent_tokens().mint(&successor, "stale-successor", SPACE, &rig.core.device_id);
     call_tool(&rig, successor_lease.token(), "agent_rpc", agent_send(&target, "succ-1", "from the successor")).await.unwrap();
     wait_for(|| mock_turns_with(&rig.mock, "from the successor") == 1, "the successor's send to land").await;
-    rig.client.call(methods::QUEUE_MESSAGE, json!({ "chatId": target, "messageId": "user-1", "text": "from the user",
+    // Not "from the user": every hand-off prompt says "not from the user", and
+    // on a loaded host the successor's hand-off turn can start before this check.
+    rig.client.call(methods::QUEUE_MESSAGE, json!({ "chatId": target, "messageId": "user-1", "text": "plain user call",
         "attachments": [], "holdForTurnEnd": false })).await.unwrap();
-    wait_for(|| mock_turns_with(&rig.mock, "from the user") == 1, "the user's send to land").await;
+    wait_for(|| mock_turns_with(&rig.mock, "plain user call") == 1, "the user's send to land").await;
     rig.mock.release();
     rig.core.shutdown().await;
 }
