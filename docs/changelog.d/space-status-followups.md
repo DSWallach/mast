@@ -1,0 +1,2 @@
+- Daily Briefing: a Space status ask now links only a Required Action raised by a chat that holds or held the Space Manager role. When the ask names a project, a request inside a different project never matches. Before, any open request in the Space with the same `dedupeKey` could be linked, and the oldest won.
+- Daily Briefing: when the newest Space status exists but can't be read or fails validation, the section now says "Space Manager on; its latest Space status can't be read" and keeps the link to it. Before, it showed "no Space status yet" with no link.
