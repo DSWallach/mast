@@ -1134,6 +1134,14 @@ mod tests {
             .unwrap();
     }
 
+    /// Let the host's publish task (current-thread runtime) handle the last
+    /// change before a pass reads the outline.
+    async fn settle() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// The queue's skip check and the marker it records must be the same
     /// marker: if they differ, no pass ever matches and every pass rebuilds.
     #[tokio::test]
@@ -1160,7 +1168,14 @@ mod tests {
         }))
         .unwrap();
         host.mutate_registry_for_test(|doc| doc.upsert_space(&space)).unwrap();
+        // The host's publish step writes a new Space's PR prompts on its own;
+        // write them here so no background write lands between two passes.
+        host.mutate_registry_for_test(|doc| {
+            doc.initialize_pr_review_prompts("space", &mast_proto::PrReviewPrompts::legacy(), 1_700_000_000_000)
+        })
+        .unwrap();
         create_item(&host, "space", "first");
+        settle().await;
         let mut markers = HashMap::new();
 
         let first = changed_outline(&host, &mut markers, "space").await.expect("the first pass builds");
@@ -1169,6 +1184,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &host.work_outline_snapshot_shared("space")), "and nothing rebuilt the outline");
 
         create_item(&host, "space", "second");
+        settle().await;
         let after = changed_outline(&host, &mut markers, "space").await.expect("a write is seen");
         assert!(!Arc::ptr_eq(&first, &after));
         assert!(after.items.len() > first.items.len());
