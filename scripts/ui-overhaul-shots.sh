@@ -2,11 +2,13 @@
 # UI overhaul screenshots (ticket T14, PLAN row R25): render every mockup page and key state in the
 # three layouts, mast-light and mast-dark, at one commit, into one output directory with an index.
 #
-#   scripts/ui-overhaul-shots.sh [--sha <rev>] [--slot <a-e>] [--out <dir>] [--only <group,...>]
+#   scripts/ui-overhaul-shots.sh [--sha <rev>] [--slot <a-e|auto>] [--out <dir>] [--only <group,...>]
 #                                [--width 1440] [--compact-width 1280] [--list] [--index-only]
 #
 # Runs on the laptop and renders on the desktop: one `scripts/remote-cargo.sh start --admit --checkout`
-# job at a time, all on the one slot given with --slot (default a). It never runs Cargo locally.
+# job at a time on one slot: --slot <a-e>, or --slot auto (default) to claim the first free slot
+# (a-c, then d/e only when the D-25 gate passes) and keep it; a busy slot is retried every 60 s.
+# It never runs Cargo locally.
 # Each job runs the ui_preview test (what scripts/ui-preview.sh wraps) with its MAST_PREVIEW_*
 # switches passed as Cargo `--config env.*` values, so the job keeps remote-cargo admission.
 # The commit must be on origin; the script fetches it into the desktop's ~/Work/mast first.
@@ -26,7 +28,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 
 sha_arg=origin/work/uio-int-stage
-slot=a
+slot=auto
 out=
 only=
 width=1440
@@ -43,11 +45,11 @@ while [ "$#" -gt 0 ]; do
         --compact-width) compact_width=$2; shift 2 ;;
         --list) list=1; shift ;;
         --index-only) index_only=1; shift ;;
-        -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
 done
-case "$slot" in a|b|c|d|e) ;; *) echo "slot must be a-e (D-73)" >&2; exit 2 ;; esac
+case "$slot" in a|b|c|d|e|auto) ;; *) echo "slot must be a-e or auto (D-73)" >&2; exit 2 ;; esac
 
 # Coverage table: page | state | screen | switches ("-" for none). Rows with the same switches
 # render in one job. Keep docs/design/overhaul/README.md's page list and this table in step.
@@ -161,34 +163,55 @@ run_job() { # group switches layouts width
     if [ -e "$out/STOP" ]; then echo "STOP file present: not starting $g ($layouts). Remove $out/STOP and re-run to resume."; exit 3; fi
     local screens; screens=$(screens_of "$g")
     local home; home=$(ssh -o BatchMode=yes desktop 'printf %s "$HOME"')
-    local tgt=$home/Work/mast-target-$slot ph=$home/Work/mast-target-$slot/ui-preview-home
     local icd=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-    local cfg=(
-        --config "env.MAST_PREVIEW_SCREENS={value=\"$screens\",force=true}"
-        --config "env.MAST_PREVIEW_LAYOUTS={value=\"$layouts\",force=true}"
-        --config "env.MAST_PREVIEW_WIDTH={value=\"$w\",force=true}"
-        --config "env.MAST_UI_COMMAND={value=\"scripts/ui-overhaul-shots.sh group=$g layouts=$layouts width=$w\",force=true}"
-        --config "env.VK_DRIVER_FILES={value=\"$icd\",force=true}"
-        --config "env.VK_ICD_FILENAMES={value=\"$icd\",force=true}"
-        --config "env.XDG_CONFIG_HOME={value=\"$ph/config\",force=true}"
-        --config "env.XDG_DATA_HOME={value=\"$ph/data\",force=true}"
-        --config "env.XDG_CACHE_HOME={value=\"$ph/cache\",force=true}"
-        --config "env.XDG_STATE_HOME={value=\"$ph/state\",force=true}"
-        --config "env.XDG_RUNTIME_DIR={value=\"$ph/run\",force=true}"
-        --config "env.DBUS_SESSION_BUS_ADDRESS={value=\"disabled:\",force=true}"
-    )
-    if [ "$env" != - ]; then
-        for kv in $env; do cfg+=(--config "env.${kv%%=*}={value=\"${kv#*=}\",force=true}"); done
-    fi
-    local name; name=uio-t14-$g-${layouts//,/-}-$(date +%H%M%S)
-    name=${name:0:120}
-    echo "start $name on slot $slot: screens=$screens switches=$env width=$w" | tee -a "$log"
-    ssh -o BatchMode=yes desktop "mkdir -p '$ph/run' && chmod 700 '$ph/run'" 2>/dev/null || true
-    scripts/remote-cargo.sh start --admit --checkout Work/mast "$sha" "Work/mast-target-$slot" 1 \
-        desktop "Work/mast-wt-build-$slot" "$slot" "$name" -- \
-        cargo test -p mast-ui --features snapshot --test ui_preview render_ui_preview "${cfg[@]}" \
-        -- --ignored --nocapture --test-threads=1 2>&1 | tee -a "$log"
-    [ "${PIPESTATUS[0]}" = 0 ] || { echo "start refused for $name; see $log" >&2; exit 1; }
+    local name cfg ph started=0 rc resp try
+    while [ "$started" = 0 ]; do
+        if [ -e "$out/STOP" ]; then echo "STOP file present: not starting $g ($layouts). Remove $out/STOP and re-run to resume."; exit 3; fi
+        # --slot auto: claim the first free slot (a-c, then d/e when the D-25 gate passes) and keep it.
+        local tries=$slot
+        if [ "$slot" = auto ]; then tries="a b c d e"; fi
+        for try in $tries; do
+            if [ -e "$out/STOP" ]; then echo "STOP file present: not starting $g ($layouts). Remove $out/STOP and re-run to resume." | tee -a "$log"; exit 3; fi
+            if [ "$slot" = auto ] && { [ "$try" = d ] || [ "$try" = e ]; } \
+                && ! ssh -o BatchMode=yes desktop '~/.local/libexec/mast/desktop-gate.sh --local 5' | tail -1 | grep -q free; then
+                continue
+            fi
+            ph=$home/Work/mast-target-$try/ui-preview-home
+            cfg=(
+                --config "env.MAST_PREVIEW_SCREENS={value=\"$screens\",force=true}"
+                --config "env.MAST_PREVIEW_LAYOUTS={value=\"$layouts\",force=true}"
+                --config "env.MAST_PREVIEW_WIDTH={value=\"$w\",force=true}"
+                --config "env.MAST_UI_COMMAND={value=\"scripts/ui-overhaul-shots.sh group=$g layouts=$layouts width=$w\",force=true}"
+                --config "env.VK_DRIVER_FILES={value=\"$icd\",force=true}"
+                --config "env.VK_ICD_FILENAMES={value=\"$icd\",force=true}"
+                --config "env.XDG_CONFIG_HOME={value=\"$ph/config\",force=true}"
+                --config "env.XDG_DATA_HOME={value=\"$ph/data\",force=true}"
+                --config "env.XDG_CACHE_HOME={value=\"$ph/cache\",force=true}"
+                --config "env.XDG_STATE_HOME={value=\"$ph/state\",force=true}"
+                --config "env.XDG_RUNTIME_DIR={value=\"$ph/run\",force=true}"
+                --config "env.DBUS_SESSION_BUS_ADDRESS={value=\"disabled:\",force=true}"
+            )
+            if [ "$env" != - ]; then
+                for kv in $env; do cfg+=(--config "env.${kv%%=*}={value=\"${kv#*=}\",force=true}"); done
+            fi
+            name=uio-t14-$g-${layouts//,/-}-$try-$(date +%H%M%S)
+            name=${name:0:120}
+            echo "start $name on slot $try: screens=$screens switches=$env width=$w" | tee -a "$log"
+            ssh -o BatchMode=yes desktop "mkdir -p '$ph/run' && chmod 700 '$ph/run'" 2>/dev/null || true
+            rc=0
+            resp=$(scripts/remote-cargo.sh start --admit --checkout Work/mast "$sha" "Work/mast-target-$try" 1 \
+                desktop "Work/mast-wt-build-$try" "$try" "$name" -- \
+                cargo test -p mast-ui --features snapshot --test ui_preview render_ui_preview "${cfg[@]}" \
+                -- --ignored --nocapture --test-threads=1 2>&1) || rc=$?
+            printf '%s\n' "$resp" | tee -a "$log"
+            if [ "$rc" = 0 ]; then started=1; slot=$try; break; fi
+            if ! printf '%s' "$resp" | grep -qE 'busy|MemAvailable|below the floor|jobs already run|is pruning'; then echo "start refused for $name; see $log" >&2; exit 1; fi
+        done
+        if [ "$started" = 0 ]; then
+            echo "no slot free ($tries); retrying in 60 s" | tee -a "$log"
+            for _ in $(seq 12); do [ -e "$out/STOP" ] && break; sleep 5; done
+        fi
+    done
     scripts/remote-cargo.sh wait desktop "$name" 90 >>"$log" 2>&1 || true
     local receipt; receipt=$(scripts/remote-cargo.sh receipt desktop "$name" 2>&1 || true)
     printf '%s\n' "$receipt" >>"$log"
