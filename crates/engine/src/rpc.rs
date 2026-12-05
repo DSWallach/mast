@@ -2852,18 +2852,45 @@ fn watch_stream_probed<T>(label: &'static str, rx: watch::Receiver<T>) -> BoxStr
 where
     T: serde::Serialize + Clone + Send + Sync + 'static,
 {
-    futures::stream::unfold((rx, false), move |(mut rx, emitted)| async move {
-        if emitted {
-            rx.changed().await.ok()?;
+    watch_stream_framed(label, rx, false, |value| serde_json::to_value(value).ok())
+}
+
+/// A watch receiver as a stream of `frame(value)`: current value first, then
+/// every change. With `once` the stream ends after the first frame, so a
+/// caller that wants one snapshot is never sent (or serialized) a second.
+fn watch_stream_framed<T>(
+    label: &'static str,
+    rx: watch::Receiver<T>,
+    once: bool,
+    frame: impl Fn(&T) -> Option<serde_json::Value> + Send + Sync + 'static,
+) -> BoxStream<'static, serde_json::Value>
+where
+    T: Send + Sync + 'static,
+{
+    let frame = std::sync::Arc::new(frame);
+    futures::stream::unfold((rx, false), move |(mut rx, emitted)| {
+        let frame = frame.clone();
+        async move {
+            if emitted {
+                if once {
+                    return None;
+                }
+                rx.changed().await.ok()?;
+            }
+            let _span = (!label.is_empty()).then(|| crate::perf_probe::span(label));
+            let value = {
+                let borrowed = rx.borrow_and_update();
+                frame(&borrowed)?
+            };
+            Some((value, (rx, true)))
         }
-        let _span = (!label.is_empty()).then(|| crate::perf_probe::span(label));
-        let value = {
-            let borrowed = rx.borrow_and_update();
-            serde_json::to_value(&*borrowed).ok()?
-        };
-        Some((value, (rx, true)))
     })
     .boxed()
+}
+
+/// `{"once": true}` on a list watch: the caller wants one snapshot.
+fn watch_once(params: &serde_json::Value) -> bool {
+    params.get("once").and_then(serde_json::Value::as_bool) == Some(true)
 }
 
 /// Filter the shared latest-only cache down to one checkout while retaining
@@ -3700,7 +3727,25 @@ impl RpcService for EngineRpc {
                 Ok(RpcReply::Stream(Box::pin(stream)))
             }
             methods::WATCH_CHATS => {
-                Ok(RpcReply::Stream(watch_stream_probed("rpc.frame.WatchChats", self.workspace.watch_chats())))
+                // `ids` narrows every frame to those chats (an agent tool
+                // resolving one chat need not be sent all of them).
+                let ids: Option<std::collections::HashSet<String>> = match params.get("ids") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(ids) => Some(
+                        serde_json::from_value(ids.clone())
+                            .map_err(|_| RpcError::BadParams("ids must be a list of chat ids".into()))?,
+                    ),
+                };
+                let once = watch_once(&params);
+                Ok(RpcReply::Stream(watch_stream_framed(
+                    "rpc.frame.WatchChats",
+                    self.workspace.watch_chats(),
+                    once,
+                    move |chats: &Vec<mast_proto::Chat>| match &ids {
+                        None => serde_json::to_value(chats).ok(),
+                        Some(ids) => serde_json::to_value(chats.iter().filter(|chat| ids.contains(&chat.id)).collect::<Vec<_>>()).ok(),
+                    },
+                )))
             }
             methods::GET_FRICTION_SETTINGS => RpcReply::value(&self.registry.friction_settings()),
             methods::SET_FRICTION_SETTINGS => {
@@ -4724,7 +4769,12 @@ impl RpcService for EngineRpc {
                 let merged = self
                     .workspace
                     .merged_sessions_watch(self.sessions.watch_sessions());
-                Ok(RpcReply::Stream(watch_stream_probed("rpc.frame.WatchSessions", merged)))
+                Ok(RpcReply::Stream(watch_stream_framed(
+                    "rpc.frame.WatchSessions",
+                    merged,
+                    watch_once(&params),
+                    |sessions| serde_json::to_value(sessions).ok(),
+                )))
             }
             methods::LOCAL_DEVICE => {
                 RpcReply::value(&serde_json::json!({ "deviceId": self.doc_host.device_id() }))

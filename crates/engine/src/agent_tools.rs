@@ -1299,6 +1299,9 @@ struct CallContext<'a> {
     /// project Manager's powers: builds, admin batches and the queue read
     /// `manager_scope` only.
     role_scope: Option<String>,
+    /// The standing role the chat holds on this call, read once for the
+    /// whole call (the scopes above and the tool catalog all come from it).
+    standing_role: Option<mast_proto::StandingRole>,
     /// The chat's title, for attribution.
     chat_title: String,
     chat_has_parent: bool,
@@ -1906,7 +1909,7 @@ impl AgentToolsService {
         if context.admin_space.is_some() || context.personal_assistant {
             return Some(AgentRoleProfile::Admin);
         }
-        match self.workspace.standing_role_of_chat(&context.grant.chat_id).map(|role| role.role) {
+        match context.standing_role.as_ref().map(|role| role.role) {
             Some(StandingRoleKind::Manager) => Some(AgentRoleProfile::Manager),
             Some(StandingRoleKind::Lead) => Some(AgentRoleProfile::Lead),
             Some(StandingRoleKind::Coordinator) => Some(AgentRoleProfile::Coordinator),
@@ -2006,11 +2009,13 @@ impl AgentToolsService {
         // A Space Manager administers its own Space, read from the live role
         // row on every call, so turning it off or handing it on ends the
         // rights at the next call. A user's admin grant outranks it.
+        let standing_role = self.workspace.standing_role_of_chat(&grant.chat_id);
         let space_manager_space = if admin_space.is_some() || personal_assistant {
             None
         } else {
-            self.workspace
-                .space_manager_space_of_chat(&grant.chat_id)
+            standing_role
+                .as_ref()
+                .and_then(|role| self.workspace.space_manager_space_of_role(&grant.chat_id, role))
                 .filter(|space| *space == grant.space_id)
         };
         let admin_space = admin_space.or_else(|| space_manager_space.clone());
@@ -2020,7 +2025,11 @@ impl AgentToolsService {
         let (manager_scope, role_scope) = if admin_space.is_some() || personal_assistant {
             (None, None)
         } else {
-            (self.manager_scope_of(&chat), self.role_scope_of(&chat))
+            let role = standing_role.as_ref();
+            (
+                Self::live_role_scope_of(&self.work_outline, &chat, role, |kind| kind == mast_proto::StandingRoleKind::Manager),
+                Self::live_role_scope_of(&self.work_outline, &chat, role, Self::reaches_with_chat_tools),
+            )
         };
         Ok(CallContext {
             grant,
@@ -2030,6 +2039,7 @@ impl AgentToolsService {
             personal_assistant,
             manager_scope,
             role_scope,
+            standing_role,
             chat_title: chat.title.clone().unwrap_or_default(),
             chat_has_parent: chat.parent_chat_id.is_some(),
             publish_receipt: std::cell::Cell::new(None),
@@ -2089,23 +2099,34 @@ impl AgentToolsService {
         self.live_role_scope(chat, |kind| kind == mast_proto::StandingRoleKind::Manager)
     }
 
-    /// The item whose subtree the chat's role reaches with the chat tools:
-    /// a project Manager's project, or an item role's own item. Only the
-    /// chat tools read it; an item role never gains a Manager's powers.
-    pub(crate) fn role_scope_of(&self, chat: &mast_proto::Chat) -> Option<String> {
-        self.live_role_scope(chat, |kind| {
-            kind == mast_proto::StandingRoleKind::Manager || crate::coordination_tier::is_item_role(kind)
-        })
+    /// The roles whose item the chat tools reach (a project Manager's
+    /// project, or an item role's own item). Only the chat tools read it; an
+    /// item role never gains a Manager's powers.
+    fn reaches_with_chat_tools(kind: mast_proto::StandingRoleKind) -> bool {
+        kind == mast_proto::StandingRoleKind::Manager || crate::coordination_tier::is_item_role(kind)
     }
 
     fn live_role_scope(&self, chat: &mast_proto::Chat, kinds: impl Fn(mast_proto::StandingRoleKind) -> bool) -> Option<String> {
-        let role = self.workspace.standing_role_of_chat(&chat.id)?;
+        let role = self.workspace.standing_role_of_chat(&chat.id);
+        Self::live_role_scope_of(&self.work_outline, chat, role.as_ref(), kinds)
+    }
+
+    /// The scope item of `role` (the role `chat` holds) when `kinds` accepts
+    /// it and the item is live in the chat's Space. Reads the shared outline
+    /// without copying it.
+    fn live_role_scope_of(
+        work_outline: &crate::work_outline::WorkOutlineService,
+        chat: &mast_proto::Chat,
+        role: Option<&mast_proto::StandingRole>,
+        kinds: impl Fn(mast_proto::StandingRoleKind) -> bool,
+    ) -> Option<String> {
+        let role = role?;
         if !kinds(role.role) {
             return None;
         }
         let space = chat.space_id.as_deref()?;
-        let snapshot = self.work_outline.snapshot(space);
-        snapshot
+        work_outline
+            .snapshot_shared(space)
             .item(&role.scope_item_id)
             .filter(|item| item.archived_at.is_none())
             .map(|item| item.id.clone())

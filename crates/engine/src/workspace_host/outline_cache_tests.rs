@@ -151,6 +151,26 @@ fn assert_cache_fresh(host: &WorkspaceHost, seed: u64, step: usize, what: &str) 
             break;
         }
     }
+    // The role-holder index, and the per-chat role flags built on it, follow
+    // every role write at once.
+    for attempt in 0.. {
+        let before = host.read(|doc| doc.generation());
+        let chats = host.read_chats().unwrap_or_default();
+        let indexed: Vec<_> = chats.iter().map(|chat| host.standing_role_of_chat(&chat.id)).collect();
+        let fresh: Vec<_> = chats.iter().map(|chat| host.read(|doc| doc.standing_role_of_chat(&chat.id))).collect();
+        let all = host.chat_role_flags();
+        let flags = |flags: &mast_doc::ChatRoleFlags, id: &str| {
+            (flags.held.get(id).copied(), flags.space_managers.contains(id))
+        };
+        let one: Vec<_> = chats.iter().map(|chat| flags(&host.chat_role_flags_of([chat.id.as_str()]), &chat.id)).collect();
+        let full: Vec<_> = chats.iter().map(|chat| flags(&all, &chat.id)).collect();
+        if host.read(|doc| doc.generation()) != before && attempt < 10 {
+            continue;
+        }
+        assert!(indexed == fresh, "seed {seed} step {step} ({what}): role-holder index is stale");
+        assert!(one == full, "seed {seed} step {step} ({what}): per-chat role flags differ from the full pass");
+        break;
+    }
 }
 
 /// One random write. Returns its name for the failure message. Writes that
@@ -271,6 +291,12 @@ fn random_write(
                 mast_proto::StandingRoleKind::Reviewer,
                 mast_proto::StandingRoleKind::Manager,
             ][rng.below(3)];
+            if rng.below(3) == 0 {
+                // Hand the chat's role on to another chat.
+                let Some(to) = rng.pick(chats).cloned() else { return "rotate role (none)" };
+                let _ = host.rotate_standing_role_for_chat(&chat, &to);
+                return "rotate role";
+            }
             let _ = host.mutate(|doc| doc.adopt_standing_role(kind, &item, &chat, &[]));
             "adopt role"
         }
