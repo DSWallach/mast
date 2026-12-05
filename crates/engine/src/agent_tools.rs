@@ -57,6 +57,7 @@ pub use await_background::{chat_job_waits, JobWait, clear_awaiting_background, d
 mod codespace;
 mod approved_build;
 mod directive_tools;
+mod lifetime_citation;
 mod agents_import_tools;
 mod living_doc_tools;
 mod spec_loop_tools;

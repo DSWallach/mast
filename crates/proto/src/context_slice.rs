@@ -41,7 +41,7 @@ If your role changes, request tools/list again for the current catalog.";
 
 /// The tools a Worker's catalog lists, in catalog order. `mast-mcp` serves the
 /// schemas; the context packet names them.
-pub const WORKER_TOOL_NAMES: [&str; 27] = [
+pub const WORKER_TOOL_NAMES: [&str; 28] = [
     "whoami",
     "get_chat",
     "read_chat",
@@ -68,6 +68,8 @@ pub const WORKER_TOOL_NAMES: [&str; 27] = [
     tools::COMMAND_STATUS,
     tools::AWAIT_BACKGROUND,
     tools::DIRECTIVE_PROPOSE,
+    // R11 (T15): every role reads the directive lifetime.
+    tools::DIRECTIVE_LIFETIME_GET,
     // A reviewer has the Worker profile, so this is its verdict tool. The engine refuses any
     // caller that is not the reviewer Mast started for the item and commit.
     tools::APPROVED_BUILD_VERDICT,
@@ -80,12 +82,12 @@ pub const WORKER_TOOL_NAMES: [&str; 27] = [
 /// A chat's role comes from the single `taskSpec` of the item it is assigned to. So a reviewer
 /// that `ReviewDispatcher` starts on a Worker's item is itself a Worker, and a Verifier on
 /// another item sees none of that item's builds. Per-chat roles are a dispatch follow-up.
-pub const VERIFIER_TOOL_NAMES: [&str; 18] = [
+pub const VERIFIER_TOOL_NAMES: [&str; 19] = [
     "whoami", "get_chat", "read_chat", "report_to_parent", tools::READ_CURRENT,
     tools::ARTIFACT_GET_PLAN, tools::ARTIFACT_RENDER_CHECK, tools::REVIEW_GET,
     tools::REVIEW_PUBLISH, tools::CONTEXT_READ_SLICE, "build_list", "build_status", "build_log",
     tools::REPORT_FRICTION, tools::BIND_CHAT_WORKTREE, tools::COMMAND_STATUS,
-    tools::AWAIT_BACKGROUND,
+    tools::AWAIT_BACKGROUND, tools::DIRECTIVE_LIFETIME_GET,
     // A Verifier reviewer records its verdict with this. The engine refuses any caller that is
     // not the reviewer Mast started for the item and commit.
     tools::APPROVED_BUILD_VERDICT,

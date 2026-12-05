@@ -16518,6 +16518,19 @@ async fn only_a_manager_or_coordinator_sets_the_directive_lifetime_and_only_on_a
     let id = recorded["directiveId"].as_str().unwrap().to_owned();
     let before = directive(&rig, &id).lapses_at().expect("a dated directive");
     push_message(&rig, CHAT, "u-lifetime", mast_doc::MessageRole::User, "Make directives last two weeks in this Space.", now_ms());
+    // The citation authorizes only what David asked for: an unrelated
+    // message, another level or another value is refused and writes nothing.
+    push_message(&rig, CHAT, "u-unrelated", mast_doc::MessageRole::User, "Looks good, ship it.", now_ms());
+    for (args, why) in [
+        (json!({ "level": "global", "hours": 1, "sourceMessageId": "u-unrelated", "idempotencyKey": "x1" }), "global lifetime"),
+        (json!({ "level": "global", "days": 14, "sourceMessageId": "u-lifetime", "idempotencyKey": "x2" }), "global lifetime"),
+        (json!({ "level": "space", "hours": 1, "sourceMessageId": "u-lifetime", "idempotencyKey": "x3" }), "does not ask for 1 h"),
+        (json!({ "level": "space", "clear": true, "sourceMessageId": "u-lifetime", "idempotencyKey": "x4" }), "does not ask to clear"),
+    ] {
+        let refused = tool(&rig, manager.token(), "directive_lifetime_set", args).await.unwrap_err();
+        assert!(refused.contains("Not set") && refused.contains(why), "{refused}");
+    }
+    assert_eq!(directive(&rig, &id).lapses_at(), Some(before), "a refused set re-dates nothing");
     let reply = tool(&rig, manager.token(), "directive_lifetime_set", set.clone()).await.unwrap();
     assert_eq!((reply["lifetime"].as_str(), reply["source"].as_str()), (Some("14 d"), Some("space")), "{reply}");
     let after = directive(&rig, &id).lapses_at().unwrap();
@@ -16529,6 +16542,9 @@ async fn only_a_manager_or_coordinator_sets_the_directive_lifetime_and_only_on_a
     // Anyone listed may read it.
     let got = tool(&rig, manager.token(), "directive_lifetime_get", json!({})).await.unwrap();
     assert_eq!((got["lifetime"].as_str(), got["space"].as_str()), (Some("14 d"), Some("14 d")), "{got}");
+    // R11: a worker (and so a reviewer) reads it too.
+    let got = tool(&rig, worker.token(), "directive_lifetime_get", json!({})).await.unwrap();
+    assert_eq!(got["lifetime"].as_str(), Some("14 d"), "{got}");
 
     // Acceptance 10: the list and the block show every in-force row's lapse.
     let list = tool(&rig, manager.token(), "directive_list", json!({})).await.unwrap();
@@ -16538,6 +16554,8 @@ async fn only_a_manager_or_coordinator_sets_the_directive_lifetime_and_only_on_a
         (Some("at"), Some(after), Some("default"), Some("space"), Some("14 d")),
         "{list}"
     );
+    // Catalogs without the get tool read the lifetime from the list.
+    assert_eq!((list["lifetime"]["lifetime"].as_str(), list["lifetime"]["source"].as_str()), (Some("14 d"), Some("space")), "{list}");
     let views = rig.core.workspace.directive_views(SPACE, now_ms());
     let block = mast_proto::directives_render::render_directive_block(
         &views,

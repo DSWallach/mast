@@ -454,9 +454,10 @@ impl AgentToolsService {
             return Err(AgentToolError::invalid(format!("status must be current, retired or all, not {status:?}")));
         }
         let space_id = &context.grant.space_id;
-        let ancestry = match non_empty(args.work_item_id).or_else(|| context.current_item_id()) {
+        let item = non_empty(args.work_item_id).or_else(|| context.current_item_id());
+        let ancestry = match &item {
             Some(item) => {
-                let (ancestry, _) = context.workspace.item_ancestry(space_id, &item);
+                let (ancestry, _) = context.workspace.item_ancestry(space_id, item);
                 if ancestry.is_empty() {
                     return Err(AgentToolError::invalid("workItemId is not an item in your Space"));
                 }
@@ -503,6 +504,9 @@ impl AgentToolsService {
         if status == "all" {
             result["rejected"] = json!(pick(&|v: &DirectiveView| matches_status(v, Some("rejected"))));
         }
+        // R11: every role reads the lifetime here, including the catalogs
+        // without `directive_lifetime_get`.
+        result["lifetime"] = lifetime_reply(&context.workspace.directive_lifetime_levels(space_id, item.as_deref()));
         Ok(result)
     }
 
@@ -522,8 +526,9 @@ impl AgentToolsService {
 
     /// `directive_lifetime_set` (D3): a Manager or Coordinator sets or
     /// clears the lifetime at one level, only on a message David typed in
-    /// its own chat asking for it (verified against the transcript). Leads,
-    /// workers and reviewers read it; they cannot set it.
+    /// its own chat asking for exactly that level and value (verified
+    /// against the transcript). Leads, workers and reviewers read it; they
+    /// cannot set it.
     pub(super) fn directive_lifetime_set(&self, context: &CallContext, arguments: &Value) -> Result<Value, AgentToolError> {
         let args: LifetimeSetArgs = parse_args(arguments)?;
         let operation_id = context.operation_id(arguments)?;
@@ -571,9 +576,16 @@ impl AgentToolsService {
         let message_id = non_empty(args.source_message_id).ok_or_else(|| {
             AgentToolError::invalid("sourceMessageId is required: cite the message where David asked for this lifetime")
         })?;
-        let (citation, _) = self
+        let (citation, evidence) = self
             .verify_cited_message(&context.grant.chat_id, message_id.trim(), args.source_excerpt.as_deref())
             .map_err(|reason| AgentToolError::invalid(format!("Not set: {reason}")))?;
+        // The citation authorizes only what David asked for: this level and
+        // this value (or a clear), unambiguously.
+        super::lifetime_citation::check_lifetime_citation(
+            &evidence,
+            &super::lifetime_citation::LifetimeRequest { level, lifetime_ms },
+        )
+        .map_err(|reason| AgentToolError::invalid(format!("Not set: {reason}")))?;
         let mutation = WorkOutlineMutation::SetDirectiveLifetime(Box::new(SetDirectiveLifetimeParams {
             space_id: context.grant.space_id.clone(),
             level,

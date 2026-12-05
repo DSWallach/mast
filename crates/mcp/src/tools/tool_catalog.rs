@@ -1067,7 +1067,7 @@ pub(crate) enum ToolCatalogProfile {
     Compact,
 }
 
-const WORKER_TOOLS: [&str; 27] = mast_proto::context_slice::WORKER_TOOL_NAMES;
+const WORKER_TOOLS: [&str; 28] = mast_proto::context_slice::WORKER_TOOL_NAMES;
 
 pub(crate) fn worker_catalog(role: Option<AgentRoleProfile>) -> bool {
     role == Some(AgentRoleProfile::Worker)
@@ -1104,14 +1104,20 @@ pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
                     | AgentRoleProfile::SpaceManager
             )
         ),
-        // D3: only a Manager or Coordinator sets the lifetime (the engine
-        // checks the role and the cited message); Leads read it. The plain
-        // (no-role), Admin, Worker and Verifier catalogs carry neither tool:
-        // the plain and Admin catalogs sit at the Antigravity total budget,
-        // and `directive_list` already shows each row's lifetime.
+        // R11: every role reads the lifetime. Workers (and so reviewers),
+        // Verifiers, Leads, Managers and Coordinators have this tool; the
+        // plain (no-role) and Admin catalogs sit at the Antigravity total
+        // budget, so they read it from `directive_list` (its `lifetime`).
+        // D3: only a Manager or Coordinator sets it (the engine checks the
+        // role and that the cited message asks for that level and value).
         agent_tool_names::DIRECTIVE_LIFETIME_GET => matches!(
             role,
-            Some(AgentRoleProfile::Lead | AgentRoleProfile::Manager | AgentRoleProfile::Coordinator)
+            Some(
+                AgentRoleProfile::Worker
+                    | AgentRoleProfile::Lead
+                    | AgentRoleProfile::Manager
+                    | AgentRoleProfile::Coordinator
+            )
         ),
         agent_tool_names::DIRECTIVE_LIFETIME_SET => matches!(
             role,

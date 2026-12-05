@@ -527,3 +527,37 @@ fn directive_resolution_window_holds_the_same_views_throughout() {
     }
     assert!(windows >= 6, "every lapse instant starts a new window ({windows})");
 }
+
+#[test]
+fn an_explicit_date_reads_as_stored_even_on_the_creation_default() {
+    // David chose creation + 7 d on a row approved 2 days in: T15 keeps it.
+    let mut record = approve(v2("d-explicit", 1, DirectiveKind::Decision, agent_source()), T0 + 2 * DAY);
+    record.expires_when = Some(DirectiveExpiry::At { at: T0 + 7 * DAY });
+    record.lapse_basis = Some(LapseBasis::Explicit);
+    assert_eq!(effective_expiry(&record), Some(DirectiveExpiry::At { at: T0 + 7 * DAY }));
+    // With no basis (a ledger-v1 approval) the creation default still reads
+    // as the default from the approval.
+    record.lapse_basis = None;
+    assert_eq!(effective_expiry(&record), Some(DirectiveExpiry::At { at: T0 + 9 * DAY }));
+}
+
+#[test]
+fn a_t15_date_on_the_creation_default_is_stored_so_older_readers_agree() {
+    let scope = DirectiveScope::space_root();
+    let kind = DirectiveKind::Decision;
+    // A 5-day lifetime, approved 2 days after creation: approval + 5 d is
+    // creation + 7 d, which a reader without lapseBasis would move to
+    // approval + 7 d. It is stored 1 ms earlier instead.
+    let approved_at = T0 + 2 * DAY;
+    let at = old_reader_safe_at(kind, &scope, T0, Some(approved_at), approved_at + 5 * DAY);
+    assert_eq!(at, T0 + 7 * DAY - 1);
+    let mut old_reader = approve(v2("d-safe", 1, kind, agent_source()), approved_at);
+    old_reader.expires_when = Some(DirectiveExpiry::At { at });
+    old_reader.lapse_basis = None;
+    assert_eq!(effective_expiry(&old_reader), Some(DirectiveExpiry::At { at }), "a pre-T15 reader reads the same date");
+    // No collision, no change: another date, an unapproved row, or a date
+    // that is the approval default anyway.
+    assert_eq!(old_reader_safe_at(kind, &scope, T0, Some(approved_at), approved_at + 3 * DAY), approved_at + 3 * DAY);
+    assert_eq!(old_reader_safe_at(kind, &scope, T0, None, T0 + 7 * DAY), T0 + 7 * DAY);
+    assert_eq!(old_reader_safe_at(kind, &scope, T0, Some(T0), T0 + 7 * DAY), T0 + 7 * DAY);
+}

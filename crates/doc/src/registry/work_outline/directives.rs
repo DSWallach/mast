@@ -38,7 +38,7 @@ use mast_proto::directives::{
     DismissDirectiveCopyParams, ExpireDirectiveParams, ProposeDirectiveParams,
     RecordDirectiveCopyParams, RecordDirectiveSetRevisionParams, RetireDirectiveCopyParams,
     LEDGER_VERSION_2, RetirementOutcome, ReviewDirectivesParams, current_entries, default_lapse_for, effective_expiry,
-    in_project_set, label_for, renewed_lapse_for, LapseBasis,
+    in_project_set, label_for, old_reader_safe_at, renewed_lapse_for, LapseBasis,
     limits as dlimits, resolution_window, resolve_directives, retire_target, roles as droles, set_hash,
     supersedes_cycle,
 };
@@ -164,6 +164,7 @@ fn approval_lapse(
         if at <= now_ms {
             return Err(invalid("A lapse time must be in the future"));
         }
+        let at = old_reader_safe_at(record.kind, &record.scope, record.created_at, Some(now_ms), at);
         return Ok(Some(lapse_fields(&DirectiveExpiry::At { at }, Some(&LapseBasis::Explicit))));
     }
     if was_approved
@@ -174,7 +175,12 @@ fn approval_lapse(
     {
         return Ok(None);
     }
-    let lapse = default_lapse_for(record.kind, &record.scope, true, now_ms, lifetime_ms);
+    let lapse = match default_lapse_for(record.kind, &record.scope, true, now_ms, lifetime_ms) {
+        DirectiveExpiry::At { at } => DirectiveExpiry::At {
+            at: old_reader_safe_at(record.kind, &record.scope, record.created_at, Some(now_ms), at),
+        },
+        other => other,
+    };
     let basis = lifetime::default_basis(record.kind, &lapse, now_ms);
     Ok(Some(lapse_fields(&lapse, basis.as_ref())))
 }
@@ -1011,17 +1017,25 @@ impl RegistryDoc {
                     if !record.is_v2() || !view.in_force() {
                         return Err(invalid(format!("{} cannot be renewed: it is not in force", view.label)));
                     }
-                    let Some(DirectiveExpiry::At { at }) = &effective_expiry(record) else {
+                    let Some(DirectiveExpiry::At { .. }) = &effective_expiry(record) else {
                         return Err(invalid(format!(
                             "{} lapses when its work item completes; there is no date to renew",
                             view.label
                         )));
                     };
-                    // D4: a renewal adds the resolved lifetime (24 hours for
-                    // an override) and puts the row back on the lifetime.
+                    // D4: a renewal resets the row to the configured window
+                    // from now (24 hours for an override) and puts it back on
+                    // the lifetime, anchored at the renewal.
                     let lifetime_ms = self.directive_lifetime_of(record).ms;
-                    let renewed = DirectiveExpiry::At { at: renewed_lapse_for(record.kind, *at, lifetime_ms) };
-                    let basis = lifetime::default_basis(record.kind, &renewed, *at);
+                    let at = old_reader_safe_at(
+                        record.kind,
+                        &record.scope,
+                        record.created_at,
+                        record.approval.as_ref().map(|a| a.at),
+                        renewed_lapse_for(record.kind, now_ms, lifetime_ms),
+                    );
+                    let renewed = DirectiveExpiry::At { at };
+                    let basis = lifetime::default_basis(record.kind, &renewed, now_ms);
                     plan.push(Planned::update(KIND_DIRECTIVES, &record.id, lapse_fields(&renewed, basis.as_ref())));
                 }
                 DirectiveDecisionAction::Seen => {

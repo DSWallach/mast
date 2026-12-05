@@ -25,6 +25,7 @@
 //! | ledger v2, in force, dated, no `lapseBasis`, an override | `explicit` |
 //! | the same, not an override, `at − 7 d` is its creation, approval or the T5 migration time | `default` with that anchor (and the date the row read as, when an approval on an older device left the creation default stored) |
 //! | the same, any other date (a user-set date, a renewed row) | `explicit` |
+//! | `default`, approved after its anchor, `at` off the lifetime in force (and not an older peer's approval or Renew, below) | `explicit` (an older peer stored a date the user chose) |
 //! | `default`, `at ≠ anchor + resolved lifetime` | `at = anchor + lifetime` |
 //! | item-tied, commit-tied, legacy kinds, rows not in force | nothing |
 //!
@@ -33,10 +34,15 @@
 //! approval that stored `approval + 7 d` moves the anchor to the approval,
 //! and a Renew that stored `anchor + lifetime + 7 d` re-anchors on the date
 //! it renewed from.
+//!
+//! An `at` written on an approved row goes through
+//! [`old_reader_safe_at`]: it is stored 1 ms earlier when it would equal the
+//! creation default, which a reader without `lapseBasis` takes for "not
+//! re-dated at approval".
 
 use mast_proto::directives::{
     DirectiveLifetime, DirectiveLifetimeLevel, DirectiveStatus, LapseBasis, LifetimeSource, MIGRATION_REVISION_REASON,
-    SetDirectiveLifetimeParams, check_lifetime_ms, format_duration_ms,
+    SetDirectiveLifetimeParams, check_lifetime_ms, format_duration_ms, old_reader_safe_at,
 };
 
 use super::*;
@@ -227,6 +233,7 @@ impl RegistryDoc {
             .map(|r| r.created_at)
             .collect();
         let mut lifetimes: BTreeMap<Option<String>, i64> = BTreeMap::new();
+        let mut lifetimes_in_force: BTreeMap<Option<String>, i64> = BTreeMap::new();
         let mut plan = Vec::new();
         for record in &records {
             if !record.is_v2() || record.kind.is_legacy() || record.kind == DirectiveKind::Unknown {
@@ -268,25 +275,49 @@ impl RegistryDoc {
                 let lifetime = *lifetimes.entry(item.clone()).or_insert_with(|| {
                     self.lifetime_levels_with(space_id, item.as_deref(), pending).resolved.ms
                 });
+                // The lifetime in force before this write (the same as
+                // `lifetime` outside a setting change).
+                let in_force = match pending {
+                    None => lifetime,
+                    Some(_) => *lifetimes_in_force
+                        .entry(item.clone())
+                        .or_insert_with(|| self.lifetime_levels_with(space_id, item.as_deref(), None).resolved.ms),
+                };
+                let approval_at = record.approval.as_ref().map(|a| a.at);
+                let target = |anchor: i64, lifetime: i64| {
+                    old_reader_safe_at(record.kind, &record.scope, record.created_at, approval_at, anchor.saturating_add(lifetime))
+                };
                 let mut anchor = stored_anchor;
-                // Only the reconcile reads a legacy peer's writes: while a
-                // setting changes, a row at `anchor + old lifetime` can equal
-                // `anchor + new lifetime + 7 d` (14 d to 7 d) without being a
-                // legacy Renew.
-                if legacy_peers && pending.is_none() {
-                    match &record.approval {
-                        Some(approval)
-                            if approval.at > anchor && current == approval.at.saturating_add(dlimits::LAPSE_MS) =>
-                        {
-                            anchor = approval.at;
-                        }
-                        _ if current == anchor.saturating_add(lifetime).saturating_add(dlimits::LAPSE_MS) => {
-                            anchor = current.saturating_sub(dlimits::LAPSE_MS);
-                        }
-                        _ => {}
-                    }
+                let approved_since = approval_at.filter(|at| *at > stored_anchor);
+                if legacy_peers && let Some(approved) = approved_since
+                    && current == approved.saturating_add(dlimits::LAPSE_MS)
+                {
+                    // An older peer's approval: it stored approval + 7 d.
+                    anchor = approved;
+                } else if legacy_peers
+                    && pending.is_none()
+                    && current == anchor.saturating_add(lifetime).saturating_add(dlimits::LAPSE_MS)
+                {
+                    // An older peer's Renew added 7 d. Only the reconcile
+                    // reads it: while a setting changes, a row at `anchor +
+                    // old lifetime` can equal `anchor + new lifetime + 7 d`
+                    // (14 d to 7 d) without being a legacy Renew.
+                    anchor = current.saturating_sub(dlimits::LAPSE_MS);
+                } else if approved_since.is_some()
+                    && record.lapse_basis.is_some()
+                    && current != target(anchor, in_force)
+                    && current != anchor.saturating_add(in_force)
+                {
+                    // Approved after its anchor with a date off the lifetime:
+                    // an approval on this version re-anchors or writes
+                    // `explicit`, so a peer without lapseBasis wrote it with
+                    // a date the user chose. Keep that date.
+                    fields.insert("lapseBasis".to_owned(), basis_value(&LapseBasis::Explicit));
+                    report.based.push(record.id.clone());
+                    plan.push(Planned::update(KIND_DIRECTIVES, &record.id, fields));
+                    continue;
                 }
-                let at = anchor.saturating_add(lifetime);
+                let at = target(anchor, lifetime);
                 if at != current || anchor != stored_anchor {
                     fields.insert(
                         "expiresWhen".to_owned(),

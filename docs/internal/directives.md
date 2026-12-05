@@ -95,8 +95,8 @@ written by a v2 host; rows without it are legacy and resolve exactly as before.
    approval the registry rewrites `expiresWhen` in the same update as
    `approval` (`default_lapse`), unless the row was already approved or its
    lapse is `itemCompleted`/`commitLanded`; the user may pass `expiresAt`
-   instead. **Renew** (`renew`) adds 7 days to an `at` lapse (24 hours for an
-   override). Older peers read the stored `at` and agree. A row approved on a
+   instead. **Renew** (`renew`) restarts an `at` lapse from the renewal: the
+   resolved lifetime (T15) from now, 24 hours for an override. Older peers read the stored `at` and agree. A row approved on a
    ledger-v1 device carries only the `approval`; when its stored lapse is
    still the unapproved creation default, the resolver reads it as the
    default from the approval (`effective_expiry`): an override lapses 24 hours
@@ -120,10 +120,12 @@ Overrides keep 24 h after approval (D-106), and item-scoped rows keep `itemCompl
 
 Each `at` lapse records `lapseBasis`:
 
-- `{kind: default, anchor}` means `at = anchor + lifetime`. The anchor is the creation, approval or renewal time. Renew sets the anchor to the current date and adds one lifetime.
+- `{kind: default, anchor}` means `at = anchor + lifetime`. The anchor is the creation, approval or renewal time. Renew (D4) sets the anchor to the renewal time and `at` to it plus the resolved lifetime.
 - `{kind: explicit}` is a user-set date, a caller-given date or an override. It never moves.
 
-Rows tied to an item or a commit, and legacy kinds, carry no basis. `effective_expiry` trusts a stored default-basis `expiresWhen` as is.
+Rows tied to an item or a commit, and legacy kinds, carry no basis. `effective_expiry` reads any row with a basis as stored (an `explicit` date equal to the creation default is not moved to the approval default).
+
+A reader without `lapseBasis` (before T15) reads an approved row whose stored `at` is still the creation default as the default from the approval. So every `at` written on an approved row goes through `old_reader_safe_at`: when it equals the creation default but means another date (a 5 d lifetime approved 2 days in stores creation + 7 d), it is stored 1 ms earlier, and both versions read the same date.
 
 `setDirectiveLifetime {spaceId, level, workItemId?, lifetimeMs?, citation?, operationId}` writes the level's row:
 
@@ -131,13 +133,14 @@ Rows tied to an item or a commit, and legacy kinds, carry no basis. `effective_e
 - `directiveLifetimeSetBy {by, source, at}`;
 - an op ring `directiveLifetimeOps` (16 entries), so a retry applies once.
 
-In the same batch it re-dates every default-basis row in force that resolves through the level; a global change covers every live Space. The user may call it. An agent may call it only with a `userMessage` citation of its own chat (`authorize_agent_directive`), and the engine tool also requires a Manager, or a parentless chat with live workers (D3). The system is refused.
+In the same batch it re-dates every default-basis row in force that resolves through the level; a global change covers every live Space. The user may call it. An agent may call it only with a `userMessage` citation of its own chat (`authorize_agent_directive`), and the engine tool also requires a Manager or Coordinator, or a roleless chat with live workers (D3). The engine checks that the cited message (or the quoted `sourceExcerpt`) asks for that level and that value or a clear: it names the level (global, everywhere, all spaces; Space; item, ticket, task), and only that level, and the duration (digits or number words with h, day, week, fortnight, month), and no other duration. Anything else is refused, so the coordinator asks David to confirm. The system is refused.
 
 `reconcileDirectiveLapses` (system only; the host runs it in the card loop through `crates/engine/src/directives/lapse.rs` after the T5 migration, read-first with `directive_lapse_reconcile_preview`) is both the upgrade pass and the safety net:
 
 - A row in force with no basis gets one. An override is `explicit`. Otherwise, when `at - 7 d` equals its creation, approval or a T5 migration revision time, it is `default` with that anchor; the date the row read as is written alongside, so a v1-device approval keeps its date. Any other date is `explicit`.
+- A default-basis row approved after its anchor whose `at` is off the lifetime in force (before a pending change) becomes `explicit`, keeping its date: an approval on this version re-anchors or writes `explicit`, so a peer without `lapseBasis` stored a date the user chose. `setDirectiveLifetime` applies this too. The older-peer readings below are tried first.
 - A default-basis row whose `at` differs from anchor + the resolved lifetime is re-stamped.
-- While a recently seen paired device lacks `directive-lifetime-v1`, its writes are read for what they meant. An approval that stored `approval + 7 d` re-anchors at the approval. A Renew that stored `anchor + lifetime + 7 d` re-anchors at the date it renewed from. Only the reconcile applies this reading, never `setDirectiveLifetime`: when the lifetime is cut from 14 d to 7 d, a row at `anchor + 14 d` would look like a legacy Renew.
+- While a recently seen paired device lacks `directive-lifetime-v1`, its writes are read for what they meant. An approval that stored `approval + 7 d` re-anchors at the approval (also during `setDirectiveLifetime`). A Renew that stored `anchor + lifetime + 7 d` re-anchors at the date it renewed from. Only the reconcile applies the Renew reading, never `setDirectiveLifetime`: when the lifetime is cut from 14 d to 7 d, a row at `anchor + 14 d` would look like a legacy Renew.
 
 The pass is idempotent: a second run writes nothing.
 

@@ -39,8 +39,8 @@ An unapproved `override` is shown but has **no effect** until you approve it.
 Every directive carries the date it lapses, so every device agrees on it:
 
 - A directive scoped to one item lapses when that item completes.
-- Any other directive lapses one *directive lifetime* after you approve it (or, while unapproved, after it was recorded). The lifetime is 7 days unless you change it. **Renew** adds one lifetime (pending: no button sends Renew yet).
-- An `override` lapses 24 hours after you approve it, unless you set another time when approving. **Renew** adds 24 hours (pending). An override scoped to one item also lapses when that item completes.
+- Any other directive lapses one *directive lifetime* after you approve it (or, while unapproved, after it was recorded). The lifetime is 7 days unless you change it. **Renew** restarts it: the directive lapses one lifetime after you renew (pending: no button sends Renew yet).
+- An `override` lapses 24 hours after you approve it, unless you set another time when approving. **Renew** makes it lapse 24 hours after you renew (pending). An override scoped to one item also lapses when that item completes.
 - An agent can only pick its own item's completion, or a time within the lifetime.
 
 #### The directive lifetime
@@ -51,7 +51,7 @@ You can set the lifetime, from 1 hour to 90 days, in three places. The most spec
 2. The Space.
 3. Globally, for every Space.
 
-With none of these set, the lifetime is 7 days. The setting in the app is pending. Until it arrives, ask a Manager or Coordinator in chat: it can set the lifetime only on your own message asking for it. Leads can read the lifetime but not change it; workers and reviewers can do neither.
+With none of these set, the lifetime is 7 days. The setting in the app is pending. Until it arrives, ask a Manager or Coordinator in chat: it can set the lifetime only on your own message asking for that level and that length (for example "make directives last two weeks in this Space"); if your message is unclear it asks you to confirm. Everyone else, Leads, workers and reviewers included, can read the lifetime but not change it.
 
 When you change the lifetime, every directive in force that is on the lifetime moves to its start plus the new lifetime. The start is when it was recorded, approved or renewed. A directive whose new date has already passed lapses. These keep their date:
 

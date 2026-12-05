@@ -282,16 +282,17 @@ pub fn default_lapse_for(
 
 /// The lapse in effect for `record`.
 ///
-/// A row whose `lapseBasis` is `default` (T15) reads as stored: the writer
-/// (and the host's reconcile) keep its `at` at anchor plus the resolved
-/// lifetime. Any other ledger-v2 row approved on a device that does not write
+/// A row with a `lapseBasis` (T15) reads as stored: a `default` row's `at`
+/// is kept at anchor plus the resolved lifetime by the writer and the host's
+/// reconcile, and an `explicit` date was chosen on purpose, even when it
+/// equals the creation default. Any other ledger-v2 row approved on a device that does not write
 /// the approval-time lapse (a ledger-v1 device writes only the approval)
 /// still stores its creation default; it reads as the default from the
 /// approval instead, so an approved override still lapses 24 hours after
 /// approval and any other row 7 days after it. Legacy rows are as stored.
 pub fn effective_expiry(record: &DirectiveRecord) -> Option<DirectiveExpiry> {
     let stored = record.expires_when.clone();
-    if !record.is_v2() || matches!(record.lapse_basis, Some(LapseBasis::Default { .. })) {
+    if !record.is_v2() || matches!(record.lapse_basis, Some(LapseBasis::Default { .. } | LapseBasis::Explicit)) {
         return stored;
     }
     let Some(approval) = &record.approval else { return stored };
@@ -299,6 +300,29 @@ pub fn effective_expiry(record: &DirectiveRecord) -> Option<DirectiveExpiry> {
         return Some(default_lapse(record.kind, &record.scope, true, approval.at));
     }
     stored
+}
+
+/// The `at` to store on an approved ledger-v2 row so a reader without
+/// `lapseBasis` (before T15) reads the same date. Such a reader takes a
+/// stored creation default on an approved row for "not re-dated at
+/// approval" and reads the approval default instead (see
+/// [`effective_expiry`]). When `at` equals the creation default but means
+/// another date than the approval default (a 5-day lifetime approved 2 days
+/// after creation stores creation + 7 days), it is stored 1 ms earlier.
+/// `approval_at` is the approval in effect once the write lands.
+pub fn old_reader_safe_at(
+    kind: DirectiveKind,
+    scope: &DirectiveScope,
+    created_at: i64,
+    approval_at: Option<i64>,
+    at: i64,
+) -> i64 {
+    let Some(approval_at) = approval_at else { return at };
+    let stored = DirectiveExpiry::At { at };
+    if default_lapse(kind, scope, false, created_at) != stored || default_lapse(kind, scope, true, approval_at) == stored {
+        return at;
+    }
+    at.saturating_sub(1)
 }
 
 /// Renew under the built-in lifetime: see [`renewed_lapse_for`].

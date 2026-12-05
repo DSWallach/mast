@@ -781,25 +781,26 @@ mod catalog_tests {
                 assert_eq!(tool_visible(role, name), visible, "{name} for {role:?}");
             }
         }
-        // T15 (D3): the lifetime is read by Leads, Managers and Coordinators
-        // and set only by a Manager or Coordinator; neither tool costs the
-        // plain, Admin, Worker or Verifier catalogs (Antigravity budget).
+        // T15: every role reads the lifetime (R11): the tool for Workers,
+        // Verifiers, Leads, Managers and Coordinators, `directive_list` for
+        // the plain and Admin catalogs (Antigravity budget). Only a Manager
+        // or Coordinator sets it (D3).
         let get = mast_proto::agent_tools::tools::DIRECTIVE_LIFETIME_GET;
         let set = mast_proto::agent_tools::tools::DIRECTIVE_LIFETIME_SET;
         for (role, get_visible, set_visible) in [
             (None, false, false),
-            (Some(Worker), false, false),
+            (Some(Worker), true, false),
             (Some(Lead), true, false),
             (Some(Manager), true, true),
             (Some(Coordinator), true, true),
             (Some(Admin), false, false),
-            (Some(Verifier), false, false),
+            (Some(Verifier), true, false),
         ] {
             assert_eq!(tool_visible(role, get), get_visible, "{get} for {role:?}");
             assert_eq!(tool_visible(role, set), set_visible, "{set} for {role:?}");
         }
         // The Verifier catalog is unchanged by the ledger. It gains only the reviewer's verdict tool.
-        assert_eq!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.len(), 18);
+        assert_eq!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.len(), 19);
         assert!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&mast_proto::agent_tools::tools::APPROVED_BUILD_VERDICT));
         assert!(!mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&mast_proto::agent_tools::tools::APPROVED_BUILD_CONTROL));
         let tools = Tools::new(Arc::new(Mast::with_client(

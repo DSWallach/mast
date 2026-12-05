@@ -1102,7 +1102,7 @@ fn directive_space_root_row_lapses_7_days_after_approval_and_renew_moves_it() {
     assert!(matches!(view_at(&doc, &id, lapse).status, DirectiveStatus::Expired { .. }));
 
     user_at(&mut doc, review("renew", vec![decide(&id, DirectiveDecisionAction::Renew)], None), lapse - HOUR).unwrap();
-    assert_eq!(view_at(&doc, &id, lapse).expires_when, Some(DirectiveExpiry::At { at: lapse + 7 * DAY }));
+    assert_eq!(view_at(&doc, &id, lapse).expires_when, Some(DirectiveExpiry::At { at: lapse - HOUR + 7 * DAY }));
     assert_eq!(view_at(&doc, &id, lapse).status, DirectiveStatus::Active);
     // Renew is the user's: agents cannot.
     let renew = review("renew-agent", vec![decide(&id, DirectiveDecisionAction::Renew)], None);
@@ -1899,7 +1899,7 @@ fn lifetime_shortening_moves_default_rows_in_one_batch_and_can_expire_them() {
 }
 
 #[test]
-fn lifetime_renew_adds_the_lifetime_and_approval_starts_it() {
+fn lifetime_renew_restarts_the_lifetime_from_now_and_approval_starts_it() {
     let mut doc = doc_with_spaces("dev-a");
     apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(2 * DAY), "s")).unwrap();
     let w = item(&mut doc, "op-w", None);
@@ -1908,8 +1908,15 @@ fn lifetime_renew_adds_the_lifetime_and_approval_starts_it() {
     let approved_at = NOW + HOUR;
     user_at(&mut doc, review("rv", vec![decide(&id, DirectiveDecisionAction::Approve)], None), approved_at).unwrap();
     assert_eq!(view_at(&doc, &id, approved_at).expires_when, Some(DirectiveExpiry::At { at: approved_at + 2 * DAY }));
-    user_at(&mut doc, review("renew", vec![decide(&id, DirectiveDecisionAction::Renew)], None), approved_at + DAY).unwrap();
-    assert_eq!(view_at(&doc, &id, approved_at).expires_when, Some(DirectiveExpiry::At { at: approved_at + 4 * DAY }));
+    // D4: Renew resets to the configured window from the renewal, not from
+    // the old lapse, and anchors there.
+    let renewed_at = approved_at + DAY;
+    user_at(&mut doc, review("renew", vec![decide(&id, DirectiveDecisionAction::Renew)], None), renewed_at).unwrap();
+    assert_eq!(view_at(&doc, &id, renewed_at).expires_when, Some(DirectiveExpiry::At { at: renewed_at + 2 * DAY }));
+    assert_eq!(record_of(&doc, &id).lapse_basis, Some(LapseBasis::Default { anchor: renewed_at }));
+    // A later lifetime change moves it from the renewal.
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(5 * DAY), "s5")).unwrap();
+    assert_eq!(view_at(&doc, &id, renewed_at).expires_when, Some(DirectiveExpiry::At { at: renewed_at + 5 * DAY }));
 }
 
 #[test]
@@ -2001,4 +2008,112 @@ fn lifetime_reconcile_restamps_a_peer_row_once() {
     assert_eq!(report.restamped, vec![id.clone()]);
     assert_eq!(view(&doc, &id).expires_when, Some(DirectiveExpiry::At { at: NOW + 14 * DAY }));
     assert!(!doc.reconcile_directive_lapses(SPACE, NOW).unwrap().wrote());
+}
+
+/// A pre-T15 ledger-v2 peer (dev-b) seen recently: its writes leave
+/// `lapseBasis` as it was.
+fn with_pre_t15_peer(doc: &mut RegistryDoc) {
+    doc.upsert_device(&peer("dev-b", "old laptop", Some(HOUR), true)).unwrap();
+}
+
+/// What a pre-T15 peer's ReviewDirectives Approve writes: the approval and
+/// `expiresWhen`, nothing else.
+fn old_peer_approve(doc: &mut RegistryDoc, id: &str, approved_at: i64, at: i64) {
+    let approval = json!({ "by": actor_row_value(&user("dev-b")), "at": approved_at });
+    doc.commit(
+        vec![Planned::update(
+            KIND_DIRECTIVES,
+            id,
+            BTreeMap::from([
+                ("approval".to_owned(), approval),
+                ("expiresWhen".to_owned(), serde_json::to_value(DirectiveExpiry::At { at }).unwrap()),
+            ]),
+        )],
+        &[],
+    )
+    .unwrap();
+}
+
+#[test]
+fn lifetime_keeps_a_date_a_pre_t15_peer_set() {
+    let mut doc = doc_with_spaces("dev-a");
+    with_pre_t15_peer(&mut doc);
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(14 * DAY), "s")).unwrap();
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let id = directive_id(apply_as(&mut doc, &agent("c1"), propose_kind("d", DirectiveKind::Decision, DirectiveScope::space_root(), None)));
+    assert_eq!(record_of(&doc, &id).lapse_basis, Some(LapseBasis::Default { anchor: NOW }));
+    // David approves on the old peer and picks 30 days.
+    let approved_at = NOW + HOUR;
+    let chosen = approved_at + 30 * DAY;
+    old_peer_approve(&mut doc, &id, approved_at, chosen);
+
+    let report = doc.reconcile_directive_lapses(SPACE, approved_at).unwrap();
+    assert!(report.restamped.is_empty(), "{report:?}");
+    assert_eq!(record_of(&doc, &id).lapse_basis, Some(LapseBasis::Explicit));
+    assert_eq!(view_at(&doc, &id, approved_at).expires_when, Some(DirectiveExpiry::At { at: chosen }));
+    // A lifetime change leaves David's date, and the reconcile settles.
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(3 * DAY), "s3")).unwrap();
+    assert_eq!(view_at(&doc, &id, approved_at).expires_when, Some(DirectiveExpiry::At { at: chosen }));
+    assert!(!doc.reconcile_directive_lapses(SPACE, approved_at).unwrap().wrote());
+}
+
+#[test]
+fn lifetime_keeps_a_pre_t15_date_even_when_the_setting_changes_first() {
+    // The old peer's write lands, then a setting change runs before any
+    // reconcile: the change must not re-date it either.
+    let mut doc = doc_with_spaces("dev-a");
+    with_pre_t15_peer(&mut doc);
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let id = directive_id(apply_as(&mut doc, &agent("c1"), propose_kind("d", DirectiveKind::Decision, DirectiveScope::space_root(), None)));
+    let chosen = NOW + HOUR + 30 * DAY;
+    old_peer_approve(&mut doc, &id, NOW + HOUR, chosen);
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(3 * DAY), "s3")).unwrap();
+    assert_eq!(record_of(&doc, &id).lapse_basis, Some(LapseBasis::Explicit));
+    assert_eq!(view_at(&doc, &id, NOW).expires_when, Some(DirectiveExpiry::At { at: chosen }));
+}
+
+#[test]
+fn lifetime_reads_a_pre_t15_default_approval_as_on_the_lifetime() {
+    // The old peer approves without a date (it stores approval + 7 d): the
+    // row stays on the lifetime, anchored at the approval.
+    let mut doc = doc_with_spaces("dev-a");
+    with_pre_t15_peer(&mut doc);
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(14 * DAY), "s")).unwrap();
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let id = directive_id(apply_as(&mut doc, &agent("c1"), propose_kind("d", DirectiveKind::Decision, DirectiveScope::space_root(), None)));
+    let approved_at = NOW + HOUR;
+    old_peer_approve(&mut doc, &id, approved_at, approved_at + 7 * DAY);
+    doc.reconcile_directive_lapses(SPACE, approved_at).unwrap();
+    assert_eq!(record_of(&doc, &id).lapse_basis, Some(LapseBasis::Default { anchor: approved_at }));
+    assert_eq!(view_at(&doc, &id, approved_at).expires_when, Some(DirectiveExpiry::At { at: approved_at + 14 * DAY }));
+}
+
+#[test]
+fn lifetime_dates_on_the_creation_default_are_stored_so_pre_t15_readers_agree() {
+    // 5 days, approved 2 days after creation: approval + 5 d is creation +
+    // 7 d, which a reader without lapseBasis reads as approval + 7 d. It is
+    // stored 1 ms earlier, and the reconcile leaves it there.
+    let mut doc = doc_with_spaces("dev-a");
+    apply(&mut doc, set_lifetime(DirectiveLifetimeLevel::Space, None, Some(5 * DAY), "s")).unwrap();
+    let w = item(&mut doc, "op-w", None);
+    assign(&mut doc, "as-1", "c1", &w);
+    let id = directive_id(apply_as(&mut doc, &agent("c1"), propose_kind("d", DirectiveKind::Decision, DirectiveScope::space_root(), None)));
+    let approved_at = NOW + 2 * DAY;
+    user_at(&mut doc, review("rv", vec![decide(&id, DirectiveDecisionAction::Approve)], None), approved_at).unwrap();
+    let stored = NOW + 7 * DAY - 1;
+    assert_eq!(record_of(&doc, &id).expires_when, Some(DirectiveExpiry::At { at: stored }));
+    let mut pre_t15 = record_of(&doc, &id);
+    pre_t15.lapse_basis = None;
+    assert_eq!(mast_proto::directives::effective_expiry(&pre_t15), Some(DirectiveExpiry::At { at: stored }));
+    assert!(!doc.reconcile_directive_lapses(SPACE, approved_at).unwrap().wrote());
+    // David's explicit date on the creation default is kept the same way.
+    let other = directive_id(apply_as(&mut doc, &agent("c1"), propose_kind("e", DirectiveKind::Decision, DirectiveScope::space_root(), None)));
+    let mut pick = decide(&other, DirectiveDecisionAction::Approve);
+    pick.expires_at = Some(NOW + 7 * DAY);
+    user_at(&mut doc, review("rv2", vec![pick], None), approved_at).unwrap();
+    assert_eq!(record_of(&doc, &other).lapse_basis, Some(LapseBasis::Explicit));
+    assert_eq!(view_at(&doc, &other, approved_at).expires_when, Some(DirectiveExpiry::At { at: stored }));
 }
