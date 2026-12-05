@@ -4604,10 +4604,15 @@ mod shared_watcher_tests {
             #[cfg(target_os = "linux")]
             {
                 let deadline = std::time::Instant::now() + Duration::from_secs(3);
-                while native_counts().1 > before.1 && std::time::Instant::now() < deadline {
+                // The fd closes before the notify thread exits; wait for both so
+                // the next case's baseline doesn't count this watcher's thread.
+                let settled = |counts: (usize, usize, usize)| counts.0 <= before.0 && counts.1 <= before.1;
+                while !settled(native_counts()) && std::time::Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                assert_eq!(native_counts().1, before.1, "watcher instance did not close");
+                let counts = native_counts();
+                assert_eq!(counts.1, before.1, "watcher instance did not close");
+                assert_eq!(counts.0, before.0, "notify thread did not exit");
             }
         }
     }
