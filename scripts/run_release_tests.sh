@@ -225,6 +225,15 @@ if [ $status = 0 ]; then
   else
     status=1
   fi
+  # Wall-clock budgets, enforced only under the nextest `budget` profile (one test at a time, no
+  # default filter): in the parallel suites they print their times but do not fail on a loaded host.
+  latency_budgets='(binary(engine) & test(/^work_outline_rpc::mutations_stay_fast_on_a_large_local_registry$/)) | (package(mast-engine) & kind(lib) & test(/^workspace_files::symbols::tests::checkout_index_budget_and_no_changes$/)) | (package(mast-engine) & kind(lib) & test(/^workspace_host::tests::archive_publish_stays_cheap_on_a_large_registry$/)) | (package(mast-ui) & kind(lib) & test(/::layout_budget_reuses_revision_and_bucket$/))'
+  latency_budget=(cargo nextest run --profile budget -p mast-engine -p mast-ui --no-capture -E "$latency_budgets")
+  if run_step "Latency budget compile" with_time_limit "${latency_budget[@]}" --no-run; then
+    run_step "Latency budget tests" budget_test "${latency_budget[@]}" || status=1
+  else
+    status=1
+  fi
   if [ "$status" = 0 ]; then
     budget_json="$(python3 -I - "$budget_log" <<'PY'
 import json, re, sys

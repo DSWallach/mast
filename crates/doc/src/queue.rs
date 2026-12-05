@@ -195,6 +195,29 @@ pub fn queued_message_prompt(text: &str, attachments: &[String]) -> String {
     format!("{body}{trailer}")
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    /// The docs whose queue lock this thread holds (debug builds only).
+    static QUEUE_LOCKS_HELD: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A held `queue_mutation`; see [`SessionDoc::lock_queue`].
+struct QueueLock<'a> {
+    _guard: std::sync::MutexGuard<'a, ()>,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    doc: usize,
+}
+
+impl Drop for QueueLock<'_> {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        QUEUE_LOCKS_HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some(at) = held.iter().rposition(|doc| *doc == self.doc) { held.swap_remove(at); }
+        });
+    }
+}
+
 impl SessionDoc {
     // The independent map survives a queue take followed by a failed
     // dispatch and reinsert. Older session snapshots omit it.
@@ -214,7 +237,7 @@ impl SessionDoc {
     }
 
     pub fn finish_recovered_steer_dispatch(&self, id: &str) -> Result<(), DocError> {
-        let _queue = self.queue_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         if self.is_recovered_steer(id) {
             self.doc().get_map("queuedSteerRecovery").delete(id)?;
             self.doc().commit();
@@ -231,7 +254,7 @@ impl SessionDoc {
         pin: Option<&mast_proto::InstructionRevisionPin>,
         reset_confirmed: bool,
     ) -> Result<(), DocError> {
-        let _queue = self.queue_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         if item.id.trim().is_empty() || item.text.trim().is_empty()
             || !matches!(&item.delivery_gate, Some(QueueDeliveryGate::ReviewRequired { .. }))
         {
@@ -239,7 +262,7 @@ impl SessionDoc {
         }
         let queue = self.doc().get_movable_list("queue");
         if let Some(found) = index_of(&queue, &item.id) {
-            let rows = self.read_queue()?;
+            let rows = self.read_queue_locked()?;
             let mut matching = rows.iter().filter(|row| row.id == item.id);
             let existing = matching.next();
             let Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) = queue.get(found) else {
@@ -300,7 +323,30 @@ impl SessionDoc {
     }
 
     /// The queue in send order. Malformed rows skip rather than poison the read.
+    /// Take `queue_mutation`. It is not re-entrant: a debug build panics when
+    /// this thread already holds this doc's queue lock, where a release build
+    /// would deadlock.
+    fn lock_queue(&self) -> QueueLock<'_> {
+        let doc = self as *const Self as usize;
+        #[cfg(debug_assertions)]
+        QUEUE_LOCKS_HELD.with(|held| {
+            assert!(!held.borrow().contains(&doc), "queue_mutation taken again on the thread that holds it");
+        });
+        let guard = self.queue_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(debug_assertions)]
+        QUEUE_LOCKS_HELD.with(|held| held.borrow_mut().push(doc));
+        QueueLock { _guard: guard, doc }
+    }
+
     pub fn read_queue(&self) -> Result<Vec<QueuedMessage>, DocError> {
+        // A writer adds a row's map before it fills it in, and this process
+        // sees that half-written row at once: read under the same lock.
+        let _queue = self.lock_queue();
+        self.read_queue_locked()
+    }
+
+    /// [`Self::read_queue`] for a caller that already holds `queue_mutation`.
+    fn read_queue_locked(&self) -> Result<Vec<QueuedMessage>, DocError> {
         let raw = self
             .doc()
             .get_movable_list("queue")
@@ -315,10 +361,7 @@ impl SessionDoc {
 
     /// Append to the back of the queue.
     pub fn push_queued(&self, item: &QueuedMessage) -> Result<(), DocError> {
-        let _queue = self
-            .queue_mutation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         if item.id.trim().is_empty() {
             return Err(DocError::Schema("queued message id required".into()));
         }
@@ -337,10 +380,7 @@ impl SessionDoc {
     /// the back of the queue, so a failed "send now" doesn't demote the message
     /// the user just called urgent.
     pub fn insert_queued(&self, index: usize, item: &QueuedMessage) -> Result<(), DocError> {
-        let _queue = self
-            .queue_mutation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         if item.id.trim().is_empty() {
             return Err(DocError::Schema("queued message id required".into()));
         }
@@ -361,10 +401,7 @@ impl SessionDoc {
         if text.trim().is_empty() {
             return self.remove_queued(id);
         }
-        let _queue = self
-            .queue_mutation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         let queue = self.doc().get_movable_list("queue");
         let Some(index) = index_of(&queue, id) else {
             return Ok(false);
@@ -397,10 +434,7 @@ impl SessionDoc {
         id: &str,
         gate: Option<&QueueDeliveryGate>,
     ) -> Result<bool, DocError> {
-        let _queue = self
-            .queue_mutation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         let queue = self.doc().get_movable_list("queue");
         let Some(index) = index_of(&queue, id) else {
             return Ok(false);
@@ -463,10 +497,7 @@ impl SessionDoc {
         if replacement.is_some_and(|text| text.trim().is_empty()) {
             return self.remove_queued_recording(id, receipt);
         }
-        let _queue = self
-            .queue_mutation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         let queue = self.doc().get_movable_list("queue");
         let Some(index) = index_of(&queue, id) else {
             return Ok(false);
@@ -513,10 +544,7 @@ impl SessionDoc {
     /// Move a row to `to` (clamped to the queue's bounds). `false` when the row
     /// is missing or already sits there.
     pub fn move_queued(&self, id: &str, to: usize) -> Result<bool, DocError> {
-        let _queue = self
-            .queue_mutation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         let queue = self.doc().get_movable_list("queue");
         let Some(from) = index_of(&queue, id) else {
             return Ok(false);
@@ -536,10 +564,7 @@ impl SessionDoc {
     }
 
     fn remove_queued_recording(&self, id: &str, receipt: Option<&str>) -> Result<bool, DocError> {
-        let _queue = self
-            .queue_mutation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         let queue = self.doc().get_movable_list("queue");
         let Some(index) = index_of(&queue, id) else {
             return Ok(false);
@@ -598,10 +623,7 @@ impl SessionDoc {
         claim: Option<(&str, i64)>,
         allow_held: bool,
     ) -> Result<Option<QueuedMessage>, DocError> {
-        let _queue = self
-            .queue_mutation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         if self.is_recovered_steer(id) && !delivering {
             return Ok(None);
         }
@@ -609,7 +631,7 @@ impl SessionDoc {
         let Some(index) = index_of(&queue, id) else {
             return Ok(None);
         };
-        let item = self.read_queue()?.into_iter().find(|item| item.id == id);
+        let item = self.read_queue_locked()?.into_iter().find(|item| item.id == id);
         // Delivery gates are a model invariant, not merely a UI/engine
         // convention. This keeps future take call sites from accidentally
         // sending a row that is being edited or awaiting review.
@@ -704,7 +726,7 @@ impl SessionDoc {
     /// Settle a claim: the dispatch finished, or the row is back in the queue.
     /// `false` when there was none.
     pub fn clear_delivery_claim(&self, id: &str) -> Result<bool, DocError> {
-        let _queue = self.queue_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         // The delivery has landed: the row's release mark has done its job, and
         // a row taken without a claim has none to clear. A claim also settles
         // when the row goes back in the queue, and then the mark must stay.
@@ -740,7 +762,7 @@ impl SessionDoc {
         gate: &QueueDeliveryGate,
         notice: &crate::schema::SessionMessageEntry,
     ) -> Result<bool, DocError> {
-        let _queue = self.queue_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         let Some(claim) = self.delivery_claims()?.into_iter().find(|claim| claim.item.id == id) else {
             return Ok(false);
         };
@@ -900,7 +922,7 @@ impl SessionDoc {
     /// one commit. For a delivery that failed before the provider accepted
     /// it, so no transcript entry exists. Idempotent per row.
     pub fn restore_folded_rows(&self, rows: &[QueuedMessage]) -> Result<(), DocError> {
-        let _queue = self.queue_mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         let queue = self.doc().get_movable_list("queue");
         let claims = self.delivery_claims()?;
         let mut position = 0;
@@ -962,10 +984,7 @@ impl SessionDoc {
         instructions: Option<&mast_proto::InstructionRevisionPin>,
         mut after_write: impl FnMut() -> Result<(), DocError>,
     ) -> Result<(), DocError> {
-        let _queue = self
-            .queue_mutation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         if item.id.trim().is_empty() {
             return Err(DocError::Schema("queued message id required".into()));
         }
@@ -1032,10 +1051,7 @@ impl SessionDoc {
         id: &str,
         instructions: &mast_proto::InstructionRevisionPin,
     ) -> Result<bool, DocError> {
-        let _queue = self
-            .queue_mutation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         let queue = self.doc().get_movable_list("queue");
         let Some(index) = index_of(&queue, id) else {
             return Ok(false);
@@ -1056,10 +1072,7 @@ impl SessionDoc {
     /// then runs under its Execution Session's revision. `false` when there
     /// is no such row.
     pub fn clear_queued_instructions(&self, id: &str) -> Result<bool, DocError> {
-        let _queue = self
-            .queue_mutation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         let queue = self.doc().get_movable_list("queue");
         let Some(index) = index_of(&queue, id) else {
             return Ok(false);
@@ -1096,10 +1109,7 @@ impl SessionDoc {
         id: &str,
         confirmed: bool,
     ) -> Result<bool, DocError> {
-        let _queue = self
-            .queue_mutation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         let queue = self.doc().get_movable_list("queue");
         let Some(index) = index_of(&queue, id) else {
             return Ok(false);
@@ -1305,6 +1315,20 @@ mod tests {
         let doc = super::SessionDoc::init("chat").unwrap();
         doc.doc().get_movable_list("queue").push_container(loro::LoroMap::new()).unwrap();
         assert!(doc.read_queue().is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn taking_the_queue_lock_twice_on_one_thread_panics_in_debug_builds() {
+        let doc = super::SessionDoc::init("chat").unwrap();
+        let other = super::SessionDoc::init("other").unwrap();
+        let held = doc.lock_queue();
+        // Another doc's lock on the same thread is fine.
+        drop(other.lock_queue());
+        let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.read_queue()));
+        assert!(again.is_err(), "re-entry must panic, not deadlock");
+        drop(held);
+        assert!(doc.read_queue().unwrap().is_empty(), "released once dropped");
     }
 
     #[test]
