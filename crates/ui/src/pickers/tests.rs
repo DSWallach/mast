@@ -765,7 +765,8 @@ fn composer_model_menu_opens_for_each_style(cx: &mut gpui::TestAppContext) {
             })
         }
     }
-    for style in [UiStyle::MINIMAL] {
+    {
+        let style = UiStyle::MINIMAL;
         cx.update(|cx| {
             cx.set_global(Theme::dark().with_ui_style(style));
             crate::composer::init(cx, Default::default());

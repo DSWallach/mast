@@ -1,7 +1,7 @@
 //! The Waiting section of Work Item Details: park an item until a date.
 //! A child module of `details_panel`, so it uses the surface's private state
 //! directly.
-use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*};
+use gpui::{AnyElement, Context, SharedString, div, prelude::*};
 use mast_proto::{FieldPatch, WorkItemChanges, WorkItemView, WorkOutlineSnapshot};
 
 use super::WorkItemDetails;

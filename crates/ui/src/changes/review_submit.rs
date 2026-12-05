@@ -512,7 +512,7 @@ impl Changes {
             .cursor_pointer()
             .text_size(px(11.0))
             .text_color(theme.text_muted)
-            .when(true, |el| crate::components::review_text_action(el))
+            .when(true, crate::components::review_text_action)
             .occlude()
             .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
