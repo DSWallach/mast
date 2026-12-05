@@ -1560,6 +1560,9 @@ async fn artifact_sync_load_bench() {
     mast_engine::artifact_questions::BENCH_DIAGNOSTICS.store(true, std::sync::atomic::Ordering::Relaxed);
     let rig = rig().await;
     let id = publish_plan(&rig, PLAN_V1, "bench-seed").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(mast_rpc::serve_ws_listener(listener, rig.core.rpc_service()));
     let seed = artifact(&rig, &id);
     for index in 0..300 {
         let mut row = seed.clone();
@@ -1585,6 +1588,8 @@ async fn artifact_sync_load_bench() {
       eprintln!("artifact-sync-bench PHASE=friction broad={broad}");
       let cpu_before = cpu_ticks();
       let friction_started = std::time::Instant::now();
+      let mut list_ms = Vec::new();
+      let mut watch_ms = Vec::new();
       for n in offset..offset + 30 {
         let report: mast_proto::FrictionReport = serde_json::from_value(json!({
             "id": format!("bench-friction-{n}"), "kind": "bug", "summary": "benchmark",
@@ -1597,11 +1602,26 @@ async fn artifact_sync_load_bench() {
             "lastSeen": n, "status": "open"
         })).unwrap();
         rig.core.workspace.record_friction(report).unwrap();
+        if n - offset < 20 {
+            let mast = Arc::new(mast_mcp::Mast::new(url.clone(), Some(rig.token.clone())));
+            let tools = mast_mcp::Tools::new(mast.clone());
+            let started = std::time::Instant::now();
+            let reply = tokio::time::timeout(Duration::from_secs(15), mast_mcp::benchmark_handle_request(&tools, json!(1), "tools/list", json!({}))).await.unwrap();
+            assert!(reply.get("result").is_some(), "tools/list: {reply}");
+            list_ms.push(started.elapsed().as_millis());
+            let started = std::time::Instant::now();
+            tokio::time::timeout(Duration::from_secs(15), mast.chats()).await.unwrap().unwrap();
+            watch_ms.push(started.elapsed().as_millis());
+        }
         tokio::time::sleep(Duration::from_secs(1)).await;
       }
+      list_ms.sort_unstable();
+      watch_ms.sort_unstable();
+      eprintln!("artifact-sync-bench mcp_in_process broad={broad} samples={} list_median_ms={} list_p95_ms={} watch_median_ms={} watch_p95_ms={}", list_ms.len(), list_ms[10], list_ms[18], watch_ms[10], watch_ms[18]);
       eprintln!("artifact-sync-bench PHASE=done broad={broad} cpu_ticks={} wall_ms={}", cpu_ticks() - cpu_before, friction_started.elapsed().as_millis());
       tokio::time::sleep(Duration::from_secs(5)).await;
     }
+    server.abort();
 }
 
 async fn publish_plan(rig: &Rig, body: &str, key: &str) -> String {

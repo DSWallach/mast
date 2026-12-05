@@ -29,6 +29,8 @@ mod tools;
 mod transcript;
 
 pub use jsonrpc::serve_stdio;
+#[doc(hidden)]
+pub use jsonrpc::handle_request as benchmark_handle_request;
 pub use mast::{Mast, token_from_env};
 pub use tools::{ToolDef, Tools};
 pub use transcript::{RenderOptions, RenderedMessage, render_entries};
