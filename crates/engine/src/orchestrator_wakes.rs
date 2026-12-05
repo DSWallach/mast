@@ -1636,9 +1636,13 @@ impl OrchestratorWakes {
         let mut recorded: HashSet<String> = HashSet::new();
         for role in roles.iter().filter(|r| crate::coordination_tier::is_item_role(r.role)) {
             let Some(holder) = role.current_chat_id.as_deref() else { continue };
-            let completed_at = snapshot.items.iter()
-                .find(|i| i.id == role.scope_item_id && i.status == mast_proto::WorkItemStatus::Completed)
-                .map(|i| i.updated_at);
+            // Each Space's outline is ingested on its own, so only roles whose
+            // item is in this snapshot are judged here. A role of another
+            // Space looked "reopened" to every other Space's pass: the marker
+            // was cleared by one pass and set again by the next, a registry
+            // write several times a second on an idle engine.
+            let Some(item) = snapshot.items.iter().find(|i| i.id == role.scope_item_id) else { continue };
+            let completed_at = (item.status == mast_proto::WorkItemStatus::Completed).then_some(item.updated_at);
             let done = completed_at.is_some();
             let notified = self.inner.workspace.standing_role_completion_notified(role.role, &role.scope_item_id);
             if !done && notified {
