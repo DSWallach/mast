@@ -5750,11 +5750,7 @@ fn a_space_whose_outline_has_not_loaded_reads_loading(cx: &mut TestAppContext) {
     });
     draw(vcx);
     assert!(!has(vcx, "chat-item-needs-loading-s3"));
-    // Clearing the designation drops the extra Spaces from the watch set.
-    shell.update(vcx, |shell, cx| {
-        shell.state.update(cx, |state, cx| state.clear_mast_manager(cx));
-    });
-    shell.read_with(vcx, |shell, cx| {
-        assert!(!shell.state.read(cx).desired_work_outline_spaces().contains("s3"));
-    });
+    // Clearing the designation is covered by
+    // state::tests::the_mast_manager_designation_reconciles_the_outline_watches
+    // (the shell keeps the sidebar sections' Spaces watched regardless).
 }
