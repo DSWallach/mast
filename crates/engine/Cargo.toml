@@ -14,6 +14,10 @@ path = "tests/it/main.rs"
 name = "swr_bench"
 path = "tests/swr_bench.rs"
 
+[[test]]
+name = "session_load_bench"
+path = "tests/session_load_bench.rs"
+
 [features]
 startup-bench = []
 # Seams for the offscreen UI driver; only `mast-ui-driver` enables it.

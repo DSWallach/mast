@@ -33,6 +33,7 @@ pub mod peer_call;
 pub mod peer_ledger;
 pub mod peer_link;
 pub mod peer_outbound;
+pub mod perf_probe;
 pub mod artifact_questions;
 pub mod artifacts;
 pub mod auth;
@@ -1948,6 +1949,7 @@ impl Engine {
         let config = self.config;
         mast_proto::env::assert_test_home_isolated(&config.data_dir);
         tracing::info!(data_dir = %config.data_dir.display(), "engine starting");
+        perf_probe::init_from_env();
 
         std::fs::create_dir_all(&config.data_dir)?;
         let auth = Self::build_auth(&config).await;
@@ -2181,6 +2183,11 @@ impl IpcListener {
         service: std::sync::Arc<dyn mast_rpc::RpcService>,
     ) -> tokio::task::JoinHandle<()> {
         tracing::info!(port = self.port(), "IPC server listening");
+        let service = if perf_probe::enabled() {
+            std::sync::Arc::new(perf_probe::ProbedService(service))
+        } else {
+            service
+        };
         tokio::spawn(mast_rpc::serve_ws_listener(
             self.listener,
             outward_transport(service, "local IPC"),
