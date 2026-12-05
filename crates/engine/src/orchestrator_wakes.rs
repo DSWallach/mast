@@ -1243,8 +1243,10 @@ impl OrchestratorWakes {
             // An already-finished chat may have no live session on restart.
             this.recover_model_fit_usage().await;
             loop {
+                let span = crate::perf_probe::span("wakes.ingest_sessions");
                 let sessions = rx.borrow_and_update().clone();
                 this.ingest_sessions(&sessions).await;
+                drop(span);
                 if this.watch_ended(rx.changed()).await {
                     break;
                 }
@@ -1286,8 +1288,10 @@ impl OrchestratorWakes {
         tokio::spawn(async move {
             let mut rx = this.inner.workspace.watch_chats();
             loop {
+                let span = crate::perf_probe::span("wakes.ingest_chats");
                 let chats = rx.borrow_and_update().clone();
                 this.ingest_chats(&chats).await;
+                drop(span);
                 if this.watch_ended(rx.changed()).await {
                     break;
                 }
@@ -1321,15 +1325,21 @@ impl OrchestratorWakes {
                     break;
                 }
                 changes.borrow_and_update();
+                let poll_span = crate::perf_probe::span("wakes.outline_poll.markers");
                 let spaces = this.inner.workspace.read_spaces().unwrap_or_default();
+                let mut changed_spaces = Vec::new();
                 for space in spaces {
                     let marker = this.inner.workspace.work_outline_inputs_marker(&space.id);
-                    if markers.get(&space.id) == Some(&marker) {
-                        continue;
+                    if markers.get(&space.id) != Some(&marker) {
+                        changed_spaces.push(space);
                     }
+                }
+                drop(poll_span);
+                for space in changed_spaces {
                     let workspace = this.inner.workspace.clone();
                     let space_id = space.id.clone();
                     let Ok((marker, snapshot)) = tokio::task::spawn_blocking(move || {
+                        let _span = crate::perf_probe::span("wakes.outline_poll.materialize");
                         let (marker, inputs) = workspace.work_outline_inputs_marked(&space_id);
                         (
                             marker,

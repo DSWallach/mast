@@ -1033,11 +1033,15 @@ impl WorkspaceHost {
 
     /// Run a mutation under the registry lock, then wake the publish/persist
     /// task and push the write to the room.
+    #[track_caller]
     fn mutate<R>(&self, f: impl FnOnce(&mut RegistryDoc) -> R) -> R {
         let result = {
+            let mut timer = crate::perf_probe::LockTimer::start();
             let mut doc = lock(&self.inner.reg);
+            timer.locked();
             let result = f(&mut doc);
             self.inner.settle_if_local(&mut doc);
+            drop(doc);
             result
         };
         self.inner.bump_changed();
@@ -1047,8 +1051,15 @@ impl WorkspaceHost {
         result
     }
 
+    #[track_caller]
     fn read<R>(&self, f: impl FnOnce(&RegistryDoc) -> R) -> R {
-        f(&lock(&self.inner.reg))
+        let mut timer = crate::perf_probe::LockTimer::start();
+        let doc = lock(&self.inner.reg);
+        timer.locked();
+        let result = f(&doc);
+        drop(doc);
+        drop(timer);
+        result
     }
 
     /// A Space's directive ledger resolved at `now_ms`.
@@ -1080,6 +1091,7 @@ impl WorkspaceHost {
     }
 
     /// The chat row as currently known (overlay view).
+    #[track_caller]
     pub fn chat(&self, chat_id: &str) -> Result<Option<Chat>, EngineError> {
         Ok(self.read(|doc| doc.chat(chat_id))?)
     }
@@ -1089,6 +1101,7 @@ impl WorkspaceHost {
         Ok(self.read(|doc| doc.space(space_id))?)
     }
 
+    #[track_caller]
     pub fn read_chats(&self) -> Result<Vec<Chat>, EngineError> {
         Ok(self.read(|doc| doc.read_chats())?)
     }
@@ -1522,6 +1535,7 @@ impl WorkspaceHost {
     /// snapshot: the holder, a first start's provisional marker and a reserved
     /// hand-off are all looked at together, so adoption cannot land between
     /// them and lose the project.
+    #[track_caller]
     pub fn manager_scope(&self, chat_id: &str) -> Option<(String, String, ManagerClaim)> {
         self.read(|doc| {
             let kind = mast_proto::StandingRoleKind::Manager;
@@ -1990,10 +2004,12 @@ impl WorkspaceHost {
         Ok(self.read(|doc| doc.read_devices())?)
     }
 
+    #[track_caller]
     pub fn read_sessions(&self) -> Result<Vec<Session>, EngineError> {
         Ok(self.read(|doc| doc.read_sessions())?)
     }
 
+    #[track_caller]
     pub fn session(&self, chat_id: &str) -> Option<Session> {
         self.read(|doc| doc.session(chat_id))
     }
@@ -2056,6 +2072,7 @@ impl WorkspaceHost {
     /// Clone the Work Outline inputs of one Space under the registry lock;
     /// the caller materializes after the lock is released (the lock also
     /// guards sync-frame application).
+    #[track_caller]
     pub fn work_outline_inputs(&self, space_id: &str) -> mast_doc::WorkOutlineInputs {
         let synced = self.registry_synced();
         self.read(|doc| doc.work_outline_inputs(space_id, synced))
@@ -2066,6 +2083,7 @@ impl WorkspaceHost {
     /// session fields the outline reads, registry synced)`. Equal markers ⇒
     /// equal inputs; chat/session writes the outline cannot see (heartbeats,
     /// transcript appends, titles) leave it unchanged.
+    #[track_caller]
     pub fn work_outline_inputs_marker(&self, space_id: &str) -> (u64, u64, bool) {
         let synced = self.registry_synced();
         self.read(|doc| Self::outline_marker(doc, space_id, synced))
@@ -2082,6 +2100,7 @@ impl WorkspaceHost {
     /// [`Self::work_outline_inputs`] with the marker read under the same
     /// registry lock (so the marker never claims a newer state than the
     /// inputs hold).
+    #[track_caller]
     pub fn work_outline_inputs_marked(
         &self,
         space_id: &str,
@@ -2473,6 +2492,7 @@ impl WorkspaceHost {
     }
 
     /// One overlay registry row with its clocks (diagnostics and tests).
+    #[track_caller]
     pub fn registry_row(&self, kind: &str, id: &str) -> Option<mast_doc::RegistryRow> {
         self.read(|doc| doc.row(kind, id))
     }
@@ -2553,6 +2573,7 @@ impl WorkspaceHost {
     }
 
     /// Live artifacts of one Space, sorted.
+    #[track_caller]
     pub fn artifacts_of_space(&self, space_id: &str) -> Vec<mast_proto::ArtifactView> {
         self.read(|doc| doc.artifacts_of_space(space_id))
     }
@@ -3964,6 +3985,7 @@ impl WorkspaceHost {
         }
     }
 
+    #[track_caller]
     pub fn read_spaces(&self) -> Result<Vec<Space>, EngineError> {
         Ok(self.read(|doc| doc.read_spaces())?)
     }
@@ -4951,8 +4973,11 @@ impl WorkspaceHostInner {
         let registry_synced = lock(&self.room)
             .as_ref()
             .is_some_and(|room| room.stats().synced);
+        let _span = crate::perf_probe::span("registry.publish_lists");
         let snapshot = {
+            let mut timer = crate::perf_probe::LockTimer::start();
             let mut doc = lock(&self.reg);
+            timer.locked();
             // An edge-less host has no room to wait for: its own doc is the
             // authority, so readiness must not depend on a sync that never runs.
             let authoritative = registry_synced
@@ -5010,10 +5035,16 @@ impl WorkspaceHostInner {
             (|| -> Result<_, mast_doc::DocError> {
                 let devices = doc.read_devices()?;
                 let chats = (published.chats != Some(chats_gen))
-                    .then(|| doc.read_chats())
+                    .then(|| {
+                        let _span = crate::perf_probe::span("registry.publish.read_chats");
+                        doc.read_chats()
+                    })
                     .transpose()?;
                 let sessions = (published.sessions != Some(sessions_gen))
-                    .then(|| doc.read_sessions())
+                    .then(|| {
+                        let _span = crate::perf_probe::span("registry.publish.read_sessions");
+                        doc.read_sessions()
+                    })
                     .transpose()?;
                 let spaces = (published.spaces != Some(spaces_gen))
                     .then(|| doc.read_spaces())
@@ -5193,8 +5224,11 @@ impl WorkspaceHostInner {
         // `saved` does that; `reg` is held only for the encode, so readers
         // and writers don't wait behind the disk write.
         let mut saved_mark = lock(&self.saved);
+        let _span = crate::perf_probe::span("registry.persist_snapshot");
         let (bytes, marks, mark) = {
+            let mut timer = crate::perf_probe::LockTimer::start();
             let mut doc = lock(&self.reg);
+            timer.locked();
             // Any write that bypassed `mutate` settles before it is persisted.
             self.settle_if_local(&mut doc);
             let mark = doc.persist_mark();

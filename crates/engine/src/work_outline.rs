@@ -895,6 +895,7 @@ impl WorkOutlineService {
 
     /// The current snapshot of one Space (revision 0).
     pub fn snapshot(&self, space_id: &str) -> WorkOutlineSnapshot {
+        let _span = crate::perf_probe::span("work_outline.snapshot");
         let inputs = self.workspace.work_outline_inputs(space_id);
         mast_doc::materialize_work_outline(space_id, &inputs)
     }
@@ -946,6 +947,7 @@ impl WorkOutlineService {
                     let outline_started = std::time::Instant::now();
                     #[cfg(feature = "startup-bench")]
                     eprintln!("BENCH event | outline_build_start | us={}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros());
+                    let _span = crate::perf_probe::span("work_outline.watch.materialize");
                     let previous = shared.lock().unwrap_or_else(|e| e.into_inner()).clone()
                         .filter(|entry| entry.snapshot.space_id == space_id);
                     let Some((key, marker, inputs)) = workspace.outline_inputs_since(

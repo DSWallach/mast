@@ -136,6 +136,8 @@ mod model_recommendations;
 mod orchestrator_wakes;
 #[path = "../perf_bench.rs"]
 mod perf_bench;
+#[path = "../session_load_bench.rs"]
+mod session_load_bench;
 #[path = "../perf_startup_memory.rs"]
 mod perf_startup_memory;
 #[path = "../pi_resume.rs"]
