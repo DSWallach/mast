@@ -156,6 +156,19 @@ impl RegistryDoc {
             })
             .collect()
     }
+
+    /// When `chat_id` was archived, if it is archived now and the archive
+    /// wrote its own stamp. `None` for a live chat, an archive with no stamp
+    /// (standing-role rotation), and a stamp backfilled after the fact, whose
+    /// time is not the archive's.
+    pub fn chat_archived_since(&self, chat_id: &str) -> Option<i64> {
+        let row = self.overlay_row(KIND_CHATS, chat_id)?;
+        let field = |name: &str| row.fields.get(name);
+        (field("archived").and_then(Value::as_bool) == Some(true)
+            && field(ARCHIVED_AT_OBSERVED).and_then(Value::as_bool) != Some(true))
+        .then(|| field(ARCHIVED_AT).and_then(Value::as_i64))
+        .flatten()
+    }
 }
 
 #[cfg(test)]
@@ -191,6 +204,21 @@ mod tests {
 
     fn stamps(doc: &RegistryDoc, id: &str) -> ChatRetentionStamps {
         doc.chat_retention_stamps().remove(id).unwrap_or_default()
+    }
+
+    #[test]
+    fn archived_since_is_the_archive_stamp_of_an_archived_chat_only() {
+        let mut doc = doc_with("run", "dev-a", false);
+        assert_eq!(doc.chat_archived_since("run"), None);
+        doc.set_chat_archived("run", true).unwrap();
+        let since = doc.chat_archived_since("run").expect("an archive stamps its time");
+        assert_eq!(Some(since), stamps(&doc, "run").archived_at);
+        doc.set_chat_archived("run", false).unwrap();
+        assert_eq!(doc.chat_archived_since("run"), None, "a live chat has none");
+        legacy_archived(&mut doc, "old", "dev-a");
+        assert_eq!(doc.chat_archived_since("old"), None, "no stamp");
+        doc.backfill_archived_at("dev-a", 1_000);
+        assert_eq!(doc.chat_archived_since("old"), None, "a backfilled stamp is not the archive's time");
     }
 
     #[test]
