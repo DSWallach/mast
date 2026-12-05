@@ -148,6 +148,21 @@ impl RegistryDoc {
             .map(StandingRole::from)
     }
 
+    /// [`Self::standing_role_of_chat`] for every holder at once, from one
+    /// decode of the role rows. When two rows name the same holder the first
+    /// in read order wins, as in the single lookup.
+    pub fn standing_roles_by_holder(&self) -> std::collections::HashMap<String, StandingRole> {
+        let mut holders = std::collections::HashMap::new();
+        for raw in self.read_kind::<RawStandingRole>(KIND_STANDING_ROLES) {
+            if let Some(holder) = raw.holder()
+                && !holders.contains_key(holder)
+            {
+                holders.insert(holder.to_owned(), StandingRole::from(raw));
+            }
+        }
+        holders
+    }
+
     /// Whether `chat_id` is, or is about to become, a project's Manager: the
     /// role's current chat, the successor a reserved hand-off names, or a
     /// provisional first start of a Manager, which the role adopts only once

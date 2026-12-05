@@ -49,6 +49,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// auditor's verdict after the auditor may have been archived.
 pub const REPORT_KEEP_AFTER_ARCHIVE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
+/// Up to this many chats, an ingest re-reads each row on its own instead of
+/// every stored chat.
+const FEW_CHATS: usize = 4;
+
 /// Epoch milliseconds.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -715,6 +719,10 @@ struct Inner {
     /// [`OrchestratorWakes::test_worker_ready_outline_reads`]).
     #[cfg(debug_assertions)]
     test_worker_ready_outline_reads: std::sync::atomic::AtomicU64,
+    /// The chats the last worker turn end ingested (see
+    /// [`OrchestratorWakes::test_worker_ready_ingested`]).
+    #[cfg(debug_assertions)]
+    test_worker_ready_ingested: Mutex<Vec<String>>,
     store: Option<PathBuf>,
     /// Ends the watchers: they hold the sessions/doc-host graph alive.
     cancel: tokio_util::sync::CancellationToken,
@@ -1040,6 +1048,8 @@ impl OrchestratorWakes {
                 test_ingest_pause: Mutex::new(None),
                 #[cfg(debug_assertions)]
                 test_worker_ready_outline_reads: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(debug_assertions)]
+                test_worker_ready_ingested: Mutex::new(Vec::new()),
                 store,
                 cancel: tokio_util::sync::CancellationToken::new(),
                 remote_reports: std::sync::OnceLock::new(),
@@ -1192,6 +1202,13 @@ impl OrchestratorWakes {
     #[doc(hidden)]
     pub fn test_worker_ready_outline_reads(&self) -> u64 {
         self.inner.test_worker_ready_outline_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The chats the last worker turn end ingested.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_worker_ready_ingested(&self) -> Vec<String> {
+        lock(&self.inner.test_worker_ready_ingested).clone()
     }
 
     pub(crate) fn spawn_watchers(&self) {
@@ -2531,10 +2548,7 @@ impl OrchestratorWakes {
         if !self.inner.workspace.chat_has_item_assignment(worker) {
             return;
         }
-        let Ok(chats) = self.inner.workspace.read_chats() else {
-            return;
-        };
-        let Some(chat) = chats.iter().find(|chat| &chat.id == worker) else {
+        let Ok(Some(chat)) = self.inner.workspace.chat(worker) else {
             return;
         };
         // A side chat shares its main chat's item and Space but does no work
@@ -2545,7 +2559,21 @@ impl OrchestratorWakes {
         let Some(space_id) = chat.space_id.clone() else {
             return;
         };
-        self.ingest_chats(&chats).await;
+        // Who hears of this worker depends on its own row, its parent's and
+        // its project's destination Managers (see `parents_of`): ingest those,
+        // not every chat. The destination Managers are known only once the
+        // outline snapshot below is ingested.
+        let parent_id = chat.parent_chat_id.clone();
+        let parent = parent_id
+            .as_deref()
+            .and_then(|parent| self.inner.workspace.chat(parent).ok().flatten());
+        let rows: Vec<Chat> = std::iter::once(chat).chain(parent).collect();
+        #[cfg(debug_assertions)]
+        {
+            *lock(&self.inner.test_worker_ready_ingested) = rows.iter().map(|chat| chat.id.clone()).collect();
+        }
+        let mut ingested: HashSet<String> = rows.iter().map(|chat| chat.id.clone()).collect();
+        self.ingest_chats(&rows).await;
         #[cfg(debug_assertions)]
         self.inner.test_worker_ready_outline_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let workspace = self.inner.workspace.clone();
@@ -2560,6 +2588,34 @@ impl OrchestratorWakes {
             return;
         }
         self.ingest_snapshot(&snapshot).await;
+        // The candidates `parents_of` may pick beyond the parent: the
+        // worker's destination Managers and the successors either has handed
+        // off to.
+        let candidates: Vec<String> = {
+            let state = lock(&self.inner.state);
+            let redirect = |candidate: &str| hand_off_destination(&state.handed_off_to, candidate).to_owned();
+            let mut ids: Vec<String> = state
+                .destination_parents
+                .values()
+                .filter_map(|map| map.get(worker))
+                .flatten()
+                .flat_map(|candidate| [candidate.clone(), redirect(candidate)])
+                .chain(parent_id.as_deref().map(redirect))
+                .collect();
+            ids.sort();
+            ids.dedup();
+            ids
+        };
+        let more: Vec<Chat> = candidates
+            .into_iter()
+            .filter(|id| ingested.insert(id.clone()))
+            .filter_map(|id| self.inner.workspace.chat(&id).ok().flatten())
+            .collect();
+        if !more.is_empty() {
+            #[cfg(debug_assertions)]
+            lock(&self.inner.test_worker_ready_ingested).extend(more.iter().map(|chat| chat.id.clone()));
+            self.ingest_chats(&more).await;
+        }
         let Some(item) = snapshot
             .items
             .iter()
@@ -2700,11 +2756,22 @@ impl OrchestratorWakes {
 
     fn apply_chats(&self, chats: &[Chat]) -> (HashSet<String>, Vec<String>) {
         let _ordered = lock(&self.inner.chat_ingest);
-        let stored: HashMap<String, Chat> = match self.inner.workspace.read_chats() {
-            Ok(rows) => rows.into_iter().map(|chat| (chat.id.clone(), chat)).collect(),
-            Err(error) => {
-                tracing::warn!(%error, "chat ingest could not re-read the stored chats");
-                HashMap::new()
+        // A handful of chats (a turn end) re-reads just their rows; a full
+        // list re-reads every row in one pass.
+        let few = chats.len() <= FEW_CHATS;
+        let stored: HashMap<String, Chat> = if few {
+            chats
+                .iter()
+                .filter_map(|chat| self.inner.workspace.chat(&chat.id).ok().flatten())
+                .map(|chat| (chat.id.clone(), chat))
+                .collect()
+        } else {
+            match self.inner.workspace.read_chats() {
+                Ok(rows) => rows.into_iter().map(|chat| (chat.id.clone(), chat)).collect(),
+                Err(error) => {
+                    tracing::warn!(%error, "chat ingest could not re-read the stored chats");
+                    HashMap::new()
+                }
             }
         };
         #[cfg(debug_assertions)]
@@ -2725,7 +2792,11 @@ impl OrchestratorWakes {
         let mut archived = Vec::new();
         // One registry read for every chat's role, not four per chat: this
         // runs on every chat-list change (each message), over every chat.
-        let roles = self.inner.workspace.chat_role_flags();
+        let roles = if few {
+            self.inner.workspace.chat_role_flags_of(chats.iter().map(|chat| chat.id.as_str()))
+        } else {
+            self.inner.workspace.chat_role_flags()
+        };
         let leads: HashSet<&str> = chats
             .iter()
             .filter(|chat| {
