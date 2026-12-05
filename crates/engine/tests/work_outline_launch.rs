@@ -9828,8 +9828,9 @@ async fn only_the_leads_own_workers_are_exempt_from_its_subtree_lease() {
     rig.core.shutdown().await;
 }
 
-/// C42 for a Lead: a manual hand-off that failed after moving its Worker, and
-/// whose reserved successor was then archived, recovers like a Manager's. The
+/// C42 for a Lead: a manual hand-off that failed after reserving and making
+/// its successor (a Lead's Workers move only at the commit), and whose
+/// reserved successor was then archived, recovers like a Manager's. The
 /// same key runs a fresh attempt; a new key releases the dead reservation and
 /// starts over. Either way the Worker follows the new Lead and nothing is left
 /// reserved.
@@ -9843,7 +9844,7 @@ async fn a_failed_lead_handoff_is_retried_with_the_same_key_or_a_new_one() {
         let leaf = lead_item(&rig, "Leaf", Some(&slice), json!({ "ownedPaths": ["crates/engine/src/a.rs"] })).await;
         let worker = start_worker(&rig, &leaf, "leaf", &lead).await.unwrap();
         let op = "lead-failed-handoff";
-        rig.core.test_inject_work_item_launch_fault(LaunchStep::WorkersTransferred);
+        rig.core.test_inject_work_item_launch_fault(LaunchStep::TurnQueued);
         assert!(rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
             "chatId": lead, "summary": "Continue the slice", "operationId": op, "archive": true,
         })).await.is_err());
