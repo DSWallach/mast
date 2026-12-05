@@ -263,7 +263,10 @@ impl Latencies {
 }
 
 fn print_probe(phase: &str, secs: f64) {
-    for (label, s) in perf_probe::snapshot().into_iter().take(45) {
+    // The top entries, plus every registry write counter (they carry no
+    // time, so they sort last): what changes the registry, and from where.
+    let writes = |label: &str| label.starts_with("registry.write ") || label.starts_with("registry.mutate_noop") || label == "registry.changed_bump";
+    for (label, s) in perf_probe::snapshot().into_iter().enumerate().filter(|(i, (label, _))| *i < 45 || writes(label)).map(|(_, entry)| entry) {
         eprintln!(
             "LOAD probe phase={phase} count={} per_s={:.1} busy_ms={} wait_ms={} cpu_ms={} bytes={} | {label}",
             s.count,

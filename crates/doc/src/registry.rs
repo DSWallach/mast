@@ -578,6 +578,19 @@ impl RegistryDoc {
             .max(self.all_kinds_generation)
     }
 
+    /// The kinds whose rows changed after `generation` (diagnostics: which
+    /// kinds a write touched).
+    pub fn kinds_changed_since(&self, generation: u64) -> Vec<&str> {
+        let mut kinds: Vec<&str> = self
+            .kind_generations
+            .iter()
+            .filter(|(_, at)| **at > generation)
+            .map(|(kind, _)| kind.as_str())
+            .collect();
+        kinds.sort_unstable();
+        kinds
+    }
+
     /// Record that rows of `kind` changed at the current generation (call
     /// after bumping it).
     fn touch_kind(&mut self, kind: &str) {

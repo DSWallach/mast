@@ -1035,12 +1035,24 @@ impl WorkspaceHost {
     /// task and push the write to the room.
     #[track_caller]
     fn mutate<R>(&self, f: impl FnOnce(&mut RegistryDoc) -> R) -> R {
+        let site = std::panic::Location::caller();
         let result = {
-            let mut timer = crate::perf_probe::LockTimer::start();
+            let mut timer = crate::perf_probe::LockTimer::at(site);
             let mut doc = lock(&self.inner.reg);
             timer.locked();
+            let before = crate::perf_probe::enabled().then(|| doc.generation());
             let result = f(&mut doc);
             self.inner.settle_if_local(&mut doc);
+            if let Some(before) = before {
+                let at = format!("{}:{}", site.file(), site.line());
+                let kinds = doc.kinds_changed_since(before);
+                if kinds.is_empty() {
+                    crate::perf_probe::count_dyn("registry.mutate_noop @ ", &at);
+                }
+                for kind in kinds {
+                    crate::perf_probe::count_dyn("registry.write ", &format!("{kind} @ {at}"));
+                }
+            }
             drop(doc);
             result
         };
@@ -4962,6 +4974,7 @@ fn pr_link_source_rank(source: ChatLinkSource) -> u8 {
 
 impl WorkspaceHostInner {
     fn bump_changed(&self) {
+        crate::perf_probe::count("registry.changed_bump", 0);
         self.changed_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 

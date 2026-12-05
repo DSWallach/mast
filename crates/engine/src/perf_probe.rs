@@ -194,25 +194,32 @@ pub fn init_from_env() {
 
 static NAMES: LazyLock<Mutex<std::collections::HashSet<&'static str>>> = LazyLock::new(Default::default);
 
+fn intern(full: String) -> &'static str {
+    let mut names = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match names.get(full.as_str()) {
+        Some(name) => name,
+        None => {
+            let leaked: &'static str = Box::leak(full.into_boxed_str());
+            names.insert(leaked);
+            leaked
+        }
+    }
+}
+
 /// [`span`] for a runtime name (an RPC method, a tool). Names are interned
 /// once; only call this with a bounded set of names.
 pub fn span_dyn(prefix: &'static str, name: &str) -> Span {
     if !enabled() {
         return Span { name: "", started: None, bytes: 0 };
     }
-    let full = format!("{prefix}{name}");
-    let interned = {
-        let mut names = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match names.get(full.as_str()) {
-            Some(name) => *name,
-            None => {
-                let leaked: &'static str = Box::leak(full.into_boxed_str());
-                names.insert(leaked);
-                leaked
-            }
-        }
-    };
-    span(interned)
+    span(intern(format!("{prefix}{name}")))
+}
+
+/// [`count`] for a runtime name, interned like [`span_dyn`].
+pub fn count_dyn(prefix: &'static str, name: &str) {
+    if enabled() {
+        add(Key::Span(intern(format!("{prefix}{name}"))), |_| {});
+    }
 }
 
 /// Times every RPC by method (`rpc.<method>`; for a stream, until its
