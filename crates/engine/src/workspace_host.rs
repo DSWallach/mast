@@ -2642,8 +2642,25 @@ impl WorkspaceHost {
     }
 
     /// Inputs used by artifact question reconciliation: artifact content and
-    /// answers, action requests, live chats, items, and the Space gate.
-    pub fn artifact_question_generation(&self) -> u64 {
+    /// answers, action requests, items, and the Space gate (by generation),
+    /// plus a fingerprint of the chat fields it reads (id, Space, archived),
+    /// so message previews and seen markers on chat rows cost no pass.
+    pub fn artifact_question_generation(&self) -> (u64, u64) {
+        self.read(|doc| (
+            doc.kinds_generation(&[
+                mast_proto::artifacts::KIND_ARTIFACTS,
+                "userActionRequests",
+                "workItems",
+                mast_doc::registry::KIND_SPACES,
+            ]),
+            doc.artifact_question_chat_fingerprint(),
+        ))
+    }
+
+    /// The earlier trigger that watched the whole chats kind generation
+    /// (every message preview moved it); only the load bench compares it.
+    #[doc(hidden)]
+    pub fn artifact_question_generation_by_chat_kind(&self) -> u64 {
         self.read(|doc| doc.kinds_generation(&[
             mast_proto::artifacts::KIND_ARTIFACTS,
             "userActionRequests",
@@ -2651,6 +2668,12 @@ impl WorkspaceHost {
             mast_doc::registry::KIND_CHATS,
             mast_doc::registry::KIND_SPACES,
         ]))
+    }
+
+    /// Test seam: re-home a chat into another Space (the Space-repair write).
+    #[doc(hidden)]
+    pub fn set_chat_space_for_test(&self, chat_id: &str, space_id: &str) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.set_chat_space(chat_id, space_id))?)
     }
 
     pub fn artifact_question_requests(&self, space_id: &str) -> Vec<mast_proto::UserActionRequestView> {

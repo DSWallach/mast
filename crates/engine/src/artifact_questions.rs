@@ -50,6 +50,9 @@ static PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub static BENCH_DIAGNOSTICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[doc(hidden)]
 pub static BENCH_BROAD_TRIGGER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Bench only: trigger on the whole chats kind generation (the ae0fd4a69 trigger).
+#[doc(hidden)]
+pub static BENCH_CHAT_KIND_TRIGGER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[doc(hidden)]
 pub static BENCH_PASS_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[doc(hidden)]
@@ -178,12 +181,14 @@ impl ArtifactQuestionSync {
             let mut sweep = tokio::time::interval(SAFETY_SWEEP);
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             sweep.tick().await; // the boot pass below stands in for the first tick
-            let mut seen: Option<u64> = None;
+            let mut seen: Option<(u64, u64)> = None;
             loop {
                 // Read before the pass: our own writes move the marker, so one
                 // more pass runs (writing nothing) and the marker then settles.
                 let generation = if BENCH_BROAD_TRIGGER.load(std::sync::atomic::Ordering::Relaxed) {
-                    ws.work_outline_kinds_generation()
+                    (ws.work_outline_kinds_generation(), 0)
+                } else if BENCH_CHAT_KIND_TRIGGER.load(std::sync::atomic::Ordering::Relaxed) {
+                    (ws.artifact_question_generation_by_chat_kind(), 0)
                 } else {
                     ws.artifact_question_generation()
                 };
@@ -203,7 +208,7 @@ impl ArtifactQuestionSync {
                     let sync = sync.clone();
                     let result = tokio::task::spawn_blocking(move || sync.reconcile_all()).await;
                     if diagnose {
-                        eprintln!("artifact-sync-bench generation={generation} kinds={changed:?} elapsed_ms={} writes={result:?}", started.elapsed().as_millis());
+                        eprintln!("artifact-sync-bench generation={generation:?} kinds={changed:?} elapsed_ms={} writes={result:?}", started.elapsed().as_millis());
                         previous_kinds = kinds;
                     }
                     continue;

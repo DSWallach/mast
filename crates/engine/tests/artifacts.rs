@@ -1583,9 +1583,15 @@ async fn artifact_sync_load_bench() {
         let fields: Vec<_> = stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
         fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
     };
-    for (broad, offset) in [(true, 0), (false, 30)] {
-      mast_engine::artifact_questions::BENCH_BROAD_TRIGGER.store(broad, std::sync::atomic::Ordering::Relaxed);
-      eprintln!("artifact-sync-bench PHASE=friction broad={broad}");
+    use mast_engine::artifact_questions::{BENCH_BROAD_TRIGGER, BENCH_CHAT_KIND_TRIGGER, BENCH_PASS_COUNT};
+    // broad = the original outline-kinds trigger; chat_kind = ae0fd4a69
+    // (whole chats kind); fingerprint = the chat fingerprint trigger.
+    for (mode, offset) in [("broad", 0), ("chat_kind", 30), ("fingerprint", 60)] {
+      let broad = mode == "broad";
+      BENCH_BROAD_TRIGGER.store(broad, std::sync::atomic::Ordering::Relaxed);
+      BENCH_CHAT_KIND_TRIGGER.store(mode == "chat_kind", std::sync::atomic::Ordering::Relaxed);
+      eprintln!("artifact-sync-bench PHASE=friction+messages mode={mode}");
+      let passes_before = BENCH_PASS_COUNT.load(std::sync::atomic::Ordering::Relaxed);
       let cpu_before = cpu_ticks();
       let friction_started = std::time::Instant::now();
       let mut list_ms = Vec::new();
@@ -1613,12 +1619,19 @@ async fn artifact_sync_load_bench() {
             tokio::time::timeout(Duration::from_secs(15), mast.chats()).await.unwrap().unwrap();
             watch_ms.push(started.elapsed().as_millis());
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Two persisted agent messages (preview + seen marker) per second.
+        for half in 0..2i64 {
+            rig.core.workspace.note_message(CHAT, &format!("bench agent message {n}.{half}"));
+            rig.core.workspace
+                .mark_chat_seen(CHAT, chrono::Utc::now() + chrono::Duration::milliseconds(n * 2 + half))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
       }
       list_ms.sort_unstable();
       watch_ms.sort_unstable();
-      eprintln!("artifact-sync-bench mcp_in_process broad={broad} samples={} list_median_ms={} list_p95_ms={} watch_median_ms={} watch_p95_ms={}", list_ms.len(), list_ms[10], list_ms[18], watch_ms[10], watch_ms[18]);
-      eprintln!("artifact-sync-bench PHASE=done broad={broad} cpu_ticks={} wall_ms={}", cpu_ticks() - cpu_before, friction_started.elapsed().as_millis());
+      eprintln!("artifact-sync-bench mcp_in_process mode={mode} samples={} list_median_ms={} list_p95_ms={} watch_median_ms={} watch_p95_ms={}", list_ms.len(), list_ms[10], list_ms[18], watch_ms[10], watch_ms[18]);
+      eprintln!("artifact-sync-bench PHASE=done mode={mode} passes={} cpu_ticks={} wall_ms={}", BENCH_PASS_COUNT.load(std::sync::atomic::Ordering::Relaxed) - passes_before, cpu_ticks() - cpu_before, friction_started.elapsed().as_millis());
       tokio::time::sleep(Duration::from_secs(5)).await;
     }
     server.abort();
@@ -2517,6 +2530,50 @@ async fn artifact_sync_ignores_unrelated_friction_writes() {
     rig.core.workspace.record_friction(report).unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(mast_engine::artifact_questions::BENCH_PASS_COUNT.load(Ordering::Relaxed), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_sync_ignores_chat_message_and_seen_writes() {
+    use std::sync::atomic::Ordering;
+    mast_engine::artifact_questions::BENCH_DIAGNOSTICS.store(true, Ordering::Relaxed);
+    let rig = rig().await;
+    let id = publish_plan(&rig, PLAN_V1, "chat-churn-test").await;
+    let started = std::time::Instant::now();
+    while open_texts(&rig, &id).is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = mast_engine::artifact_questions::BENCH_PASS_COUNT.load(Ordering::Relaxed);
+    for n in 0..5 {
+        rig.core.workspace.note_message(CHAT, &format!("agent message {n}"));
+        rig.core.workspace
+            .mark_chat_seen(CHAT, chrono::Utc::now() + chrono::Duration::seconds(n))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        mast_engine::artifact_questions::BENCH_PASS_COUNT.load(Ordering::Relaxed),
+        before,
+        "chat previews and seen markers must not trigger artifact question passes"
+    );
+    // A Space move and an archive change what the pass reads: each runs one.
+    let wait_for_pass = |before: u64, what: &'static str| async move {
+        let started = std::time::Instant::now();
+        while mast_engine::artifact_questions::BENCH_PASS_COUNT.load(Ordering::Relaxed) == before {
+            assert!(started.elapsed() < Duration::from_secs(5), "{what} ran no pass");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        mast_engine::artifact_questions::BENCH_PASS_COUNT.load(Ordering::Relaxed)
+    };
+    assert!(rig.core.workspace.set_chat_space_for_test(CHAT, "space-elsewhere").unwrap());
+    let before = wait_for_pass(before, "moving the chat to another Space").await;
+    assert!(rig.core.workspace.set_chat_space_for_test(CHAT, SPACE).unwrap());
+    let before = wait_for_pass(before, "moving the chat back").await;
+    rig.core.workspace.set_chat_archived(CHAT, true).unwrap();
+    wait_for_pass(before, "archiving the chat").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
