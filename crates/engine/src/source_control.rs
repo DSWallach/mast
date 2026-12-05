@@ -294,6 +294,10 @@ impl ChangeRequestResolver {
                         None => Err(ChangeRequestError::CommandFailed),
                         Some(Err(error)) => Err(batch_error(error)),
                         Some(Ok(answer)) if !answer.found => Err(ChangeRequestError::CommandFailed),
+                        // GitHub failed this branch's field inside the call.
+                        Some(Ok(answer)) if !answer.heads.contains_key(&source.branch.head_branch) => {
+                            Err(ChangeRequestError::CommandFailed)
+                        }
                         Some(Ok(answer)) => {
                             let candidates: Vec<GhPullRequest> = answer
                                 .heads
@@ -1382,8 +1386,8 @@ printf '%s\n' '[{"number":90,"title":"Host-resolved pull request","url":"https:/
 
     #[tokio::test]
     async fn due_checkouts_in_one_repository_resolve_with_one_graphql_call() {
-        use crate::github_batch::{PrBatcher, reset_gate_for_test, tests::{FakeGh, ok}};
-        reset_gate_for_test("github.com");
+        use crate::github_batch::{PrBatcher, isolate_gate_for_test, tests::{FakeGh, ok}};
+        isolate_gate_for_test();
         let gh = FakeGh::new(|query| {
             let mut repo = serde_json::Map::new();
             repo.insert("defaultBranchRef".into(), serde_json::json!({"name": "main"}));
@@ -1409,7 +1413,6 @@ printf '%s\n' '[{"number":90,"title":"Host-resolved pull request","url":"https:/
             let pr = result.expect("resolved").expect("pull request");
             assert_eq!(pr.number, 100 + t as u64);
         }
-        reset_gate_for_test("github.com");
     }
 
     #[tokio::test]

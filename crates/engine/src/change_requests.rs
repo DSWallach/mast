@@ -725,9 +725,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_rate_limited_refresh_waits_for_the_host_reset() {
         let mut limited = source("feature/status");
-        // A host only this test uses, so the process-global gate is ours.
         limited.branch.host = Some("change-requests-limit.test".into());
-        crate::github_batch::reset_gate_for_test("change-requests-limit.test");
+        crate::github_batch::isolate_gate_for_test();
         crate::github_batch::note_rate_limited(
             "change-requests-limit.test",
             Some(Duration::from_secs(600)),

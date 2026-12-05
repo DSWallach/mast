@@ -37,6 +37,9 @@ struct HostState {
     strikes: u32,
 }
 
+/// GitHub rate limits are per account, so the gate is keyed by host and the
+/// account `gh` would use there: two logins on one host back off separately,
+/// and `gh auth switch` starts the new account with a clean slate.
 static GATE: Mutex<Option<HashMap<String, HostState>>> = Mutex::new(None);
 
 fn with_gate<R>(f: impl FnOnce(&mut HashMap<String, HostState>) -> R) -> R {
@@ -44,11 +47,94 @@ fn with_gate<R>(f: impl FnOnce(&mut HashMap<String, HostState>) -> R) -> R {
     f(gate.get_or_insert_with(HashMap::new))
 }
 
+fn gate_key(host: &str) -> String {
+    let host = host.to_ascii_lowercase();
+    #[cfg(test)]
+    if let Some(scope) = TEST_GATE_SCOPE.with(std::cell::Cell::get) {
+        return format!("{host}#test-{scope}");
+    }
+    match gh_account(&host) {
+        Some(account) => format!("{host}#{account}"),
+        None => host,
+    }
+}
+
+/// The account `gh` authenticates as on `host`, without spawning it: a token
+/// from the environment wins (as in `gh`), else the active `user:` in
+/// `hosts.yml`. Read at most every [`ACCOUNT_REFRESH`].
+fn gh_account(host: &str) -> Option<String> {
+    let token_vars: &[&str] = if host == DEFAULT_HOST {
+        &["GH_TOKEN", "GITHUB_TOKEN"]
+    } else {
+        &["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+    };
+    if let Some(token) = token_vars.iter().find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty())) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        token.hash(&mut hasher);
+        return Some(format!("token-{:016x}", hasher.finish()));
+    }
+    static ACCOUNTS: Mutex<Option<(Instant, HashMap<String, String>)>> = Mutex::new(None);
+    let mut cached = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    if cached.as_ref().is_none_or(|(read_at, _)| read_at.elapsed() >= ACCOUNT_REFRESH) {
+        let users = gh_config_dir()
+            .and_then(|dir| std::fs::read_to_string(dir.join("hosts.yml")).ok())
+            .map(|text| parse_hosts_users(&text))
+            .unwrap_or_default();
+        *cached = Some((Instant::now(), users));
+    }
+    cached.as_ref().and_then(|(_, users)| users.get(host).cloned())
+}
+
+const ACCOUNT_REFRESH: Duration = Duration::from_secs(30);
+
+fn gh_config_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("GH_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
+        return Some(dir.into());
+    }
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()) {
+        return Some(std::path::PathBuf::from(dir).join("gh"));
+    }
+    std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config").join("gh"))
+}
+
+/// Host → active login from `gh`'s `hosts.yml`: the `user:` key directly
+/// under each top-level host (the per-account `users:` map is ignored).
+fn parse_hosts_users(text: &str) -> HashMap<String, String> {
+    let mut users = HashMap::new();
+    let mut host: Option<String> = None;
+    let mut child_indent: Option<usize> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        if indent == 0 {
+            host = trimmed.strip_suffix(':').map(|name| name.trim().trim_matches('"').to_ascii_lowercase());
+            child_indent = None;
+            continue;
+        }
+        let Some(host) = host.as_ref() else { continue };
+        let child = *child_indent.get_or_insert(indent);
+        if indent != child {
+            continue;
+        }
+        if let Some(user) = trimmed.strip_prefix("user:") {
+            let user = user.trim().trim_matches('"').trim_matches('\'');
+            if !user.is_empty() {
+                users.insert(host.clone(), user.to_ascii_lowercase());
+            }
+        }
+    }
+    users
+}
+
 /// How long calls to `host` must still wait, if it is backing off.
 pub(crate) fn blocked_for(host: &str) -> Option<Duration> {
-    let host = host.to_ascii_lowercase();
+    let key = gate_key(host);
     with_gate(|gate| {
-        gate.get(&host)
+        gate.get(&key)
             .and_then(|state| state.blocked_until)
             .and_then(|until| until.checked_duration_since(Instant::now()))
             .filter(|left| !left.is_zero())
@@ -58,9 +144,9 @@ pub(crate) fn blocked_for(host: &str) -> Option<Duration> {
 /// Record a rate-limit response. `reset` is GitHub's own wait when it gave
 /// one; otherwise the wait doubles with every consecutive limit.
 pub(crate) fn note_rate_limited(host: &str, reset: Option<Duration>) -> Duration {
-    let host = host.to_ascii_lowercase();
+    let key = gate_key(host);
     with_gate(|gate| {
-        let state = gate.entry(host).or_default();
+        let state = gate.entry(key).or_default();
         state.strikes = state.strikes.saturating_add(1);
         let exponent = state.strikes.saturating_sub(1).min(16);
         let backoff = LIMIT_BACKOFF_BASE
@@ -75,9 +161,9 @@ pub(crate) fn note_rate_limited(host: &str, reset: Option<Duration>) -> Duration
 
 /// Record a successful call: the back-off streak ends.
 pub(crate) fn note_ok(host: &str) {
-    let host = host.to_ascii_lowercase();
+    let key = gate_key(host);
     with_gate(|gate| {
-        if let Some(state) = gate.get_mut(&host) {
+        if let Some(state) = gate.get_mut(&key) {
             state.strikes = 0;
         }
     });
@@ -90,11 +176,18 @@ pub(crate) fn stderr_is_rate_limited(stderr: &str) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) fn reset_gate_for_test(host: &str) {
-    let host = host.to_ascii_lowercase();
-    with_gate(|gate| {
-        gate.remove(&host);
-    });
+thread_local! {
+    static TEST_GATE_SCOPE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Give this test thread its own rate-limit gate, empty, so tests never see
+/// each other's back-offs whatever host they use. `#[tokio::test]` runs on
+/// the test thread (current-thread runtime), so the scope covers its calls.
+#[cfg(test)]
+pub(crate) fn isolate_gate_for_test() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    TEST_GATE_SCOPE.with(|scope| scope.set(Some(NEXT.fetch_add(1, Ordering::Relaxed))));
 }
 
 // ── transport ───────────────────────────────────────────────────────────────
@@ -228,6 +321,14 @@ pub(crate) struct RepoAnswer {
     pub heads: HashMap<String, Vec<Value>>,
     /// PR by number (`None` = no such PR).
     pub numbers: HashMap<u64, Option<Value>>,
+    // A target missing from `heads` / `numbers` is unknown: GitHub answered
+    // the call but failed that field (timeout, server error), so callers keep
+    // what they knew instead of reading it as "no PR".
+    /// The repository itself failed (not "not found"): read as an error.
+    failed: bool,
+    /// Head branches whose list came back full in the own or parent repo,
+    /// so a PR from `owner` may be past the first page.
+    full_heads: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,38 +361,118 @@ impl PrBatcher {
         wanted: &HashMap<RepoId, Vec<Target>>,
         fields: Fields,
     ) -> HashMap<RepoId, Result<RepoAnswer, BatchError>> {
-        let mut by_host: HashMap<&str, Vec<(&RepoId, Vec<Target>)>> = HashMap::new();
-        for (repo, targets) in wanted {
-            let mut targets = targets.clone();
-            dedupe(&mut targets);
-            if !targets.is_empty() {
-                by_host.entry(repo.host.as_str()).or_default().push((repo, targets));
-            }
-        }
+        let mut answers = self.fetch_once(wanted, fields).await;
+        self.find_heads_past_first_page(&mut answers, fields).await;
+        answers
+    }
+
+    async fn fetch_once(
+        &self,
+        wanted: &HashMap<RepoId, Vec<Target>>,
+        fields: Fields,
+    ) -> HashMap<RepoId, Result<RepoAnswer, BatchError>> {
         let mut answers: HashMap<RepoId, Result<RepoAnswer, BatchError>> = HashMap::new();
-        let mut hosts: Vec<_> = by_host.into_iter().collect();
-        hosts.sort_by(|a, b| a.0.cmp(b.0));
-        for (host, mut repos) in hosts {
-            repos.sort_by(|a, b| a.0.cmp(b.0));
-            for chunk in chunk_targets(repos) {
-                let result = self.call(host, &chunk, fields).await;
-                // A repository with more targets than one call carries spans
-                // several chunks: merge them, and any failed chunk fails it.
-                for (repo, _) in &chunk {
-                    let piece = match &result {
-                        Ok(parsed) => Ok(parsed.get(*repo).cloned().unwrap_or_default()),
-                        Err(error) => Err(error.clone()),
-                    };
-                    let merged = match answers.remove(*repo) {
-                        None => piece,
-                        Some(Err(error)) => Err(error),
-                        Some(Ok(earlier)) => piece.map(|later| merge_answers(earlier, later)),
-                    };
-                    answers.insert((*repo).clone(), merged);
-                }
+        for (host, chunk) in plan_calls(wanted) {
+            let result = self.call(host, &chunk, fields).await;
+            // A repository with more targets than one call carries spans
+            // several chunks: merge them, and any failed chunk fails it.
+            for (repo, _) in &chunk {
+                let piece = match &result {
+                    Ok(parsed) => match parsed.get(*repo).cloned().unwrap_or_default() {
+                        answer if answer.failed => Err(BatchError::Failed),
+                        answer => Ok(answer),
+                    },
+                    Err(error) => Err(error.clone()),
+                };
+                let merged = match answers.remove(*repo) {
+                    None => piece,
+                    Some(Err(error)) => Err(error),
+                    Some(Ok(earlier)) => piece.map(|later| merge_answers(earlier, later)),
+                };
+                answers.insert((*repo).clone(), merged);
             }
         }
         answers
+    }
+
+    /// A busy upstream can have more PRs from other forks on a branch name
+    /// (`main`, `fix`) than the first page holds. When a page came back full
+    /// with no PR from the checkout's owner, list up to [`OWNER_SCAN`] heads
+    /// with only their numbers and owners, then fetch the owner's PRs by
+    /// number. Best effort: a failure here leaves the first page's answer.
+    async fn find_heads_past_first_page(
+        &self,
+        answers: &mut HashMap<RepoId, Result<RepoAnswer, BatchError>>,
+        fields: Fields,
+    ) {
+        let mut missed: HashMap<RepoId, Vec<Target>> = HashMap::new();
+        for (repo, answer) in answers.iter() {
+            let Ok(answer) = answer else { continue };
+            for branch in &answer.full_heads {
+                let candidates = answer.heads.get(branch).map_or(&[][..], Vec::as_slice);
+                if select_head_pr(candidates, &repo.owner).is_none() {
+                    missed.entry(repo.clone()).or_default().push(Target::Head(branch.clone()));
+                }
+            }
+        }
+        if missed.is_empty() {
+            return;
+        }
+        let mut by_number: HashMap<RepoId, Vec<Target>> = HashMap::new();
+        let mut hits: Vec<(RepoId, String, RepoId, u64)> = Vec::new();
+        for (host, chunk) in plan_calls(&missed) {
+            let Ok(body) = self.query(host, build_owner_query(&chunk)).await else { continue };
+            let Some(data) = body.get("data") else { continue };
+            for (r, (repo, targets)) in chunk.iter().enumerate() {
+                let Some(node) = data.get(format!("r{r}")).filter(|node| node.is_object()) else { continue };
+                let parent = node.get("parent").filter(|parent| parent.is_object()).and_then(|parent| {
+                    let (owner, name) = parent.get("nameWithOwner")?.as_str()?.split_once('/')?;
+                    Some((parent, RepoId::new(host, owner, name)))
+                });
+                for (t, target) in targets.iter().enumerate() {
+                    let Target::Head(branch) = target else { continue };
+                    let alias = format!("o{t}");
+                    let sources = std::iter::once((node, (*repo).clone())).chain(parent.clone());
+                    let mut found = 0;
+                    for (source, at) in sources {
+                        let numbers = source
+                            .get(&alias)
+                            .and_then(|list| list.get("nodes"))
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter(|pr| {
+                                pr.get("headRepositoryOwner")
+                                    .and_then(|owner| owner.get("login"))
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|login| login.eq_ignore_ascii_case(&repo.owner))
+                            })
+                            .filter_map(|pr| pr.get("number").and_then(Value::as_u64));
+                        for number in numbers {
+                            if found == OWNER_PICKS {
+                                break;
+                            }
+                            found += 1;
+                            by_number.entry(at.clone()).or_default().push(Target::Number(number));
+                            hits.push(((*repo).clone(), branch.clone(), at.clone(), number));
+                        }
+                    }
+                }
+            }
+        }
+        if hits.is_empty() {
+            return;
+        }
+        let fetched = self.fetch_once(&by_number, fields).await;
+        for (repo, branch, at, number) in hits {
+            let Some(Ok(found)) = fetched.get(&at) else { continue };
+            let Some(Some(pr)) = found.numbers.get(&number) else { continue };
+            let Some(Ok(answer)) = answers.get_mut(&repo) else { continue };
+            let candidates = answer.heads.entry(branch).or_default();
+            if !candidates.iter().any(|known| known.get("url") == pr.get("url")) {
+                candidates.push(pr.clone());
+            }
+        }
     }
 
     async fn call(
@@ -300,10 +481,17 @@ impl PrBatcher {
         repos: &[(&RepoId, Vec<Target>)],
         fields: Fields,
     ) -> Result<HashMap<RepoId, RepoAnswer>, BatchError> {
+        let body = self.query(host, build_query(repos, fields)).await?;
+        let data = body.get("data").unwrap_or(&Value::Null);
+        Ok(parse_answers(data, repos, &failed_paths(Some(&body)), fields.heads_per_branch()))
+    }
+
+    /// One `gh api graphql` call through the rate-limit gate. `Ok` carries
+    /// the whole body, whose `data` is an object.
+    async fn query(&self, host: &str, query: String) -> Result<Value, BatchError> {
         if let Some(wait) = blocked_for(host) {
             return Err(BatchError::RateLimited { wait });
         }
-        let query = build_query(repos, fields);
         let args = vec![
             "api".to_owned(),
             "graphql".to_owned(),
@@ -336,8 +524,8 @@ impl PrBatcher {
         } else if output.success {
             note_ok(host);
         }
-        let data = response.body.as_ref().and_then(|body| body.get("data")).filter(|data| data.is_object());
-        let Some(data) = data else {
+        let has_data = response.body.as_ref().and_then(|body| body.get("data")).is_some_and(Value::is_object);
+        if !has_data {
             let stderr = stderr.to_ascii_lowercase();
             if matches!(response.status, Some(401))
                 || stderr.contains("gh auth login")
@@ -347,9 +535,60 @@ impl PrBatcher {
                 return Err(BatchError::Authentication);
             }
             return Err(BatchError::Failed);
-        };
-        Ok(parse_answers(data, repos))
+        }
+        Ok(response.body.unwrap_or_default())
     }
+}
+
+/// Heads past the first page: how many to list per branch, and how many of
+/// the owner's PRs among them to fetch in full.
+const OWNER_SCAN: u32 = 100;
+const OWNER_PICKS: usize = 3;
+
+/// Group targets by host and split them into calls of at most
+/// [`MAX_TARGETS_PER_CALL`], in a stable order.
+fn plan_calls(wanted: &HashMap<RepoId, Vec<Target>>) -> Vec<(&str, Vec<(&RepoId, Vec<Target>)>)> {
+    let mut by_host: HashMap<&str, Vec<(&RepoId, Vec<Target>)>> = HashMap::new();
+    for (repo, targets) in wanted {
+        let mut targets = targets.clone();
+        dedupe(&mut targets);
+        if !targets.is_empty() {
+            by_host.entry(repo.host.as_str()).or_default().push((repo, targets));
+        }
+    }
+    let mut hosts: Vec<_> = by_host.into_iter().collect();
+    hosts.sort_by(|a, b| a.0.cmp(b.0));
+    let mut calls = Vec::new();
+    for (host, mut repos) in hosts {
+        repos.sort_by(|a, b| a.0.cmp(b.0));
+        calls.extend(chunk_targets(repos).into_iter().map(|chunk| (host, chunk)));
+    }
+    calls
+}
+
+/// The light follow-up for [`PrBatcher::find_heads_past_first_page`]: per
+/// head branch, [`OWNER_SCAN`] PR numbers and head owners in the repository
+/// and its fork parent (whose name the answer carries).
+pub(crate) fn build_owner_query(repos: &[(&RepoId, Vec<Target>)]) -> String {
+    let mut query = String::from("query {\n");
+    for (r, (repo, targets)) in repos.iter().enumerate() {
+        let mut lookups = String::new();
+        for (t, target) in targets.iter().enumerate() {
+            if let Target::Head(branch) = target {
+                lookups.push_str(&format!(
+                    "o{t}: pullRequests(headRefName: {}, first: {OWNER_SCAN}, states: [OPEN, CLOSED, MERGED], orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ nodes {{ number headRepositoryOwner {{ login }} }} }}\n",
+                    graphql_string(branch),
+                ));
+            }
+        }
+        query.push_str(&format!(
+            "r{r}: repository(owner: {}, name: {}) {{ {lookups}parent {{ nameWithOwner {lookups}}} }}\n",
+            graphql_string(&repo.owner),
+            graphql_string(&repo.name),
+        ));
+    }
+    query.push('}');
+    query
 }
 
 /// One repository's answers from two calls, each covering different targets.
@@ -358,6 +597,8 @@ fn merge_answers(mut earlier: RepoAnswer, later: RepoAnswer) -> RepoAnswer {
     earlier.default_branch = earlier.default_branch.or(later.default_branch);
     earlier.heads.extend(later.heads);
     earlier.numbers.extend(later.numbers);
+    earlier.failed |= later.failed;
+    earlier.full_heads.extend(later.full_heads);
     earlier
 }
 
@@ -425,12 +666,46 @@ pub(crate) fn build_query(repos: &[(&RepoId, Vec<Target>)], fields: Fields) -> S
     query
 }
 
-fn parse_answers(data: &Value, repos: &[(&RepoId, Vec<Target>)]) -> HashMap<RepoId, RepoAnswer> {
+/// The aliases GraphQL reported errors for, other than "not found", as
+/// their path from the root (`["r0"]`, `["r0", "n3"]`, `["r0", "parent",
+/// "h1"]`). Those fields came back null, but not because nothing is there.
+fn failed_paths(body: Option<&Value>) -> Vec<Vec<String>> {
+    body.and_then(|body| body.get("errors"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|error| error.get("type").and_then(Value::as_str) != Some("NOT_FOUND"))
+        .filter_map(|error| {
+            let path: Vec<String> = error
+                .get("path")?
+                .as_array()?
+                .iter()
+                .map_while(|part| part.as_str().map(str::to_owned))
+                .collect();
+            (!path.is_empty()).then_some(path)
+        })
+        .collect()
+}
+
+fn path_failed(failed: &[Vec<String>], prefix: &[&str]) -> bool {
+    failed.iter().any(|path| path.len() <= prefix.len() && path.iter().zip(prefix).all(|(a, b)| a == b))
+}
+
+fn parse_answers(
+    data: &Value,
+    repos: &[(&RepoId, Vec<Target>)],
+    failed: &[Vec<String>],
+    heads_first: u32,
+) -> HashMap<RepoId, RepoAnswer> {
     let mut answers: HashMap<RepoId, RepoAnswer> = HashMap::new();
     for (r, (repo, targets)) in repos.iter().enumerate() {
-        let node = data.get(format!("r{r}")).filter(|node| node.is_object());
+        let root = format!("r{r}");
+        let node = data.get(&root).filter(|node| node.is_object());
         let answer = answers.entry((*repo).clone()).or_default();
-        let Some(node) = node else { continue };
+        let Some(node) = node else {
+            answer.failed = path_failed(failed, &[&root]);
+            continue;
+        };
         answer.found = true;
         answer.default_branch = node
             .get("defaultBranchRef")
@@ -443,16 +718,21 @@ fn parse_answers(data: &Value, repos: &[(&RepoId, Vec<Target>)]) -> HashMap<Repo
             match target {
                 Target::Head(branch) => {
                     let alias = format!("h{t}");
+                    if path_failed(failed, &[&root, &alias]) || path_failed(failed, &[&root, "parent", &alias]) {
+                        continue;
+                    }
                     let mut candidates: Vec<Value> = Vec::new();
                     for source in [Some(node), parent].into_iter().flatten() {
-                        for pr in source
+                        let nodes = source
                             .get(&alias)
                             .and_then(|list| list.get("nodes"))
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter(|pr| pr.is_object())
+                            .and_then(Value::as_array);
+                        if nodes.is_some_and(|nodes| nodes.len() >= heads_first as usize)
+                            && !answer.full_heads.contains(branch)
                         {
+                            answer.full_heads.push(branch.clone());
+                        }
+                        for pr in nodes.into_iter().flatten().filter(|pr| pr.is_object()) {
                             let pr = normalize_pr(pr);
                             let url = pr.get("url").cloned();
                             if !candidates.iter().any(|known| known.get("url") == url.as_ref()) {
@@ -463,7 +743,11 @@ fn parse_answers(data: &Value, repos: &[(&RepoId, Vec<Target>)]) -> HashMap<Repo
                     answer.heads.insert(branch.clone(), candidates);
                 }
                 Target::Number(number) => {
-                    let pr = node.get(format!("n{t}")).filter(|pr| pr.is_object()).map(normalize_pr);
+                    let alias = format!("n{t}");
+                    if path_failed(failed, &[&root, &alias]) {
+                        continue;
+                    }
+                    let pr = node.get(&alias).filter(|pr| pr.is_object()).map(normalize_pr);
                     answer.numbers.insert(*number, pr);
                 }
             }
@@ -793,7 +1077,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn many_targets_in_one_repository_cost_one_call() {
         let host = "batch-one.test";
-        reset_gate_for_test(host);
+        isolate_gate_for_test();
         let gh = FakeGh::new(|query| {
             let mut repo = serde_json::Map::new();
             repo.insert("defaultBranchRef".into(), serde_json::json!({"name": "main"}));
@@ -826,7 +1110,7 @@ pub(crate) mod tests {
     async fn every_target_resolves_across_chunks(total: u64) {
         let host = format!("batch-split-{total}.test");
         let host = host.as_str();
-        reset_gate_for_test(host);
+        isolate_gate_for_test();
         // Answers every `nI: pullRequest(number: N)` alias with PR N.
         let gh = FakeGh::new(|query| {
             let mut repo = serde_json::Map::new();
@@ -856,7 +1140,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_failed_chunk_fails_the_whole_repository() {
         let host = "batch-split-fail.test";
-        reset_gate_for_test(host);
+        isolate_gate_for_test();
         let gh = FakeGh::new(|query| {
             if query.contains("pullRequest(number: 1)") {
                 ok(serde_json::json!({"data": {"r0": {"n0": {"number": 1}}}}))
@@ -874,7 +1158,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_rate_limit_blocks_the_host_until_the_reset_without_retrying() {
         let host = "batch-limit.test";
-        reset_gate_for_test(host);
+        isolate_gate_for_test();
         let gh = FakeGh::new(|_| rate_limited(600));
         let batcher = PrBatcher::new(gh.clone());
         let wanted = HashMap::from([(repo(host), vec![Target::Number(1)])]);
@@ -893,7 +1177,7 @@ pub(crate) mod tests {
     #[test]
     fn limits_without_a_reset_back_off_exponentially() {
         let host = "batch-exp.test";
-        reset_gate_for_test(host);
+        isolate_gate_for_test();
         let first = note_rate_limited(host, None);
         let second = note_rate_limited(host, None);
         let third = note_rate_limited(host, None);
@@ -907,7 +1191,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_low_remaining_quota_pauses_after_using_the_answer() {
         let host = "batch-low.test";
-        reset_gate_for_test(host);
+        isolate_gate_for_test();
         let gh = FakeGh::new(|_| GhOutput {
             success: true,
             stdout: b"HTTP/2.0 200 OK\r\nX-Ratelimit-Remaining: 3\r\n\r\n{\"data\":{\"r0\":{\"n0\":{\"number\":1}}}}".to_vec(),
@@ -923,7 +1207,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_missing_repository_is_reported_as_not_found() {
         let host = "batch-missing.test";
-        reset_gate_for_test(host);
+        isolate_gate_for_test();
         let gh = FakeGh::new(|_| GhOutput {
             success: false,
             stdout: b"HTTP/2.0 200 OK\r\n\r\n{\"data\":{\"r0\":null},\"errors\":[{\"type\":\"NOT_FOUND\"}]}".to_vec(),
@@ -972,6 +1256,94 @@ pub(crate) mod tests {
         std::fs::write(git.join("config"), "[remote \"a\"]\n\turl = https://github.com/a/b\n[remote \"c\"]\n\turl = https://github.com/c/d\n").unwrap();
         assert_eq!(repo_for_checkout(&main, "main"), None);
         assert_eq!(repo_for_checkout(dir.path(), "main"), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_field_is_unknown_not_missing() {
+        let host = "batch-partial.test";
+        isolate_gate_for_test();
+        let gh = FakeGh::new(|_| {
+            ok(serde_json::json!({
+                "data": {"r0": {"n0": {"number": 1}, "n1": null, "n2": null, "h3": null}},
+                "errors": [
+                    {"type": "NOT_FOUND", "path": ["r0", "n1"], "message": "Could not resolve to a PullRequest"},
+                    {"path": ["r0", "n2"], "message": "Something went wrong"},
+                    {"type": "SERVICE_UNAVAILABLE", "path": ["r0", "parent"], "message": "timeout"}
+                ]
+            }))
+        });
+        let batcher = PrBatcher::new(gh);
+        let targets = vec![Target::Number(1), Target::Number(2), Target::Number(3), Target::Head("b".into())];
+        let answers = batcher.fetch(&HashMap::from([(repo(host), targets)]), Fields::Detail).await;
+        let answer = answers[&repo(host)].as_ref().unwrap();
+        assert_eq!(answer.numbers[&1].as_ref().unwrap()["number"], 1);
+        assert_eq!(answer.numbers.get(&2), Some(&None), "not found is an answer");
+        assert!(!answer.numbers.contains_key(&3), "a failed field is unknown");
+        assert!(!answer.heads.contains_key("b"), "a failed parent lookup leaves the head unknown");
+
+        let gh = FakeGh::new(|_| {
+            ok(serde_json::json!({"data": {"r0": null}, "errors": [{"type": "INTERNAL", "path": ["r0"]}]}))
+        });
+        let answers = PrBatcher::new(gh).fetch(&HashMap::from([(repo(host), vec![Target::Number(1)])]), Fields::Detail).await;
+        assert_eq!(answers[&repo(host)], Err(BatchError::Failed), "a failed repository is not 'not found'");
+    }
+
+    #[tokio::test]
+    async fn a_fork_pr_past_the_first_page_of_heads_is_found() {
+        let host = "batch-fork-page.test";
+        isolate_gate_for_test();
+        let other = |number: u64| serde_json::json!({"number": number, "url": format!("https://x/{number}"),
+            "state": "OPEN", "headRepositoryOwner": {"login": format!("fork{number}")}});
+        let gh = FakeGh::new(move |query| {
+            if query.contains("o0: pullRequests(") {
+                let mut nodes: Vec<Value> = (1..=40).map(|n| serde_json::json!({"number": n, "headRepositoryOwner": {"login": format!("fork{n}")}})).collect();
+                nodes.push(serde_json::json!({"number": 77, "headRepositoryOwner": {"login": "Acme"}}));
+                ok(serde_json::json!({"data": {"r0": {"o0": {"nodes": []}, "parent": {"nameWithOwner": "Up/Widgets", "o0": {"nodes": nodes}}}}}))
+            } else if query.contains("pullRequest(number: 77)") {
+                assert!(query.contains("repository(owner: \"up\", name: \"widgets\")"), "fetched from the parent: {query}");
+                ok(serde_json::json!({"data": {"r0": {"n0": {"number": 77, "url": "https://x/77", "state": "OPEN",
+                    "headRepositoryOwner": {"login": "acme"}}}}}))
+            } else {
+                let page: Vec<Value> = (1..=20).map(other).collect();
+                ok(serde_json::json!({"data": {"r0": {"h0": {"nodes": []}, "parent": {"h0": {"nodes": page}}}}}))
+            }
+        });
+        let batcher = PrBatcher::new(gh.clone());
+        let answers = batcher.fetch(&HashMap::from([(repo(host), vec![Target::Head("main".into())])]), Fields::Summary).await;
+        let answer = answers[&repo(host)].as_ref().unwrap();
+        assert_eq!(select_head_pr(&answer.heads["main"], "acme").unwrap()["number"], 77);
+        assert_eq!(gh.calls(), 3, "page, owner scan, PR by number");
+
+        // A page that already holds the owner's PR costs no follow-up.
+        let gh = FakeGh::new(move |_| {
+            let mut page: Vec<Value> = (1..=19).map(other).collect();
+            page.push(serde_json::json!({"number": 5, "url": "https://x/own", "headRepositoryOwner": {"login": "acme"}}));
+            ok(serde_json::json!({"data": {"r0": {"parent": {"h0": {"nodes": page}}}}}))
+        });
+        let answers = PrBatcher::new(gh.clone()).fetch(&HashMap::from([(repo(host), vec![Target::Head("main".into())])]), Fields::Summary).await;
+        assert!(answers[&repo(host)].is_ok());
+        assert_eq!(gh.calls(), 1);
+    }
+
+    #[test]
+    fn hosts_yml_gives_the_active_account_per_host() {
+        let users = parse_hosts_users(
+            "github.com:\n    users:\n        alice:\n            oauth_token: x\n        bob:\n    git_protocol: https\n    user: Bob\n\
+             ghe.example.com:\n  oauth_token: y\n  user: \"carol\"\nempty.example.com:\n    git_protocol: ssh\n",
+        );
+        assert_eq!(users.get("github.com").map(String::as_str), Some("bob"));
+        assert_eq!(users.get("ghe.example.com").map(String::as_str), Some("carol"));
+        assert!(!users.contains_key("empty.example.com"));
+    }
+
+    #[test]
+    fn each_test_scope_has_its_own_gate() {
+        let host = "batch-scope.test";
+        isolate_gate_for_test();
+        note_rate_limited(host, Some(Duration::from_secs(600)));
+        assert!(blocked_for(host).is_some());
+        isolate_gate_for_test();
+        assert!(blocked_for(host).is_none(), "a new scope starts unblocked");
     }
 
     #[test]

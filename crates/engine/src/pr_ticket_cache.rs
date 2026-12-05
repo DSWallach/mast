@@ -390,6 +390,9 @@ struct Inner {
     >,
     /// Batched GraphQL lookups: one `gh` call per host per sweep.
     batcher: crate::github_batch::PrBatcher,
+    /// Set while a rate-limit wait has been reported, so it is logged once
+    /// per back-off rather than every tick.
+    limit_reported: std::sync::atomic::AtomicBool,
 }
 
 /// Cheap to clone (an `Arc` around the shared cache) — hand a clone to the
@@ -525,6 +528,7 @@ impl PrTicketCache {
                 review_prs_failed_at: Mutex::new(None),
                 linear: Mutex::new(None),
                 batcher,
+                limit_reported: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -932,7 +936,9 @@ impl PrTicketCache {
         }
         // While GitHub has rate-limited us, ask it nothing: pending keys wait
         // for the reset instead of failing into per-key retries.
-        let github_open = crate::github_batch::blocked_for(crate::github_batch::DEFAULT_HOST).is_none();
+        let github_wait = crate::github_batch::blocked_for(crate::github_batch::DEFAULT_HOST);
+        let github_open = github_wait.is_none();
+        self.report_rate_limit(github_wait);
         let pr_keys = if github_open { self.take_pending_prs(PR_KEYS_PER_BATCH) } else { Vec::new() };
         let looked_up = self.lookup_prs(pr_keys).await;
         let mut pr_results = Vec::with_capacity(looked_up.len());
@@ -1101,6 +1107,26 @@ impl PrTicketCache {
         lock(&self.inner.pr_cache).insert(PrKey::Url(url.to_owned()), Entry { data: status, fetched_at: Instant::now() - age });
     }
 
+    /// Say once per back-off that PR lookups are waiting on GitHub's rate
+    /// limit, so a status that stops updating has a visible cause.
+    fn report_rate_limit(&self, wait: Option<Duration>) {
+        use std::sync::atomic::Ordering;
+        let Some(wait) = wait else {
+            if self.inner.limit_reported.swap(false, Ordering::Relaxed) {
+                tracing::info!("GitHub rate limit lifted; PR lookups resume");
+            }
+            return;
+        };
+        let waiting = lock(&self.inner.pending_pr).len();
+        if waiting > 0 && !self.inner.limit_reported.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                waiting,
+                resume_in_secs = wait.as_secs(),
+                "GitHub rate limited this account; PR lookups wait for the reset"
+            );
+        }
+    }
+
     /// Drain up to `limit` pending PR keys, oldest observation first
     /// (never-fetched keys first of all).
     fn take_pending_prs(&self, limit: usize) -> Vec<PrKey> {
@@ -1242,13 +1268,15 @@ impl PrTicketCache {
                 continue;
             }
             let data = match answer {
-                Some(Ok(answer)) => answer
-                    .numbers
-                    .get(&number)
-                    .cloned()
-                    .flatten()
-                    .map(|pr| pr_json_to_status(&pr)),
+                Some(Ok(answer)) if answer.found => answer.numbers.get(&number).cloned(),
+                Some(Ok(_)) => Some(None),
                 _ => None,
+            };
+            let data = match data {
+                Some(pr) => pr.map(|pr| pr_json_to_status(&pr)),
+                // A failed call or field is no news: keep what was known
+                // (retried after the TTL, like a success, not every tick).
+                None => details.get(&(repo.clone(), number)).and_then(|entry| entry.data.clone()),
             };
             details.insert((repo, number), Entry { data, fetched_at: Instant::now() });
         }
@@ -1518,13 +1546,20 @@ fn resolve_planned(
                 continue;
             }
         };
+        // A target missing from the answer failed inside an answered call.
         let found = match target {
-            Target::Number(number) => answer.numbers.get(number).cloned().flatten(),
+            Target::Number(number) => answer.numbers.get(number).cloned(),
             Target::Head(branch) => answer
                 .heads
                 .get(branch)
-                .and_then(|candidates| select_head_pr(candidates, &repo.owner))
-                .cloned(),
+                .map(|candidates| select_head_pr(candidates, &repo.owner).cloned()),
+        };
+        let Some(found) = found else {
+            if index == 0 {
+                return Some(PrLookup::Error);
+            }
+            errored = true;
+            continue;
         };
         if let Some(pr) = found {
             return Some(PrLookup::Found(pr_json_to_status(&pr)));
@@ -2959,8 +2994,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_sweep_of_many_pull_request_urls_costs_one_gh_call() {
-        use crate::github_batch::{DEFAULT_HOST, PrBatcher, reset_gate_for_test, tests::FakeGh};
-        reset_gate_for_test(DEFAULT_HOST);
+        use crate::github_batch::{PrBatcher, isolate_gate_for_test, tests::FakeGh};
+        isolate_gate_for_test();
         let gh = FakeGh::new(answer_numbers);
         let cache = PrTicketCache::with_batcher(PrBatcher::new(gh.clone()));
         let keys: Vec<PrKey> =
@@ -2974,13 +3009,52 @@ mod tests {
             assert!(url.ends_with(&format!("/{}", status.number)));
         }
         assert_eq!(cache.pending_pr_count_for_test(), 0);
-        reset_gate_for_test(DEFAULT_HOST);
+    }
+
+    #[tokio::test]
+    async fn a_failed_detail_refresh_keeps_the_known_good_entries() {
+        use crate::github_batch::{GhOutput, PrBatcher, isolate_gate_for_test, tests::{FakeGh, ok}};
+        isolate_gate_for_test();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        // First a whole-call failure, then an answered call whose PR #2
+        // field failed: neither may wipe what the cache knew.
+        let gh = FakeGh::new(move |_| match seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => GhOutput { success: false, stdout: b"HTTP/2.0 502 Bad Gateway\r\n\r\n".to_vec(), stderr: b"gh: HTTP 502".to_vec() },
+            _ => ok(serde_json::json!({
+                "data": {"r0": {"n0": {"number": 1, "state": "MERGED", "url": "https://github.com/acme/widgets/pull/1"}, "n1": null}},
+                "errors": [{"path": ["r0", "n1"], "message": "Something went wrong"}]
+            })),
+        });
+        let cache = PrTicketCache::with_batcher(PrBatcher::new(gh.clone()));
+        *lock(&cache.inner.my_prs_list) =
+            Some((vec![sample_my_pr(1, "acme/widgets"), sample_my_pr(2, "acme/widgets")], Instant::now()));
+        let known = |number: u64| Entry {
+            data: Some(pr_json_to_status(&serde_json::json!({"number": number, "state": "OPEN"}))),
+            fetched_at: Instant::now() - CACHE_TTL * 2,
+        };
+        for number in [1, 2] {
+            lock(&cache.inner.my_pr_detail).insert(("acme/widgets".into(), number), known(number));
+        }
+        let state = |number: u64| {
+            lock(&cache.inner.my_pr_detail)[&("acme/widgets".to_owned(), number)].data.as_ref().map(|pr| pr.state.clone())
+        };
+
+        cache.sweep_my_pr_details().await;
+        assert_eq!((state(1).as_deref(), state(2).as_deref()), (Some("open"), Some("open")), "a failed call keeps both");
+        for number in [1, 2] {
+            lock(&cache.inner.my_pr_detail).insert(("acme/widgets".into(), number), known(number));
+        }
+        cache.sweep_my_pr_details().await;
+        assert_eq!(gh.calls(), 2);
+        assert_eq!(state(1).as_deref(), Some("merged"), "the answered PR updates");
+        assert_eq!(state(2).as_deref(), Some("open"), "the failed field keeps its last value");
     }
 
     #[tokio::test]
     async fn a_rate_limited_sweep_defers_its_keys_without_retrying() {
-        use crate::github_batch::{DEFAULT_HOST, PrBatcher, blocked_for, reset_gate_for_test, tests::{FakeGh, rate_limited}};
-        reset_gate_for_test(DEFAULT_HOST);
+        use crate::github_batch::{DEFAULT_HOST, PrBatcher, blocked_for, isolate_gate_for_test, tests::{FakeGh, rate_limited}};
+        isolate_gate_for_test();
         let gh = FakeGh::new(|_| rate_limited(900));
         let cache = PrTicketCache::with_batcher(PrBatcher::new(gh.clone()));
         let keys: Vec<PrKey> =
@@ -2994,6 +3068,5 @@ mod tests {
         }
         assert_eq!(gh.calls(), 1, "one call, then backoff: no retries");
         assert_eq!(cache.pending_pr_count_for_test(), 5);
-        reset_gate_for_test(DEFAULT_HOST);
     }
 }
