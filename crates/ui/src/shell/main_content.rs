@@ -399,6 +399,11 @@ impl Shell {
                         ))
                     })
                     .child(self.render_terminal_container(window, cx))
+                    // The Guided What / How / Use strip under an open chat;
+                    // the measured stack keeps the transcript clear of it.
+                    .when(has_selection, |el| {
+                        el.children(crate::components::learn_strip(&crate::guided_help::WORKSPACE, theme, cx))
+                    })
             })
             .child(
                 div()

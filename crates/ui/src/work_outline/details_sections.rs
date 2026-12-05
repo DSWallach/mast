@@ -22,6 +22,24 @@ pub(in crate::work_outline) fn section_group(
     group
 }
 
+/// A [`section_group`] with the Guided explainer under its label.
+pub(in crate::work_outline) fn explained_group(
+    selector: &'static str,
+    label: &'static str,
+    explainer: &'static crate::guided_help::Explainer,
+    sections: Vec<Option<AnyElement>>,
+    theme: &Theme,
+    cx: &gpui::App,
+) -> Vec<AnyElement> {
+    let mut group = section_group(selector, label, sections, theme);
+    if !group.is_empty()
+        && let Some(explainer) = crate::components::explainer(explainer, theme, cx)
+    {
+        group.insert(1, explainer);
+    }
+    group
+}
+
 /// The first element of a section renderer's result, whether it returns one
 /// element or an optional one, for building a [`section_group`].
 pub(in crate::work_outline) fn one<T: IntoElement>(rendered: impl IntoIterator<Item = T>) -> Option<AnyElement> {

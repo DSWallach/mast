@@ -166,6 +166,7 @@ impl WorkItemDetails {
         frame.child(
             crate::components::outline_details_body(theme)
                 .child(header)
+                .children(crate::components::explainer(&crate::guided_help::ITEM_PANE, theme, cx))
                 .children(sections.into_iter().flatten())
                 .when_some(error, |el, error| {
                     el.child(

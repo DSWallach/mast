@@ -186,6 +186,7 @@ impl Shell {
             .flex_col()
             .gap(px(2.0))
             .children(children)
+            .children(crate::components::explainer(&crate::guided_help::VIEW_OPTIONS, theme, cx))
             .into_any_element()
     }
 }

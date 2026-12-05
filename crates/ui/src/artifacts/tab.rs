@@ -1757,19 +1757,26 @@ impl gpui::Render for ArtifactTab {
         self.track_questions(&artifact, window, cx);
         let badges = self.render_badges(&artifact, &theme, cx);
         let plan_linear = self.render_plan_linear(&artifact, &theme, cx);
-        // Help card on a pinned plan (R18). T13 may revise the copy.
+        // Help card on a pinned plan (R18).
         let plan_help = artifact
             .pinned_as_plan
             .then(|| {
                 crate::components::help_card(
                     "artifact-plan",
                     "Plan",
-                    "This artifact is the work item's pinned plan: agents working on the item read it. Answer its open questions where they appear; the contents rail jumps to each section and question.",
+                    crate::guided_help::PLAN_CARD,
                     &theme,
                     cx,
                 )
             })
             .flatten();
+        // Guided explainers (R24): what an options artifact is, and the page's
+        // What / How / Use strip.
+        let options_help = matches!(self.body, Some(ArtifactBody::Options(_)))
+            .then(|| crate::components::explainer(&crate::guided_help::ARTIFACT_OPTIONS, &theme, cx))
+            .flatten()
+            .map(|explainer| div().flex_none().px(px(12.0)).pt(px(6.0)).child(explainer));
+        let learn = crate::components::learn_strip(&crate::guided_help::ARTIFACT, &theme, cx);
         let header = self.render_header(&artifact, &theme, cx);
         let toolbar = self.render_toolbar(&artifact, &theme, cx);
         let picker = self.render_picker(&artifact, &theme, cx);
@@ -1828,12 +1835,14 @@ impl gpui::Render for ArtifactTab {
             .children(badges)
             .children(plan_linear)
             .children(plan_help)
+            .children(options_help)
             .child(toolbar)
             .children(picker)
             .children(notice)
             .children(find_bar)
             .child(div().flex_1().min_h_0().relative().child(body))
             .children(question_batch_bar)
+            .children(learn)
     }
 }
 

@@ -636,6 +636,15 @@ pub fn handoff_fixture(data_dir: PathBuf, cx: &mut App) -> Entity<crate::shell::
 /// The titlebar popover with the Space Builds panel: one running build, two queued, a recent pass
 /// and a recent failure whose log is open. The sidebar rows carry the same queue state.
 pub fn builds_fixture(data_dir: PathBuf, window: &mut Window, cx: &mut App) -> Entity<crate::shell::Shell> {
+    builds_fixture_with(data_dir, |_| {}, window, cx)
+}
+
+fn builds_fixture_with(
+    data_dir: PathBuf,
+    extra: impl FnOnce(&mut crate::state::AppState),
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<crate::shell::Shell> {
     let shell = chat_fixture_with(
         data_dir,
         |state, _| {
@@ -671,6 +680,7 @@ pub fn builds_fixture(data_dir: PathBuf, window: &mut Window, cx: &mut App) -> E
                 jobs: vec![running, first, second, passed, failed],
                 quiet_window_active: false,
             });
+            extra(state);
         },
         cx,
     );
@@ -687,6 +697,44 @@ pub fn palette_fixture(data_dir: PathBuf, window: &mut Window, cx: &mut App) -> 
         cx,
     );
     shell.update(cx, |shell, cx| shell.fixture_snapshot_palette(window, cx));
+    shell
+}
+
+/// The running chats popover with a full list (R24 review): the Builds block,
+/// twelve working chats and, in Guided, the Running explainer and the Status
+/// strip, so a preview shows whether the hints and the strip stay on screen
+/// in a 900 px window.
+pub fn running_full_fixture(data_dir: PathBuf, window: &mut Window, cx: &mut App) -> Entity<crate::shell::Shell> {
+    builds_fixture_with(
+        data_dir,
+        |state| {
+            let now = chrono::Utc::now();
+            for n in 1..=12 {
+                let id = format!("fixture-running-{n}");
+                state.chats.push(serde_json::from_value(serde_json::json!({"id":id,"deviceId":"local","spaceId":"fixture-space","title":format!("Worker {n}: refresh the outline rows"),"archived":false,"createdAt":"2026-09-08T00:00:00Z"})).unwrap());
+                state.sessions.push(mast_proto::Session {
+                    chat_id: id,
+                    device_id: "local".into(),
+                    status: mast_proto::SessionStatus::Working,
+                    started_at: Some(now - chrono::Duration::minutes(n)),
+                    updated_at: now,
+                    last_completed_turn: None,
+                    awaiting_input: None,
+                    last_turn_tool_failures: None,
+                    todo_progress: None, job_wait: None,
+                });
+            }
+        },
+        window,
+        cx,
+    )
+}
+
+/// `running_full_fixture` with the popover's body scrolled to its end: the
+/// end of the chat list and, in Guided, the Status strip.
+pub fn running_full_end_fixture(data_dir: PathBuf, window: &mut Window, cx: &mut App) -> Entity<crate::shell::Shell> {
+    let shell = running_full_fixture(data_dir, window, cx);
+    shell.update(cx, |shell, _| shell.fixture_snapshot_running_end());
     shell
 }
 

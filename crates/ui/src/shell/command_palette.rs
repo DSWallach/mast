@@ -765,6 +765,10 @@ impl Shell {
                         &crate::settings::badge_combo("mod-k"),
                     )),
             )
+            .children(
+                crate::components::explainer(&crate::guided_help::PALETTE, &theme, cx)
+                    .map(|explainer| div().flex_none().px(px(12.0)).pt(px(8.0)).child(explainer)),
+            )
             .child(body)
             // The key legend is Guided's inline hint; Minimal and Compact rely
             // on the rows' own shortcut badges (R19).

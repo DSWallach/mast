@@ -89,6 +89,7 @@ impl WorkItemDetails {
             .flex_1()
             .min_w(px(if behavior.side_column { 420.0 } else { 0.0 }))
             .child(self.render_leads(&leads, theme, cx))
+            .children(crate::components::explainer(&crate::guided_help::SWARM_MATRIX, theme, cx))
             .child(self.render_matrix(theme, cx));
         let side = div()
             .flex()
@@ -116,7 +117,7 @@ impl WorkItemDetails {
             .children(crate::components::help_card(
                 "swarm",
                 "Swarm",
-                "Use the verification matrix to trace each requirement to its tickets, commands and docs. Click a row to see what clears a gap.",
+                crate::guided_help::SWARM_CARD,
                 theme,
                 cx,
             ))

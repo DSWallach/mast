@@ -275,13 +275,11 @@ pub(super) fn render(
     if diff_rows.is_empty() && matches!(load, Load::Ready) {
         body = body.child(rows::text("No pending directive changes", 11.0, theme.text_muted));
     }
-    // T13 may reword this Guided explainer; the text says what the card compares and what the buttons do.
+    // Guided explainer: what the card compares and what the buttons do.
     body = body.children(crate::components::help_card(
         "directive-review",
         "Directive review",
-        "This compares the directives you approved at the last hand-off with the set now. Accept or Confirm keeps a row, \
-         Undo or Reject drops it, and Edit changes its text. Your cited changes confirm themselves when the countdown ends; \
-         agent proposals wait for you.",
+        crate::guided_help::DIRECTIVE_CARD,
         theme,
         cx,
     ));

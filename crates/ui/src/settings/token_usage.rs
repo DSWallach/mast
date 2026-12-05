@@ -421,7 +421,8 @@ impl Render for TokenUsagePage {
         let labelled = behavior.detail_columns;
         let mut content=widgets::page_column()
             .child(widgets::page_header(&theme,"Token usage",None))
-            .child(widgets::page_subtitle(&theme,"Find expensive activities, tools, and instructions. Compare provider usage with observed payload overhead."));
+            .child(widgets::page_subtitle(&theme,"Find expensive activities, tools, and instructions. Compare provider usage with observed payload overhead."))
+            .children(crate::components::explainer(&crate::guided_help::TOKEN_USAGE, &theme, cx));
         let state = self.state.read(cx);
         let devices = state.devices.clone();
         let local = state.local_device_id.clone();
