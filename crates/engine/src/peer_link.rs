@@ -1814,8 +1814,9 @@ impl PeerGate {
                 let repo = self.space_path(&p.space_id).await.map_err(failed)?;
                 let _slot = GIT_JOBS.acquire().await.map_err(|e| failed(e.to_string()))?;
                 let space_id = p.space_id.clone();
-                // Chats bound and builds queued after this read are rechecked
-                // right before any worktree is removed (see claim_worktree_use).
+                // Bindings and build jobs still being written at this read, or
+                // written after it, are rechecked right before any worktree is
+                // removed (see claim_worktree_use).
                 let since = std::time::Instant::now();
                 let in_use = self.folders_in_use(&space_id).await;
                 let mut reply = tokio::task::spawn_blocking(move || {

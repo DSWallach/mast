@@ -2566,7 +2566,8 @@ impl AgentToolsService {
         // A queued job has no process in cwd yet: claim it so a peer worktree
         // prune that read its in-use list earlier keeps it, then make sure the
         // prune did not remove it first.
-        crate::peer_git::claim_worktree_use(&cwd);
+        // Held until the job is written to the queue, at the end of this call.
+        let _claim = crate::peer_git::claim_worktree_use(&cwd);
         if !cwd.is_dir() {
             return Err(AgentToolError::invalid("cwd must be an existing directory"));
         }

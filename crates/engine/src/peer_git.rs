@@ -45,35 +45,70 @@ static APPLY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// [`claim_worktree_use`]: a chat binding or a build queued in a worktree is
 /// either seen by the prune or comes after the worktree is gone.
 static PRUNE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// Folders chats bound or build jobs were queued in, newest last.
-static CLAIMS: std::sync::Mutex<std::collections::VecDeque<(PathBuf, Instant)>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
-/// Claims kept; an apply checks only those made since it read the in-use list.
+/// Folders chats are binding or build jobs are being queued in.
+static CLAIMS: std::sync::Mutex<Claims> = std::sync::Mutex::new(Claims {
+    active: Vec::new(),
+    released: std::collections::VecDeque::new(),
+});
+/// Released claims kept; an apply checks only those released since it read
+/// the in-use list.
 const MAX_CLAIMS: usize = 1024;
 
-/// Record that a chat is binding, or a build job is being queued in, `dir`.
-/// Call it before the binding or job is written and before checking that
-/// `dir` still exists: a peer worktree prune that read its in-use list
-/// earlier keeps the worktree, and one already removing it finishes first.
-pub(crate) fn claim_worktree_use(dir: &Path) {
-    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let _gate = PRUNE_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut claims = CLAIMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if claims.len() >= MAX_CLAIMS {
-        claims.pop_front();
-    }
-    claims.push_back((dir, Instant::now()));
+struct Claims {
+    /// Claims whose binding or job is still being written.
+    active: Vec<PathBuf>,
+    /// Finished claims with the time each was released, newest last.
+    released: std::collections::VecDeque<(PathBuf, Instant)>,
 }
 
-/// Whether a folder inside `dir` was claimed at or after `since`.
+/// A chat binding, or a build job being queued, in a folder. It keeps any
+/// peer worktree holding the folder from being pruned while it lives, and
+/// for any apply that read its in-use list before it was dropped: hold it
+/// until the binding or job is written.
+#[must_use = "a claim protects the worktree only while it is held"]
+pub(crate) struct WorktreeClaim {
+    dir: PathBuf,
+}
+
+impl Drop for WorktreeClaim {
+    fn drop(&mut self) {
+        let mut claims = CLAIMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(at) = claims.active.iter().position(|dir| *dir == self.dir) {
+            claims.active.swap_remove(at);
+        }
+        if claims.released.len() >= MAX_CLAIMS {
+            claims.released.pop_front();
+        }
+        claims.released.push_back((std::mem::take(&mut self.dir), Instant::now()));
+    }
+}
+
+/// Claim `dir` for a chat that is binding it, or a build job being queued in
+/// it. Call it before checking that `dir` still exists and keep the claim
+/// until the binding or job is written: a peer worktree prune keeps the
+/// worktree while the claim is held, and an apply that read its in-use list
+/// before the claim was released keeps it too. A prune already removing the
+/// worktree finishes first.
+pub(crate) fn claim_worktree_use(dir: &Path) -> WorktreeClaim {
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let _gate = PRUNE_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    CLAIMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).active.push(dir.clone());
+    WorktreeClaim { dir }
+}
+
+/// Whether a folder inside `dir` is claimed now, or had a claim released at
+/// or after `since` (its binding or job may be missing from an in-use list
+/// read at `since`).
 fn claimed_since(dir: &Path, since: Instant) -> bool {
-    let claims: Vec<PathBuf> = CLAIMS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .iter()
-        .filter(|(_, at)| *at >= since)
-        .map(|(path, _)| path.clone())
-        .collect();
+    let claims: Vec<PathBuf> = {
+        let claims = CLAIMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        claims
+            .active
+            .iter()
+            .cloned()
+            .chain(claims.released.iter().filter(|(_, at)| *at >= since).map(|(path, _)| path.clone()))
+            .collect()
+    };
     holds_any(dir, &claims)
 }
 
@@ -631,7 +666,8 @@ fn survey_peer_worktrees(
 /// branch goes with its worktree; an unmerged one stays, so sending it again
 /// brings its worktree back. `busy` is asked again for each one right before
 /// it goes, under the gate [`claim_worktree_use`] also takes, so a chat or
-/// build that claimed it since the survey keeps it. Its cleanliness, ignored
+/// build still writing its claim, or that wrote it after the in-use list was
+/// read, keeps it. Its cleanliness, ignored
 /// files included, is read again there too, so a file written since the
 /// survey keeps it. Returns the worktrees removed.
 fn prune_peer_worktrees(repo: &Path, candidates: &[PeerWorktree], busy: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
@@ -1317,19 +1353,54 @@ mod tests {
         let busy = |d: &Path| holds_any(d, &in_use) || claimed_since(d, since);
         let candidates = survey_peer_worktrees(&repo, &owned, &policy, later, &busy);
         assert!(candidates.iter().all(|w| w.keep.is_none()), "all three looked free at the survey");
-        // Meanwhile a chat binds one worktree and a build is queued in a subfolder of another.
+        // Meanwhile a chat binds one worktree (its binding written, the claim
+        // released) and a build is still being queued in a subfolder of another.
         std::fs::create_dir_all(queued.join("crates")).unwrap();
-        claim_worktree_use(&bound);
-        claim_worktree_use(&queued.join("crates"));
+        drop(claim_worktree_use(&bound));
+        let queuing = claim_worktree_use(&queued.join("crates"));
         let removed = prune_peer_worktrees(&repo, &candidates, &busy);
         assert_eq!(removed, vec![free.clone()], "only the unclaimed worktree goes");
         assert!(bound.exists() && queued.exists() && !free.exists());
+        drop(queuing);
 
-        // A claim made before the list was read is the list's job, not the recheck's.
+        // A claim released before the list was read is the list's job, not the recheck's.
         let read_later = Instant::now();
         let candidates = survey_peer_worktrees(&repo, &owned[..1], &policy, later, &|_: &Path| false);
         let removed = prune_peer_worktrees(&repo, &candidates, &|d: &Path| claimed_since(d, read_later));
         assert_eq!(removed, vec![bound.clone()]);
+    }
+
+    #[test]
+    fn a_bind_claimed_before_the_in_use_list_was_read_and_written_after_keeps_its_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        repo_with_commit(&repo);
+        let (held, late) = (dir.path().join("held"), dir.path().join("late"));
+        for (path, name) in [(&held, "held"), (&late, "late")] {
+            run(&repo, &["worktree", "add", "-q", "-b", &format!("peer/peerone/{name}"), path.to_str().unwrap()]);
+        }
+        let owned: Vec<(PathBuf, String)> = [(&held, "held"), (&late, "late")]
+            .into_iter()
+            .map(|(path, name)| (path.clone(), format!("refs/heads/peer/peerone/{name}")))
+            .collect();
+        let policy = PeerWorktreePolicy { limit: 2, idle_age: Duration::from_secs(60) };
+        let later = SystemTime::now() + Duration::from_secs(2 * 60 * 60);
+        // Two binds claim their worktrees, then the apply reads its in-use
+        // list, which misses both bindings: neither is written yet.
+        let held_claim = claim_worktree_use(&held);
+        let late_claim = claim_worktree_use(&late);
+        let since = Instant::now();
+        let in_use: Vec<PathBuf> = Vec::new();
+        let busy = |d: &Path| holds_any(d, &in_use) || claimed_since(d, since);
+        let candidates = survey_peer_worktrees(&repo, &owned, &policy, later, &|_: &Path| false);
+        assert!(candidates.iter().all(|w| w.keep.is_none()));
+        // One bind finishes (binding written after the list was read); the other is still writing.
+        drop(late_claim);
+        let removed = prune_peer_worktrees(&repo, &candidates, &busy);
+        assert!(removed.is_empty(), "both are kept: {removed:?}");
+        assert!(held.exists() && late.exists());
+        drop(held_claim);
     }
 
     #[test]
