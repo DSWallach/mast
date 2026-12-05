@@ -193,7 +193,18 @@ struct Inner {
     /// When run identities were last reconciled; `None` = due now.
     identities_checked: std::sync::Mutex<Option<i64>>,
     purges: std::sync::Mutex<purge::PurgeState>,
+    /// Woken after a task save, pause, delete or run change, so the Daily
+    /// Briefing writer runs without waiting for its next tick.
+    briefing_nudge: Arc<tokio::sync::Notify>,
 }
+struct NudgeOnDrop<'a>(&'a tokio::sync::Notify);
+
+impl Drop for NudgeOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 #[derive(Clone)]
 pub struct ScheduledTasks(Arc<Inner>);
 impl ScheduledTasks {
@@ -239,6 +250,7 @@ impl ScheduledTasks {
             cancel: CancellationToken::new(),
             identities_checked: std::sync::Mutex::new(None),
             purges: Default::default(),
+            briefing_nudge: Default::default(),
         })))
     }
     /// Whether new interactive chats start with the briefing index line.
@@ -270,6 +282,25 @@ impl ScheduledTasks {
                 .unwrap_or_default()
         }
     }
+    /// Daily Briefing: the task definitions on this device.
+    pub(crate) fn briefing_tasks(&self) -> Result<Vec<ScheduledTask>, EngineError> {
+        self.0.store.tasks()
+    }
+
+    /// Daily Briefing: every run of one task that belongs to `[from, to)`.
+    pub(crate) fn briefing_runs(&self, task_id: &str, from: i64, to: i64) -> Result<Vec<ScheduledRun>, EngineError> {
+        self.0.store.runs_belonging(task_id, from, to)
+    }
+
+    /// Daily Briefing: notified when a task or run changes.
+    pub(crate) fn briefing_nudge(&self) -> Arc<tokio::sync::Notify> {
+        self.0.briefing_nudge.clone()
+    }
+
+    pub(crate) fn doc_host(&self) -> &DocHost {
+        &self.0.host
+    }
+
     pub fn briefing_index_reader(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let store = self.0.store.clone();
         move || store.briefing_index().unwrap_or(false)
@@ -302,6 +333,9 @@ impl ScheduledTasks {
         refresh_provided: bool,
     ) -> Result<ScheduledTasksSnapshot, EngineError> {
         let _guard = self.0.gate.lock().await;
+        // Wakes the briefing writer once the request is done, whatever path
+        // it returns by (a save, pause or delete rewrites the binding).
+        let _nudge = NudgeOnDrop(&self.0.briefing_nudge);
         let now = crate::now_ms();
         let mut input = serde_json::to_string(&request).map_err(fail)?;
         // Preserve legacy operation inputs. Explicit Interactive on an

@@ -223,13 +223,13 @@ fn swarm_reads_only_when_its_section_is_open(cx: &mut gpui::TestAppContext) {
     };
 
     assert!(row_bounds(vcx, "detail-section-swarm".into()).is_some());
-    assert!(!details.read_with(vcx, |d, _| d.section_is_open("swarm")), "closed by default");
+    assert!(!details.read_with(vcx, |d, cx| d.section_is_open("swarm", cx)), "closed by default");
     vcx.run_until_parked();
     draw(vcx);
     assert!(swarm_reads(&mut requests).is_empty(), "a closed Swarm section sends no read");
 
     toggle(vcx);
-    assert!(details.read_with(vcx, |d, _| d.section_is_open("swarm")));
+    assert!(details.read_with(vcx, |d, cx| d.section_is_open("swarm", cx)));
     let mut expected = vec![mast_rpc::methods::GET_LIVING_DOCS.to_owned(), mast_rpc::methods::GET_QUOTA_HEADROOM.to_owned()];
     expected.sort();
     assert_eq!(swarm_reads(&mut requests), expected, "opening reads Living Docs and quota once each");
@@ -237,7 +237,7 @@ fn swarm_reads_only_when_its_section_is_open(cx: &mut gpui::TestAppContext) {
     assert!(swarm_reads(&mut requests).is_empty(), "drawing an open section again does not read again");
 
     toggle(vcx);
-    assert!(!details.read_with(vcx, |d, _| d.section_is_open("swarm")));
+    assert!(!details.read_with(vcx, |d, cx| d.section_is_open("swarm", cx)));
     draw(vcx);
     assert!(swarm_reads(&mut requests).is_empty(), "closing sends no read");
 }
@@ -329,7 +329,7 @@ fn every_inventoried_item_page_selector_is_present(cx: &mut gpui::TestAppContext
             continue;
         }
         assert!(row_bounds(vcx, format!("detail-section-{}", spec.id)).is_some(), "the Space root draws {}", spec.id);
-        assert!(details.read_with(vcx, |d, _| d.section_is_open(spec.id)), "Expand all opened {}", spec.id);
+        assert!(details.read_with(vcx, |d, cx| d.section_is_open(spec.id, cx)), "Expand all opened {}", spec.id);
     }
 }
 
@@ -456,7 +456,7 @@ fn flip_section_and_check(
         f32::from(row_bounds(vcx, format!("detail-section-{id}")).unwrap_or_else(|| panic!("{id} is drawn")).size.height)
     };
     for _ in 0..2 {
-        let was_open = details.read_with(vcx, |d, _| d.section_is_open(id));
+        let was_open = details.read_with(vcx, |d, cx| d.section_is_open(id, cx));
         let before = height(vcx);
         let at = row_bounds(vcx, format!("detail-section-{id}-toggle"))
             .unwrap_or_else(|| panic!("{id} has a toggle"))
@@ -464,7 +464,7 @@ fn flip_section_and_check(
         vcx.simulate_click(at, gpui::Modifiers::default());
         vcx.run_until_parked();
         draw(vcx);
-        assert_eq!(details.read_with(vcx, |d, _| d.section_is_open(id)), !was_open, "{id} flips on a click");
+        assert_eq!(details.read_with(vcx, |d, cx| d.section_is_open(id, cx)), !was_open, "{id} flips on a click");
         let after = height(vcx);
         if was_open {
             assert!(after < before, "{id} closed: {after} should be shorter than {before}");
@@ -565,7 +565,7 @@ fn space_root_first_visit_groups_and_all_closed(cx: &mut gpui::TestAppContext) {
     let order: Vec<f32> = groups.iter().map(|(group, _)| top(vcx, format!("details-group-{group}"))).collect();
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "the groups are in order: {order:?}");
     for id in drawn_section_ids(vcx, DetailKind::SpaceRoot) {
-        assert!(!details.read_with(vcx, |d, _| d.section_is_open(id)), "{id} starts closed on the Space root");
+        assert!(!details.read_with(vcx, |d, cx| d.section_is_open(id, cx)), "{id} starts closed on the Space root");
     }
 }
 
@@ -580,7 +580,7 @@ fn project_first_visit_defaults(cx: &mut gpui::TestAppContext) {
     let details = open_details(&overview, vcx, HOUSEKEEPING);
     for id in drawn_section_ids(vcx, DetailKind::Project) {
         let forced = details.read_with(vcx, |d, _| d.forced_sections_for_test().contains(id));
-        let open = details.read_with(vcx, |d, _| d.section_is_open(id));
+        let open = details.read_with(vcx, |d, cx| d.section_is_open(id, cx));
         assert!(open == default_open(DetailKind::Project, id) || forced, "{id} takes its project default");
     }
 }
@@ -598,7 +598,7 @@ fn expand_all_opens_sections_but_no_nested_child_and_collapse_all_clears_it(cx: 
     details.update(vcx, |d, cx| d.set_all_sections_for_test(false, cx));
     draw(vcx);
     for id in drawn_section_ids(vcx, DetailKind::SpaceRoot) {
-        assert!(!details.read_with(vcx, |d, _| d.section_is_open(id)), "Collapse all closed {id}");
+        assert!(!details.read_with(vcx, |d, cx| d.section_is_open(id, cx)), "Collapse all closed {id}");
     }
     assert!(!details.read_with(vcx, |d, _| d.any_nested_expanded_for_test()), "Collapse all clears nested state");
 }
@@ -609,17 +609,17 @@ fn section_header_toggles_from_the_keyboard(cx: &mut gpui::TestAppContext) {
     let (overview, _, vcx) = instruction_overview(cx, dir.path(), instruction_fixture::snapshot("s1"), reply_ok);
     vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(9000.0)));
     let details = open_details(&overview, vcx, "");
-    let was = details.read_with(vcx, |d, _| d.section_is_open("instructions"));
+    let was = details.read_with(vcx, |d, cx| d.section_is_open("instructions", cx));
     vcx.update(|window, cx| {
         let handle = details.read(cx).section_focus_for_test("instructions");
         window.focus(&handle, cx);
     });
     vcx.simulate_keystrokes("enter");
     draw(vcx);
-    assert_eq!(details.read_with(vcx, |d, _| d.section_is_open("instructions")), !was, "Enter toggles the focused header");
+    assert_eq!(details.read_with(vcx, |d, cx| d.section_is_open("instructions", cx)), !was, "Enter toggles the focused header");
     vcx.simulate_keystrokes("space");
     draw(vcx);
-    assert_eq!(details.read_with(vcx, |d, _| d.section_is_open("instructions")), was, "Space toggles it back");
+    assert_eq!(details.read_with(vcx, |d, cx| d.section_is_open("instructions", cx)), was, "Space toggles it back");
 }
 
 #[gpui::test]
@@ -640,7 +640,7 @@ fn reopening_a_section_resets_its_children(cx: &mut gpui::TestAppContext) {
         vcx.simulate_click(at, gpui::Modifiers::default());
         vcx.run_until_parked();
         draw(vcx);
-        assert!(!details.read_with(vcx, |d, _| d.section_is_open(id)), "{id} closed");
+        assert!(!details.read_with(vcx, |d, cx| d.section_is_open(id, cx)), "{id} closed");
     }
     assert!(!details.read_with(vcx, |d, _| d.any_nested_expanded_for_test()), "closing the parents folds the children");
     for id in ["instructions", "templates"] {
@@ -648,7 +648,7 @@ fn reopening_a_section_resets_its_children(cx: &mut gpui::TestAppContext) {
         vcx.simulate_click(at, gpui::Modifiers::default());
         vcx.run_until_parked();
         draw(vcx);
-        assert!(details.read_with(vcx, |d, _| d.section_is_open(id)), "{id} reopened");
+        assert!(details.read_with(vcx, |d, cx| d.section_is_open(id, cx)), "{id} reopened");
     }
     assert!(!details.read_with(vcx, |d, _| d.any_nested_expanded_for_test()), "reopening shows the children collapsed");
 }
@@ -662,19 +662,19 @@ fn a_reveal_opens_the_section_but_no_child(cx: &mut gpui::TestAppContext) {
     vcx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(9000.0)));
     let details = open_details(&overview, vcx, "");
     for id in ["instructions", "directives", "proposals"] {
-        assert!(!details.read_with(vcx, |d, _| d.section_is_open(id)), "{id} starts closed");
+        assert!(!details.read_with(vcx, |d, cx| d.section_is_open(id, cx)), "{id} starts closed");
         details.update(vcx, |d, cx| d.reveal_section_for_test(id, cx));
         draw(vcx);
-        assert!(details.read_with(vcx, |d, _| d.section_is_open(id)), "{id} is revealed");
+        assert!(details.read_with(vcx, |d, cx| d.section_is_open(id, cx)), "{id} is revealed");
     }
     assert!(!details.read_with(vcx, |d, _| d.any_nested_expanded_for_test()), "no instruction fold or template row opened");
     let stored = crate::overview_positions::load_string_set(dir.path(), crate::overview_positions::DETAILS_SECTIONS_FILE);
     assert!(stored.is_empty(), "a reveal is never stored: {stored:?}");
 
     let project = open_details(&overview, vcx, HOUSEKEEPING);
-    assert!(!project.read_with(vcx, |d, _| d.section_is_open("swarm")), "swarm starts closed");
+    assert!(!project.read_with(vcx, |d, cx| d.section_is_open("swarm", cx)), "swarm starts closed");
     project.update(vcx, |d, cx| d.reveal_section_for_test("swarm", cx));
-    assert!(project.read_with(vcx, |d, _| d.section_is_open("swarm")), "swarm is revealed");
+    assert!(project.read_with(vcx, |d, cx| d.section_is_open("swarm", cx)), "swarm is revealed");
     assert!(!project.read_with(vcx, |d, _| d.any_nested_expanded_for_test()));
 }
 
@@ -686,10 +686,10 @@ fn collapse_all_closes_a_revealed_section(cx: &mut gpui::TestAppContext) {
     let details = open_details(&overview, vcx, "");
     details.update(vcx, |d, cx| d.reveal_section_for_test("instructions", cx));
     draw(vcx);
-    assert!(details.read_with(vcx, |d, _| d.section_is_open("instructions")));
+    assert!(details.read_with(vcx, |d, cx| d.section_is_open("instructions", cx)));
     details.update(vcx, |d, cx| d.set_all_sections_for_test(false, cx));
     draw(vcx);
-    assert!(!details.read_with(vcx, |d, _| d.section_is_open("instructions")), "Collapse all closes the reveal");
+    assert!(!details.read_with(vcx, |d, cx| d.section_is_open("instructions", cx)), "Collapse all closes the reveal");
     let stored = crate::overview_positions::load_string_set(dir.path(), crate::overview_positions::DETAILS_SECTIONS_FILE);
     assert!(
         stored.iter().any(|entry| entry.starts_with("closed:") && entry.ends_with(":instructions")),
@@ -697,5 +697,5 @@ fn collapse_all_closes_a_revealed_section(cx: &mut gpui::TestAppContext) {
     );
     details.update(vcx, |d, cx| d.reveal_section_for_test("instructions", cx));
     draw(vcx);
-    assert!(details.read_with(vcx, |d, _| d.section_is_open("instructions")), "a later reveal opens it again");
+    assert!(details.read_with(vcx, |d, cx| d.section_is_open("instructions", cx)), "a later reveal opens it again");
 }

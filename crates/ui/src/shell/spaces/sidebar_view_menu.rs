@@ -100,11 +100,7 @@ impl Shell {
         let Some(menu) = self.sidebar_view_menu.open_mut() else {
             return;
         };
-        let key = match popover::classify_key(
-            event.keystroke.key.as_str(),
-            event.keystroke.modifiers.platform,
-            event.keystroke.modifiers.control,
-        ) {
+        let key = match popover::classify_keystroke(&event.keystroke) {
             popover::MenuKey::Up => "up",
             popover::MenuKey::Down => "down",
             _ => event.keystroke.key.as_str(),

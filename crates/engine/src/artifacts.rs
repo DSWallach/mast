@@ -1923,8 +1923,10 @@ impl ArtifactsService {
         if let Some(checkout) = checkout {
             let head = review.pr.head_sha.clone();
             let mut normalized = review.clone();
+            // Only restamp hashes: a stored review whose anchors would now be
+            // moved or dropped is shown as stored.
             if crate::review_sidecar::validate_review(Path::new(&checkout), &mut normalized, &head)
-                .is_ok()
+                .is_ok_and(|warnings| warnings.is_empty())
             {
                 *review = normalized;
             }
@@ -3033,7 +3035,9 @@ impl ArtifactsService {
                 return Err(ArtifactError::invalid("review.pr does not match target"));
             }
         review.target = target;
-        crate::review_sidecar::validate_review(Path::new(&cwd), &mut review, &head)
+        // Anchors outside the diff are moved or dropped rather than refusing
+        // the review (C10); the reply names each one so it can be fixed.
+        let warnings = crate::review_sidecar::validate_review(Path::new(&cwd), &mut review, &head)
             .map_err(ArtifactError::invalid)?;
         let dir = tempfile::tempdir().map_err(|e| ArtifactError::io(e.to_string()))?;
         let source = dir.path().join("pull-request.review.json");
@@ -3072,10 +3076,12 @@ impl ArtifactsService {
         if let Some(hook) = hook {
             hook(&caller.chat_id, &review);
         }
-        Ok(
-            json!({"artifactId": reply.artifact_id, "revision": reply.revision,
-            "url": reply.url, "storedPath": reply.stored_path, "changed": reply.changed}),
-        )
+        let mut result = json!({"artifactId": reply.artifact_id, "revision": reply.revision,
+            "url": reply.url, "storedPath": reply.stored_path, "changed": reply.changed});
+        if !warnings.is_empty() {
+            result["warnings"] = json!(warnings);
+        }
+        Ok(result)
     }
 
     /// Read the latest review published by this chat, optionally for one PR.
@@ -3205,9 +3211,35 @@ impl ArtifactsService {
         arguments: &Value,
     ) -> Outcome<(Value, Option<u32>)> {
         let args: PublishArgs = parse_args(arguments)?;
-        let key =
-            mast_proto::agent_tools::validate_idempotency_key(args.idempotency_key.as_deref())
-                .map_err(ArtifactError::invalid)?;
+        // An omitted key is derived from the call, the chat, the turn and the
+        // file's current bytes: a same-turn retry replays, but republishing an
+        // edited file (or the same call in a later turn) is a new revision.
+        let derived;
+        let key = match args.idempotency_key.as_deref().map(str::trim) {
+            Some(key) if !key.is_empty() => key,
+            _ => {
+                use sha2::Digest as _;
+                let digest = match &args.content {
+                    Some(_) => String::new(),
+                    None => self
+                        .agent_path(caller, &args.path)
+                        .ok()
+                        .and_then(|path| std::fs::read(path).ok())
+                        .map(|bytes| format!("{:x}", sha2::Sha256::digest(&bytes)))
+                        .unwrap_or_default(),
+                };
+                derived = mast_proto::agent_tools::turn_idempotency_key(
+                    mast_proto::agent_tools::tools::ARTIFACT_PUBLISH,
+                    &caller.chat_id,
+                    &caller.run_id,
+                    arguments,
+                    &[&digest],
+                );
+                derived.as_str()
+            }
+        };
+        let key = mast_proto::agent_tools::validate_idempotency_key(Some(key))
+            .map_err(ArtifactError::invalid)?;
         let kind = match args
             .kind
             .as_deref()

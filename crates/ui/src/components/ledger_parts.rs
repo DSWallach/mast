@@ -11,8 +11,13 @@ use crate::ui_style::UiLayout;
 pub struct LedgerLayout {
     /// The Since column (Guided).
     pub since_column: bool,
-    /// The Class, Owner and Watch columns (not Compact).
+    /// The Owner column, and the Class and Watch columns unless the table
+    /// is narrowed ([`Self::fit_width`]) (not Compact).
     pub detail_columns: bool,
+    /// The Class column (not Compact; the last dropped for width).
+    pub class_column: bool,
+    /// The Watch column (not Compact; dropped for width after Since).
+    pub watch_column: bool,
     /// The Pending filter chip and the owner-device chip (not Compact).
     pub pending_filter: bool,
     /// Extra words on labels: "Register doc…", "Owed · 1 update" (Guided).
@@ -63,7 +68,13 @@ impl LedgerLayout {
         use ledger_col::*;
         let mut fixed = vec![DOT, REQS, self.status_width(), OPEN];
         if self.detail_columns {
-            fixed.extend([CLASS, OWNER, WATCH]);
+            fixed.push(OWNER);
+        }
+        if self.class_column {
+            fixed.push(CLASS);
+        }
+        if self.watch_column {
+            fixed.push(WATCH);
         }
         if self.since_column {
             fixed.push(SINCE);
@@ -73,6 +84,37 @@ impl LedgerLayout {
     }
 }
 
+impl LedgerLayout {
+    /// The columns for a table `width` wide (the frame's width last frame;
+    /// 0 before the first): below the minimum width it drops Since, then
+    /// Watch, then Class, as each still leaves the table too wide.
+    pub fn fit_width(mut self, width: f32) -> Self {
+        if width <= 0.0 {
+            return self;
+        }
+        for drop in [
+            |l: &mut Self| l.since_column = false,
+            |l: &mut Self| l.watch_column = false,
+            |l: &mut Self| l.class_column = false,
+        ] {
+            if self.table_min_width() <= width {
+                break;
+            }
+            drop(&mut self);
+        }
+        self
+    }
+}
+
+/// Which edges of a sideways-scrolled table fade: the left once it has
+/// scrolled, the right while columns remain past the frame. `offset_x` is
+/// the scroll offset (0 or negative), `max_offset_x` how far it can go.
+pub fn ledger_edge_fades(offset_x: f32, max_offset_x: f32) -> (bool, bool) {
+    let left = offset_x < -0.5;
+    let right = max_offset_x > 0.5 && offset_x > -(max_offset_x - 0.5);
+    (left, right)
+}
+
 pub fn ledger_layout(theme: &Theme) -> LedgerLayout {
     let layout = theme.ui_style.layout;
     let guided = layout == UiLayout::Guided;
@@ -80,6 +122,8 @@ pub fn ledger_layout(theme: &Theme) -> LedgerLayout {
     LedgerLayout {
         since_column: guided,
         detail_columns: !compact,
+        class_column: !compact,
+        watch_column: !compact,
         pending_filter: !compact,
         long_labels: guided,
         register_form_open: guided,
@@ -90,22 +134,52 @@ pub fn ledger_layout(theme: &Theme) -> LedgerLayout {
 }
 
 /// The table's frame: it asks for the table's full width and shrinks to the
-/// space it gets, scrolling sideways when that is narrower, so no column is
-/// cut off. The table inside keeps `min_width`.
-pub fn ledger_table_scroll(min_width: f32) -> Stateful<Div> {
+/// space it gets, scrolling the table sideways on `handle`. GPUI draws no
+/// horizontal scrollbar, so edge fades in `fill` show that columns lie past
+/// the left or right edge.
+pub fn ledger_table_scroll(
+    min_width: f32,
+    handle: &gpui::ScrollHandle,
+    table: impl gpui::IntoElement,
+    fill: gpui::Hsla,
+) -> Div {
     let mut scroll = div()
         .id("living-docs-table-scroll")
         .debug_selector(|| "living-docs-table-scroll".into())
+        .w_full()
+        .overflow_x_scroll()
+        .track_scroll(handle)
+        .child(table);
+    // GPUI otherwise maps a vertical wheel over an x-only scroller to X, so
+    // the page would stop scrolling while the pointer is over the table.
+    scroll.style().restrict_scroll_to_axis = Some(true);
+    let (left, right) = ledger_edge_fades(f32::from(handle.offset().x), f32::from(handle.max_offset().x));
+    let fade = |angle: f32, selector: &'static str| {
+        div()
+            .debug_selector(move || selector.into())
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(LEDGER_FADE))
+            .bg(gpui::linear_gradient(
+                angle,
+                gpui::linear_color_stop(fill.opacity(0.0), 0.0),
+                gpui::linear_color_stop(fill, 1.0),
+            ))
+    };
+    div()
+        .relative()
         .flex_basis(px(min_width))
         .flex_grow_1()
         .flex_shrink_1()
         .min_w_0()
-        .overflow_x_scroll();
-    // GPUI otherwise maps a vertical wheel over an x-only scroller to X, so
-    // the page would stop scrolling while the pointer is over the table.
-    scroll.style().restrict_scroll_to_axis = Some(true);
-    scroll
+        .child(scroll)
+        .when(left, |el| el.child(fade(270.0, "living-docs-fade-left").left_0()))
+        .when(right, |el| el.child(fade(90.0, "living-docs-fade-right").right_0()))
 }
+
+/// Width of the table's edge fades.
+const LEDGER_FADE: f32 = 28.0;
 
 /// The colour family of a ledger status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,6 +425,30 @@ mod tests {
         let mut theme = Theme::default();
         theme.ui_style.layout = layout;
         ledger_layout(&theme)
+    }
+
+    #[test]
+    fn a_narrow_frame_drops_since_then_watch_then_class() {
+        let guided = layout(UiLayout::Guided);
+        assert_eq!(guided.fit_width(0.0), guided, "unmeasured: every column");
+        assert_eq!(guided.fit_width(900.0), guided);
+        let one = guided.fit_width(800.0);
+        assert!(!one.since_column && one.watch_column && one.class_column);
+        let two = guided.fit_width(700.0);
+        assert!(!two.since_column && !two.watch_column && two.class_column);
+        let three = guided.fit_width(400.0);
+        assert!(!three.since_column && !three.watch_column && !three.class_column);
+        assert!(three.detail_columns, "Owner stays");
+        let compact = layout(UiLayout::Compact);
+        assert_eq!(compact.fit_width(200.0), compact, "Compact has none of the three");
+    }
+
+    #[test]
+    fn edge_fades_follow_the_scroll() {
+        assert_eq!(ledger_edge_fades(0.0, 0.0), (false, false), "the table fits");
+        assert_eq!(ledger_edge_fades(0.0, 120.0), (false, true), "columns past the right edge");
+        assert_eq!(ledger_edge_fades(-60.0, 120.0), (true, true), "scrolled part way");
+        assert_eq!(ledger_edge_fades(-120.0, 120.0), (true, false), "scrolled to the end");
     }
 
     #[test]

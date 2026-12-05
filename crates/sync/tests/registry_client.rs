@@ -677,3 +677,69 @@ async fn a_standing_role_rotation_reaches_a_second_client_in_one_step() {
 
 #[path = "../../../test_support/isolation.rs"]
 mod test_isolation;
+
+/// Daily Briefing edge acceptance at the protocol level: all four briefing
+/// row kinds, a chunked edition (head plus `#i` part rows) included, cross
+/// the room in the edge's JSON protocol, are acknowledged (no rejected
+/// batch, which would wedge sync) and read back whole on a fresh device.
+/// Every op stays under the edge's per-op cap. The same rows against the
+/// real TS edge: `briefing_rows_converge_through_a_real_registry_do` in
+/// registry_edge.rs (`--ignored`).
+#[tokio::test]
+async fn briefing_rows_cross_the_room_and_reassemble() {
+    use mast_proto::briefing::{KIND_BRIEFING_BINDING, KIND_BRIEFING_EDITION, KIND_BRIEFING_FEED, KIND_BRIEFING_SETTINGS};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    const EDGE_OP_CAP: usize = 16_384;
+
+    let server = MockRegistryServer::start().await;
+    let doc_a = new_doc("dev-a");
+    let doc_b = new_doc("dev-b");
+    let ix = |pairs: &[(&str, &str)]| -> BTreeMap<String, Value> {
+        pairs.iter().map(|(k, v)| ((*k).to_owned(), Value::from(*v))).collect()
+    };
+    // Escapes and astral characters make UTF-16 units differ from bytes.
+    let big = "line \"quoted\" \\ 🙂\n".repeat(4_000);
+    let rows: Vec<(&str, &str, BTreeMap<String, Value>, Value)> = vec![
+        (KIND_BRIEFING_SETTINGS, "space:sp", ix(&[]), json!({"scope": {"kind": "space", "homeDeviceId": "dev-a", "spaceId": "sp"}, "enabled": true})),
+        (KIND_BRIEFING_BINDING, "dev-a/t1", ix(&[("device", "dev-a"), ("briefing", "space:sp")]), json!({"task": {"deviceId": "dev-a", "taskId": "t1"}})),
+        (KIND_BRIEFING_FEED, "dev-a/t1/2026-12-03/space:sp", ix(&[("device", "dev-a"), ("briefing", "space:sp"), ("date", "2026-12-03")]), json!({"body": big.clone()})),
+        (KIND_BRIEFING_EDITION, "space:sp/2026-12-03", ix(&[("briefing", "space:sp"), ("date", "2026-12-03")]), json!({"body": big.clone()})),
+    ];
+    {
+        let mut doc = doc_a.lock().unwrap();
+        for (kind, id, index, value) in &rows {
+            doc.put_briefing_row(kind, id, index.clone(), value).unwrap();
+        }
+        for op in doc.pending_ops() {
+            let units = mast_doc::registry::op_utf16_units(op);
+            assert!(units <= EDGE_OP_CAP, "{}/{} is {units} units", op.kind, op.id);
+        }
+    }
+    // The large edition and feed are chunked.
+    assert!(doc_a.lock().unwrap().row(KIND_BRIEFING_EDITION, "space:sp/2026-12-03#1").is_some());
+
+    let client_a = RegistryClient::connect(&server.url(), doc_a.clone(), "dev-a").await.expect("a connects");
+    client_a.nudge();
+    wait_until(|| doc_a.lock().unwrap().pending_len() == 0).await;
+    for (kind, id, _, _) in &rows {
+        assert!(server.row(kind, id).is_some(), "the room holds {kind}/{id}");
+    }
+    assert!(server.row(KIND_BRIEFING_EDITION, "space:sp/2026-12-03#0").is_some());
+
+    let client_b = RegistryClient::connect(&server.url(), doc_b.clone(), "dev-b").await.expect("b connects");
+    wait_until(|| {
+        let doc = doc_b.lock().unwrap();
+        rows.iter().all(|(kind, id, _, value)| doc.briefing_row::<Value>(kind, id).ok().flatten().as_ref() == Some(value))
+    })
+    .await;
+
+    // A delete of a chunked row tombstones head and parts on both sides.
+    assert!(doc_b.lock().unwrap().delete_briefing_row(KIND_BRIEFING_EDITION, "space:sp/2026-12-03"));
+    client_b.nudge();
+    wait_until(|| doc_a.lock().unwrap().briefing_row::<Value>(KIND_BRIEFING_EDITION, "space:sp/2026-12-03") == Ok(None)).await;
+    assert!(server.row(KIND_BRIEFING_EDITION, "space:sp/2026-12-03#0").is_some_and(|r| r.deleted));
+
+    client_a.shutdown().await;
+    client_b.shutdown().await;
+}

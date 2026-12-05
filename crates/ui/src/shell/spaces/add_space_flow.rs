@@ -688,11 +688,7 @@ impl Shell {
             }
             _ => {}
         }
-        let key = popover::classify_key(
-            event.keystroke.key.as_str(),
-            event.keystroke.modifiers.platform,
-            event.keystroke.modifiers.control,
-        );
+        let key = popover::classify_keystroke(&event.keystroke);
         match key {
             popover::MenuKey::Escape => {
                 self.add_space = None;

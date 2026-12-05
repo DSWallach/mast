@@ -2764,7 +2764,7 @@ mod user_fold_scroll {
         });
     }
 
-    struct CachedTranscript(Entity<Transcript>);
+    pub(super) struct CachedTranscript(Entity<Transcript>);
 
     impl Render for CachedTranscript {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -2774,7 +2774,7 @@ mod user_fold_scroll {
         }
     }
 
-    fn with_window(
+    pub(super) fn with_window(
         test: impl FnOnce(Entity<Transcript>, gpui::WindowHandle<CachedTranscript>, &mut gpui::App)
         + 'static,
     ) {
@@ -2805,7 +2805,7 @@ mod user_fold_scroll {
         });
     }
 
-    fn draw(window: gpui::WindowHandle<CachedTranscript>, cx: &mut gpui::App) {
+    pub(super) fn draw(window: gpui::WindowHandle<CachedTranscript>, cx: &mut gpui::App) {
         cx.update_window(window.into(), |_, window, cx| {
             window.refresh();
             let _ = window.draw(cx);
@@ -3188,7 +3188,7 @@ mod user_fold_scroll {
         });
     }
 
-    fn feed(
+    pub(super) fn feed(
         this: &mut Transcript,
         entries: Vec<SessionMessageEntry>,
         cx: &mut Context<Transcript>,
@@ -3212,7 +3212,7 @@ mod user_fold_scroll {
         entry
     }
 
-    fn tick(
+    pub(super) fn tick(
         transcript: &Entity<Transcript>,
         window: gpui::WindowHandle<CachedTranscript>,
         cx: &mut gpui::App,
@@ -3246,6 +3246,7 @@ mod user_fold_scroll {
 
     #[test]
     fn selecting_live_tail_keeps_anchor_visible_during_a_stream_burst() {
+        let _selection = crate::markdown::selection::test_state_lock();
         with_window(|transcript, window, cx| {
             let text = (0..40)
                 .map(|i| format!("Paragraph {i} has selectable response text.\n\n"))
@@ -3279,8 +3280,12 @@ mod user_fold_scroll {
             .unwrap();
             assert!(crate::markdown::selection::is_dragging());
             assert!(
-                !transcript.read(cx).pinned,
-                "text mouse-down must release following"
+                transcript.read(cx).pinned,
+                "text mouse-down must keep the tail pin for release"
+            );
+            assert!(
+                transcript.read(cx).selection_holds_viewport(),
+                "text mouse-down must hold the viewport while the button is down"
             );
             assert!(
                 !transcript.read(cx).is_glued(),
@@ -4370,6 +4375,423 @@ mod user_fold_scroll {
                 assert_eq!(after.offset_in_item, offset.offset_in_item);
                 assert!(transcript.user_collapse_scroll.is_none());
             }
+        });
+    }
+}
+
+// Drag-selection gestures against the live tail; shares the headless
+// window harness with `user_fold_scroll`.
+#[cfg(target_os = "linux")]
+mod transcript_selection {
+    use super::user_fold_scroll::{CachedTranscript, draw, feed, tick, with_window};
+    use super::*;
+
+    #[test]
+    fn drag_from_live_tail_gutter_selects_original_text_after_stream_burst() {
+        let _selection = crate::markdown::selection::test_state_lock();
+        with_window(|transcript, window, cx| {
+            let text = (0..40)
+                .map(|i| format!("Paragraph {i} has selectable response text.\n\n"))
+                .collect::<String>();
+            transcript.update(cx, |this, cx| {
+                feed(
+                    this,
+                    vec![assistant(
+                        "reply",
+                        MessageStatus::Streaming,
+                        vec![text_part("text", &text)],
+                    )],
+                    cx,
+                );
+                this.rail_enabled = false;
+            });
+            draw(window, cx);
+            let bounds = render::selection_test_bounds("reply#text.39:39");
+            let start = bounds.origin + gpui::point(px(-8.0), px(8.0));
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: start,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+            transcript.update(cx, |this, cx| {
+                feed(
+                    this,
+                    vec![assistant(
+                        "reply",
+                        MessageStatus::Streaming,
+                        vec![text_part("text", &(text.clone() + &"New streaming output.\n\n".repeat(40)))],
+                    )],
+                    cx,
+                );
+            });
+            draw(window, cx);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position: start + gpui::point(px(125.0), px(0.0)),
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+            let selected = crate::markdown::selection::selected_text();
+            // The drag is still held; end it so the next test in this
+            // process (cargo test --test-threads=1) starts clean.
+            clear_transcript_selection();
+            assert!(
+                selected.as_deref().is_some_and(|text| text.starts_with("Paragraph 39")),
+                "the drag must select the text beside the press, got {selected:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn selection_holds_live_follow_only_until_left_mouse_up() {
+        let _selection = crate::markdown::selection::test_state_lock();
+        with_window(|transcript, window, cx| {
+            let original = "Original reply text.\n\n".repeat(40);
+            let appended = original.clone() + &"More reply text.\n\n".repeat(40);
+            let entries = |text| {
+                vec![assistant(
+                    "reply",
+                    MessageStatus::Streaming,
+                    vec![text_part("text", text)],
+                )]
+            };
+            for (from_gap, drag, reduced_motion) in [
+                (true, false, true),
+                (false, false, true),
+                (true, true, true),
+                (false, true, true),
+                (true, true, false),
+            ] {
+                motion::set_reduced_motion(cx, reduced_motion);
+                transcript.update(cx, |this, cx| {
+                    this.rail_enabled = false;
+                    this.pinned = true;
+                    feed(this, entries(&original), cx);
+                    this.list.scroll_to_end();
+                });
+                draw(window, cx);
+                let bounds = render::selection_test_bounds("reply#text.39:39");
+                let start =
+                    bounds.origin + gpui::point(px(if from_gap { -8.0 } else { 1.0 }), px(8.0));
+                let end = start + gpui::point(px(90.0), px(0.0));
+                press_selection(window, start, cx);
+                if drag {
+                    move_selection(window, end, cx);
+                    assert!(crate::markdown::selection::selected_text().is_some());
+                }
+                transcript.update(cx, |this, cx| feed(this, entries(&appended), cx));
+                draw(window, cx);
+                assert!(
+                    transcript.read(cx).distance_from_bottom() > 70.0,
+                    "the live tail advanced while the left button was held (gap={from_gap}, drag={drag})"
+                );
+                let release = if !drag {
+                    start
+                } else if from_gap {
+                    gpui::point(px(-1.0), end.y)
+                } else {
+                    end
+                };
+                release_selection(window, release, cx);
+                draw(window, cx);
+                if !reduced_motion {
+                    for _ in 0..80 {
+                        tick(&transcript, window, cx);
+                    }
+                }
+                assert!(!transcript.read(cx).selection_holds_viewport());
+                assert!(!transcript.read(cx).jump_button_shown());
+                let resumed =
+                    transcript.read(cx).pinned && transcript.read(cx).distance_from_bottom() <= 0.5;
+                clear_transcript_selection();
+                assert!(
+                    resumed,
+                    "live-follow failed to resume (gap={from_gap}, drag={drag})"
+                );
+            }
+        });
+    }
+
+    /// A press or drag whose left-button mouse-up never reaches the
+    /// transcript (window focus loss, or the release landed in another app)
+    /// must not leave following paused.
+    #[test]
+    fn selection_without_mouse_up_resumes_live_follow_on_cancel_or_focus_loss() {
+        let _selection = crate::markdown::selection::test_state_lock();
+        with_window(|transcript, window, cx| {
+            let original = "Original reply text.\n\n".repeat(40);
+            let appended = original.clone() + &"More reply text.\n\n".repeat(40);
+            let entries = |text| {
+                vec![assistant(
+                    "reply",
+                    MessageStatus::Streaming,
+                    vec![text_part("text", text)],
+                )]
+            };
+            motion::set_reduced_motion(cx, true);
+            for (from_gap, drag, focus_loss) in [
+                (true, false, true),
+                (false, false, true),
+                (true, true, true),
+                (false, true, true),
+                (true, false, false),
+                (false, true, false),
+            ] {
+                transcript.update(cx, |this, cx| {
+                    this.rail_enabled = false;
+                    this.pinned = true;
+                    feed(this, entries(&original), cx);
+                    this.list.scroll_to_end();
+                });
+                draw(window, cx);
+                let bounds = render::selection_test_bounds("reply#text.39:39");
+                let start =
+                    bounds.origin + gpui::point(px(if from_gap { -8.0 } else { 1.0 }), px(8.0));
+                let end = start + gpui::point(px(90.0), px(0.0));
+                press_selection(window, start, cx);
+                if drag {
+                    move_selection(window, end, cx);
+                }
+                assert!(transcript.read(cx).selection_holds_viewport());
+                if focus_loss {
+                    transcript.update(cx, |this, cx| this.cancel_selection_gesture(cx));
+                } else {
+                    // The next pointer event shows the button is no longer down.
+                    selection_mouse(
+                        window,
+                        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                            position: end,
+                            pressed_button: None,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                }
+                assert!(
+                    !transcript.read(cx).selection_holds_viewport(),
+                    "cancel must end the gesture (gap={from_gap}, drag={drag}, focus_loss={focus_loss})"
+                );
+                transcript.update(cx, |this, cx| feed(this, entries(&appended), cx));
+                draw(window, cx);
+                let resumed =
+                    transcript.read(cx).pinned && transcript.read(cx).distance_from_bottom() <= 0.5;
+                clear_transcript_selection();
+                assert!(
+                    resumed,
+                    "live-follow failed to resume (gap={from_gap}, drag={drag}, focus_loss={focus_loss})"
+                );
+            }
+        });
+    }
+
+    /// Edge-scrolling a selection up into history is navigation: release
+    /// must leave the view on the selection, not spring back to the tail.
+    #[test]
+    fn upward_edge_scroll_selection_stays_in_history_on_release() {
+        let _selection = crate::markdown::selection::test_state_lock();
+        with_window(|transcript, window, cx| {
+            let text = "Original reply text.\n\n".repeat(80);
+            motion::set_reduced_motion(cx, false);
+            transcript.update(cx, |this, cx| {
+                this.rail_enabled = false;
+                this.pinned = true;
+                feed(
+                    this,
+                    vec![assistant(
+                        "reply",
+                        MessageStatus::Streaming,
+                        vec![text_part("text", &text)],
+                    )],
+                    cx,
+                );
+                this.list.scroll_to_end();
+            });
+            draw(window, cx);
+            let bounds = render::selection_test_bounds("reply#text.79:79");
+            let start = bounds.origin + gpui::point(px(1.0), px(8.0));
+            press_selection(window, start, cx);
+            let viewport = transcript.read(cx).list.viewport_bounds();
+            let edge = gpui::point(start.x, viewport.top() + px(2.0));
+            move_selection(window, edge, cx);
+            assert!(crate::markdown::selection::selected_text().is_some());
+            for _ in 0..20 {
+                transcript.update(cx, |this, cx| this.step_selection_scroll(cx));
+                draw(window, cx);
+            }
+            let scrolled = transcript.read(cx).distance_from_bottom();
+            assert!(scrolled > 200.0, "edge scroll moved only {scrolled}px");
+            assert!(!transcript.read(cx).pinned, "upward edge scroll must unpin");
+            release_selection(window, edge, cx);
+            draw(window, cx);
+            for _ in 0..80 {
+                tick(&transcript, window, cx);
+            }
+            let after = transcript.read(cx).distance_from_bottom();
+            let selected = crate::markdown::selection::selected_text();
+            clear_transcript_selection();
+            assert!(!transcript.read(cx).selection_holds_viewport());
+            assert!(
+                after >= scrolled - 0.5,
+                "release sprang back toward the tail: {scrolled}px -> {after}px"
+            );
+            assert!(selected.is_some(), "release must keep the selection");
+        });
+    }
+
+    fn press_selection(
+        window: gpui::WindowHandle<CachedTranscript>,
+        position: Point<Pixels>,
+        cx: &mut gpui::App,
+    ) {
+        selection_mouse(
+            window,
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+    }
+
+    fn move_selection(
+        window: gpui::WindowHandle<CachedTranscript>,
+        position: Point<Pixels>,
+        cx: &mut gpui::App,
+    ) {
+        selection_mouse(
+            window,
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+            cx,
+        );
+    }
+
+    fn release_selection(
+        window: gpui::WindowHandle<CachedTranscript>,
+        position: Point<Pixels>,
+        cx: &mut gpui::App,
+    ) {
+        selection_mouse(
+            window,
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                ..Default::default()
+            }),
+            cx,
+        );
+    }
+
+    fn selection_mouse(
+        window: gpui::WindowHandle<CachedTranscript>,
+        input: gpui::PlatformInput,
+        cx: &mut gpui::App,
+    ) {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_event(input, cx)
+        })
+        .unwrap();
+    }
+
+    fn clear_transcript_selection() {
+        crate::markdown::selection::end_active_drag();
+        if let Some(anchor) = crate::markdown::selection::anchor_key() {
+            crate::markdown::selection::clear_if_owner(&anchor);
+        }
+    }
+
+    #[test]
+    fn selection_crosses_completed_messages_from_text_or_gutter() {
+        let _selection = crate::markdown::selection::test_state_lock();
+        with_window(|transcript, window, cx| {
+            transcript.update(cx, |this, cx| {
+                this.rail_enabled = false;
+                feed(
+                    this,
+                    vec![
+                        assistant(
+                            "first",
+                            MessageStatus::Complete,
+                            vec![text_part("text", "First message.")],
+                        ),
+                        assistant(
+                            "second",
+                            MessageStatus::Complete,
+                            vec![text_part("text", "Second message.")],
+                        ),
+                    ],
+                    cx,
+                );
+            });
+            draw(window, cx);
+            for from_gap in [false, true] {
+                let first = render::selection_test_bounds("first#text.0:0");
+                let second = render::selection_test_bounds("second#text.0:0");
+                let start =
+                    first.origin + gpui::point(px(if from_gap { -8.0 } else { 1.0 }), px(8.0));
+                let end = gpui::point(second.right() - px(1.0), second.top() + px(8.0));
+                press_selection(window, start, cx);
+                move_selection(window, end, cx);
+                release_selection(window, end, cx);
+                let selected = crate::markdown::selection::selected_text();
+                clear_transcript_selection();
+                assert_eq!(selected.as_deref(), Some("First message.\nSecond message."));
+            }
+        });
+    }
+
+    #[test]
+    fn pending_gutter_drag_keeps_message_offset_across_markdown_completion() {
+        let _selection = crate::markdown::selection::test_state_lock();
+        with_window(|transcript, window, cx| {
+            let settings_dir = tempfile::tempdir().unwrap();
+            crate::settings::init(Default::default(), settings_dir.path(), cx);
+            let text = "**Original** response text.";
+            let entries = |status| vec![assistant("reply", status, vec![text_part("text", text)])];
+            transcript.update(cx, |this, cx| {
+                this.rail_enabled = false;
+                feed(this, entries(MessageStatus::Streaming), cx);
+            });
+            draw(window, cx);
+            let before = render::selection_test_bounds("reply#text.0:0");
+            let start = before.origin + gpui::point(px(-8.0), px(8.0));
+            press_selection(window, start, cx);
+            transcript.update(cx, |this, cx| {
+                feed(this, entries(MessageStatus::Complete), cx);
+                assert!(matches!(this.rows[0].kind, RowKind::Markdown { .. }));
+            });
+            crate::settings::set_transcript_width(560.0, cx);
+            draw(window, cx);
+            let after = render::selection_test_bounds("reply#text.0:0");
+            assert_ne!(before.origin.x, after.origin.x);
+            let end = after.origin + gpui::point(px(110.0), px(8.0));
+            move_selection(window, end, cx);
+            release_selection(window, end, cx);
+            let selected = crate::markdown::selection::selected_text();
+            clear_transcript_selection();
+            assert!(
+                selected
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("Original")),
+                "{selected:?}"
+            );
         });
     }
 }

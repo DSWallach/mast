@@ -47,9 +47,15 @@ pub const SETTINGS_FILE: &str = "build-queue.json";
 /// Why this engine has no build queue. The `build_*` tools answer with this text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Unavailable {
-    #[error("not configured (there is no {})", .0.display())]
+    #[error(
+        "not configured (there is no {}). Create that file to turn the queue on: it needs \"enabled\": true, \"checkout\" and one \"host\" (see \"Turning the queue on\" in docs/mcp.md for the format), and the engine reads it at startup. Until it exists, build on a desktop slot with scripts/remote-cargo.sh start --admit --checkout",
+        .0.display()
+    )]
     NotConfigured(PathBuf),
-    #[error("disabled in {}", .0.display())]
+    #[error(
+        "disabled in {} (set \"enabled\": true there and restart the engine; see \"Turning the queue on\" in docs/mcp.md)",
+        .0.display()
+    )]
     Disabled(PathBuf),
     #[error("{0}")]
     Invalid(String),

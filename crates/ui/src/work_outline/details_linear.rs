@@ -135,7 +135,7 @@ impl WorkItemDetails {
                 space_id: self.space_id.clone(), field: Some(field), worker_worktrees: settings.worker_worktrees,
                 merged_pr_completion: settings.merged_pr_completion,
                 archive_workers_after_days: settings.archive_workers_after_days,
-                operation_id: new_operation_id(),
+                user_mast_mcp_in_chats: Some(settings.user_mast_mcp_in_chats), operation_id: new_operation_id(),
             })
         );
         cx.spawn(async move |this, cx| {
@@ -267,7 +267,17 @@ impl WorkItemDetails {
                 }
                 archive = archive.child(crate::components::outline_execution_line(format!("After {days} days"), 11.0, theme.text, theme));
             }
-            section.child(archive).child(crate::components::outline_execution_line("Archive idle worker chats with a completed work item after the selected delay.".into(), 11.0, theme.text_faint, theme)).into_any_element()
+            let keep_mast_mcp = settings.user_mast_mcp_in_chats;
+            let mast_mcp = crate::components::outline_detail_row(theme)
+                .child(crate::components::outline_execution_line("Keep my own Mast MCP servers in chats".into(), 11.0, theme.text, theme))
+                .child(crate::components::toggle_switch(theme, keep_mast_mcp).id("user-mast-mcp-toggle")
+                    .on_click(cx.listener({ let settings = settings.clone(); move |this, _, _, cx| {
+                        let mut settings = settings.clone(); settings.user_mast_mcp_in_chats = !keep_mast_mcp; this.save_worker_automation(settings, WorkerAutomationField::UserMastMcp, cx);
+                    }})));
+            section.child(archive).child(crate::components::outline_execution_line("Archive idle worker chats with a completed work item after the selected delay.".into(), 11.0, theme.text_faint, theme))
+                .child(mast_mcp)
+                .child(crate::components::outline_execution_line("Off: chats Mast starts skip the `mast mcp` servers in your Claude Code and Codex config; each chat's own Mast server already offers their tools. Applies to new runs.".into(), 11.0, theme.text_faint, theme))
+                .into_any_element()
         })
     }
 

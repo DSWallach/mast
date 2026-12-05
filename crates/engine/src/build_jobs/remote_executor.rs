@@ -249,6 +249,9 @@ fn remote_result(text: &str) -> Option<RemoteResult> {
         "cargo-unavailable" => {
             RemoteResult::Infrastructure("remote wrapper could not find Cargo on PATH".into())
         }
+        "slot-moved" => RemoteResult::Infrastructure(
+            "the slot checkout changed mid-job; the result is invalid (see the build log)".into(),
+        ),
         _ => RemoteResult::Infrastructure(format!("remote wrapper setup failed: {reason}")),
     })
 }

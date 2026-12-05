@@ -1,4 +1,5 @@
-//! Re-review mode: the Changes pane of a PR the reviewer already reviewed shows
+//! Re-review mode: the Changes pane of a PR (or a branch review with no PR
+//! yet) the reviewer already reviewed shows
 //! only what changed since the head they last reviewed ("Since abc1234").
 //!
 //! The baseline lives in the review-state row (`reviewed_head`, stamped on a
@@ -22,7 +23,7 @@ impl Changes {
     pub(super) fn rereview_baseline(&self) -> Option<(String, String)> {
         let state = self.review_state.as_ref()?;
         if self.review_closed
-            || !state.target.starts_with("pr:")
+            || !super::review_state::rereviewable_target(&state.target)
             || !matches!(self.scope, DiffScope::Branch | DiffScope::Range)
         {
             return None;
@@ -204,7 +205,7 @@ impl Changes {
     }
 
     pub(super) fn render_rereview_controls(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(state) = self.review_state.as_ref().filter(|s| s.target.starts_with("pr:") && !self.review_closed) else {
+        let Some(state) = self.review_state.as_ref().filter(|s| super::review_state::rereviewable_target(&s.target) && !self.review_closed) else {
             return Vec::new();
         };
         let mut controls = Vec::new();
@@ -323,6 +324,33 @@ mod tests {
         assert_eq!(count(vcx, &changes), 0, "reviewed head is the current head");
         changes.update(vcx, |c, _| c.review_state.as_mut().unwrap().reviewed_head = None);
         assert_eq!(count(vcx, &changes), 0, "never reviewed");
+    }
+
+    /// A branch review with no PR yet re-reviews like a PR (mockup 08);
+    /// local diff and ref keys never offer it.
+    #[gpui::test]
+    fn a_branch_review_without_a_pr_offers_rereview(cx: &mut gpui::TestAppContext) {
+        let (changes, vcx) = changes_with_review(cx, "bbbbbbb1", Some("aaaaaaa1"));
+        let count = |vcx: &mut gpui::VisualTestContext, changes: &Entity<Changes>, target: &str| {
+            let target = target.to_owned();
+            vcx.update(|_, cx| {
+                changes.update(cx, |c, cx| {
+                    c.review_target = Some(target.clone());
+                    c.review_state.as_mut().unwrap().target = target;
+                    c.render_rereview_controls(&Theme::dark(), cx).len()
+                })
+            })
+        };
+        assert_eq!(count(vcx, &changes, "branch:o/r#feature"), 2, "Since toggle and Mark all reviewed");
+        vcx.update(|_, cx| {
+            changes.update(cx, |c, cx| {
+                c.set_rereview(true, cx);
+                assert_eq!(c.rereview_range(), Some(("aaaaaaa1".into(), "bbbbbbb1".into())));
+                c.set_rereview(false, cx);
+            })
+        });
+        assert_eq!(count(vcx, &changes, "diff:local:/repo"), 0);
+        assert_eq!(count(vcx, &changes, "ref:local:/repo:refs/heads/feature"), 0);
     }
 
     #[gpui::test]

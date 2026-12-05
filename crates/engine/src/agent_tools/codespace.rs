@@ -349,12 +349,21 @@ mod tests {
         );
         assert!(check_native_policy(true, true, denied.decide(&request)).is_err());
 
-        let unmatched = RuleSet::parse(r#"{"permissions":{"allow":["Bash(example launch)"]}}"#);
+        // Mast's default rules allow its own MCP servers; the native policy
+        // only acts on a deny, and the exact-operation approval below is
+        // still required either way.
+        let defaulted = RuleSet::parse(r#"{"permissions":{"allow":["Bash(example launch)"]}}"#);
+        assert!(matches!(defaulted.decide(&request), RuleDecision::Allow(_)));
+        let unmatched = RuleSet::parse(
+            r#"{"mastDefaultAllows":false,"permissions":{"allow":["Bash(example launch)"]}}"#,
+        );
         let asked = RuleSet::parse(
             r#"{"permissions":{"ask":["mcp__mast-agent__work_item_codespace_task"]}}"#,
         );
-        for rules in [unmatched, asked] {
-            assert_eq!(rules.decide(&request), RuleDecision::Ask);
+        assert_eq!(unmatched.decide(&request), RuleDecision::Ask);
+        assert_eq!(asked.decide(&request), RuleDecision::Ask);
+        for rules in [defaulted, unmatched, asked] {
+            assert!(!matches!(rules.decide(&request), RuleDecision::Deny(_)));
             assert!(check_native_policy(false, true, rules.decide(&request)).is_err());
             assert!(check_native_policy(true, true, rules.decide(&request)).is_ok());
             assert!(

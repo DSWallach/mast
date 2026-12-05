@@ -580,7 +580,7 @@ fn a_closed_section_does_not_build_its_body(cx: &mut gpui::TestAppContext) {
     let open_height = height(vcx);
 
     press(vcx, "detail-section-models-toggle".into());
-    assert!(!details.read_with(vcx, |d, _| d.section_is_open("models")));
+    assert!(!details.read_with(vcx, |d, cx| d.section_is_open("models", cx)));
     assert!(has(vcx, "detail-section-models-toggle"), "the header stays");
     for selector in body {
         assert!(!has(vcx, selector), "{selector}: a closed section builds no body");
