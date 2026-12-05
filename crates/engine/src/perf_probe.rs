@@ -60,7 +60,7 @@ fn add(key: Key, f: impl FnOnce(&mut Stat)) {
 pub fn snapshot() -> Vec<(String, Stat)> {
     let table = TABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut out: Vec<(String, Stat)> = table.iter().map(|(k, v)| (k.label(), *v)).collect();
-    out.sort_by(|a, b| (b.1.busy_ns + b.1.wait_ns).cmp(&(a.1.busy_ns + a.1.wait_ns)));
+    out.sort_by_key(|a| std::cmp::Reverse(a.1.busy_ns + a.1.wait_ns));
     out
 }
 
