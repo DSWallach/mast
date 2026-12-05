@@ -1092,13 +1092,15 @@ impl ReviewDispatcher {
              changed since with `git diff {base}...{sha}` as well as the full range from the integration base. \
              The worker reported this evidence:\n\n{evidence}\n\n{pointers}\
              Report with report_to_parent, ending with the commit you reviewed and a clear verdict. \
-             Do not change the item's status.",
+             Do not change the item's status.\n\n{no_subagents}\n\n{flow_review}",
             item = record.work_item_id,
             sha = record.commit_sha,
             since = previous.as_deref().map(|prev| format!(" (you reviewed {prev} before)")).unwrap_or_default(),
             base = previous.as_deref().unwrap_or("<base>"),
             evidence = record.evidence,
             pointers = pointer_lines(&completion),
+            no_subagents = crate::pr_review_launch::REVIEW_NO_SUBAGENTS_NOTE,
+            flow_review = crate::pr_review_launch::MAST_FLOW_REVIEW_NOTE,
         );
         if self.verdict_tool {
             text.push_str(VERDICT_TOOL_HINT);

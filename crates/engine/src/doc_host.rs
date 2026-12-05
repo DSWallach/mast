@@ -4731,6 +4731,32 @@ impl DocHost {
         self.queue_message_inner(chat_id, text, attachments, hold_for_turn_end, true, Some(id), None, mast_proto::TurnOrigin::Agent)
     }
 
+    /// Queue a follow-up review round on a reused reviewer, held to its turn's
+    /// end, under the stable `id` (a retry with the same id queues nothing).
+    /// Unlike a user send it never revives an archived chat: archiving the
+    /// reviewer, even while this call waited for the drain lock, ends its
+    /// rounds. The archive check runs after the lock is taken.
+    pub async fn queue_review_round_message(
+        &self, chat_id: &str, id: &str, text: &str,
+    ) -> Result<String, EngineError> {
+        if id.is_empty() || id.len() > 64 {
+            return Err(EngineError::Other("invalid message id".into()));
+        }
+        let handle = self.open(chat_id)?;
+        let _drain = handle.drain_lock.lock().await;
+        if handle.doc.read_queue()?.iter().any(|item| item.id == id)
+            || handle.doc.read_entries()?.iter().any(|entry| entry.id == id)
+        {
+            return Ok(id.to_owned());
+        }
+        if let Some(workspace) = self.workspace()
+            && matches!(workspace.chat(chat_id), Ok(Some(chat)) if chat.archived)
+        {
+            return Err(EngineError::Other(format!("reviewer chat {chat_id} was archived; the round was not sent")));
+        }
+        self.queue_message_inner(chat_id, text, Vec::new(), true, false, Some(id), None, mast_proto::TurnOrigin::Agent)
+    }
+
     /// Serialize a composer submission with source-queue draining and Manager
     /// rotation. A send waiting on a completed handoff follows its successor.
     pub async fn queue_user_message(

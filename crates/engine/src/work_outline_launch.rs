@@ -1493,7 +1493,9 @@ impl WorkItemLaunchService {
         self.doc_host
             // Held to the turn's end: a new commit must not steer into a
             // review still writing its verdict.
-            .queue_message_with_id(chat_id, message_id, text, Vec::new(), true)
+            // Never revives the reviewer: one archived while this waited
+            // for its queue is refused here, not brought back.
+            .queue_review_round_message(chat_id, message_id, text)
             .await
             .map_err(|error| error.to_string())?;
         // The round becomes Started only once its message is on disk: a

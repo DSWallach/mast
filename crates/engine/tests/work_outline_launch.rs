@@ -7912,6 +7912,10 @@ async fn a_new_commit_goes_to_the_live_reviewer_and_an_archived_one_is_replaced(
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(has_message(&rig, &reviewer, "Review commit abcdef2 (you reviewed abcdef1 before)"));
+    // A follow-up round keeps the first round's rules: no subagents, and the
+    // Mast UI flow evidence check.
+    assert!(has_message(&rig, &reviewer, "do not start subagents"));
+    assert!(has_message(&rig, &reviewer, "Mast UI flow evidence"));
     let records = rig.core.review_dispatch.records_for_item(&item);
     assert!(records.iter().any(|record| record.commit_sha == "abcdef2"
         && record.state == DispatchState::Started { chat_id: reviewer.clone() }), "{records:?}");
@@ -7973,6 +7977,29 @@ async fn an_unsent_review_round_is_retried_and_a_new_reviewer_replaces_an_archiv
     assert_eq!(state("abcdef3"), DispatchState::Started { chat_id: reviewer_of("abcdef3") });
     assert!(rig.core.workspace.chat(&reviewer_of("abcdef3")).unwrap().is_some());
     assert!(!has_message(&rig, &reviewer, "Review commit abcdef3"), "nothing goes to the archived reviewer");
+    rig.core.shutdown().await;
+}
+
+// A review round never revives its reviewer: archived while the round waited
+// for the chat's queue, the send is refused under the queue's lock and the
+// chat stays archived with no new message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_round_never_revives_an_archived_reviewer() {
+    use mast_proto::{DispatchKind, dispatch_operation_id};
+    let rig = rig().await;
+    let (_manager, item, worker) = manager_with_worker(&rig, "no-revive").await;
+    let reviewer = derive_id(&dispatch_operation_id(DispatchKind::Review, &item, "abcdef1"), roles::CHAT);
+    report_completion(&rig, &worker, "abcdef1").await;
+    wait_for_first_role_turn(&rig, &reviewer).await;
+    rig.core.workspace.set_chat_archived(&reviewer, true).unwrap();
+
+    let refused = rig.core.doc_host
+        .queue_review_round_message(&reviewer, "no-revive-round", "Review commit abcdef2")
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("archived"), "{refused}");
+    assert!(rig.core.workspace.chat(&reviewer).unwrap().unwrap().archived, "the reviewer stays archived");
+    assert!(!has_message(&rig, &reviewer, "Review commit abcdef2"));
     rig.core.shutdown().await;
 }
 
