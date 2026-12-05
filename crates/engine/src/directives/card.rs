@@ -620,8 +620,7 @@ fn apply(workspace: &WorkspaceHost, steps: &[Step], allow_create: bool) -> Appli
 /// The live projects and the requests of a Space, or `None` while the Space
 /// has not synced (an empty outline then means "not heard yet").
 fn read_outline(workspace: &WorkspaceHost, space_id: &str) -> Option<(Vec<ProjectInfo>, Vec<UserActionRequestView>)> {
-    let inputs = workspace.work_outline_inputs(space_id);
-    let snapshot = mast_doc::materialize_work_outline(space_id, &inputs);
+    let snapshot = workspace.work_outline_snapshot_shared(space_id);
     if !snapshot.available || !snapshot.synced {
         return None;
     }
@@ -631,7 +630,7 @@ fn read_outline(workspace: &WorkspaceHost, space_id: &str) -> Option<(Vec<Projec
         .filter(|item| item.is_project && item.archived_at.is_none())
         .map(|item| ProjectInfo { id: item.id.clone(), title: item.title.clone(), auto_accept: item.directive_auto_accept })
         .collect();
-    Some((projects, snapshot.user_action_requests))
+    Some((projects, snapshot.user_action_requests.clone()))
 }
 
 /// Bring one Space's cards and notices to what its ledger says. Blocking.

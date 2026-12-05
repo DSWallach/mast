@@ -364,6 +364,38 @@ struct WorkspaceHostInner {
     briefing_writes: std::sync::atomic::AtomicBool,
     /// Test hook: `reparent_chat_children` fails while set.
     fail_reparent: std::sync::atomic::AtomicBool,
+    /// Each Space's materialized Work Outline, shared by every reader (see
+    /// [`WorkspaceHost::work_outline_snapshot_marked`]). A Space's slot is
+    /// held while it is recomputed, so concurrent readers wait for that one
+    /// materialization instead of running their own. Lock order: a slot
+    /// before `reg`.
+    outline_cache: Mutex<std::collections::HashMap<String, Arc<Mutex<Option<OutlineCacheEntry>>>>>,
+    /// The Chat and session fingerprints last computed, each with its kind's
+    /// generation: each walks every row of its kind, so it is reused until
+    /// one of those rows changes. Lock order: `reg` before this.
+    outline_fingerprint: Mutex<OutlineFingerprints>,
+}
+
+/// Change marker of one Space's Work Outline inputs: `(generation of the
+/// outline row kinds, fingerprint of the Chat and session fields the outline
+/// reads, registry synced)`. Equal markers ⇒ equal inputs.
+pub type OutlineMarker = (u64, u64, bool);
+
+/// Memoized halves of the outline's Chat/session fingerprint, each as
+/// `(kind generation, fingerprint)`.
+#[derive(Default)]
+struct OutlineFingerprints {
+    chats: Option<(u64, u64)>,
+    sessions: Option<(u64, u64)>,
+}
+
+struct OutlineCacheEntry {
+    /// `work_outline_inputs_generation` when the marker was last confirmed:
+    /// unchanged ⇒ no row the outline reads changed, so the marker is not
+    /// recomputed.
+    inputs_generation: u64,
+    marker: OutlineMarker,
+    snapshot: Arc<mast_proto::WorkOutlineSnapshot>,
 }
 
 /// The refusal for any briefing row write while this build does not
@@ -673,6 +705,8 @@ impl WorkspaceHost {
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
                 briefing_writes: std::sync::atomic::AtomicBool::new(mast_proto::capabilities::briefing_enabled()),
                 fail_reparent: std::sync::atomic::AtomicBool::new(false),
+                outline_cache: Mutex::new(std::collections::HashMap::new()),
+                outline_fingerprint: Mutex::new(OutlineFingerprints::default()),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -1031,24 +1065,53 @@ impl WorkspaceHost {
 
     // ── registry access helpers ─────────────────────────────────────────────
 
-    /// Run a mutation under the registry lock, then wake the publish/persist
-    /// task and push the write to the room.
+    /// Run a mutation under the registry lock, then, when it wrote anything,
+    /// wake the publish/persist task and push the write to the room. A
+    /// closure that wrote nothing (a check that found nothing to do) wakes
+    /// no watcher: every bump republishes the lists and re-runs each change
+    /// watcher.
+    #[track_caller]
     fn mutate<R>(&self, f: impl FnOnce(&mut RegistryDoc) -> R) -> R {
-        let result = {
+        let site = std::panic::Location::caller();
+        let (result, wrote) = {
+            let mut timer = crate::perf_probe::LockTimer::at(site);
             let mut doc = lock(&self.inner.reg);
+            timer.locked();
+            let before = doc.generation();
             let result = f(&mut doc);
             self.inner.settle_if_local(&mut doc);
-            result
+            let wrote = doc.generation() != before;
+            if crate::perf_probe::enabled() {
+                let at = format!("{}:{}", site.file(), site.line());
+                let kinds = doc.kinds_changed_since(before);
+                if kinds.is_empty() {
+                    crate::perf_probe::count_dyn("registry.mutate_noop @ ", &at);
+                }
+                for kind in kinds {
+                    crate::perf_probe::count_dyn("registry.write ", &format!("{kind} @ {at}"));
+                }
+            }
+            drop(doc);
+            (result, wrote)
         };
-        self.inner.bump_changed();
-        if let Some(room) = lock(&self.inner.room).as_ref() {
-            room.nudge();
+        if wrote {
+            self.inner.bump_changed();
+            if let Some(room) = lock(&self.inner.room).as_ref() {
+                room.nudge();
+            }
         }
         result
     }
 
+    #[track_caller]
     fn read<R>(&self, f: impl FnOnce(&RegistryDoc) -> R) -> R {
-        f(&lock(&self.inner.reg))
+        let mut timer = crate::perf_probe::LockTimer::start();
+        let doc = lock(&self.inner.reg);
+        timer.locked();
+        let result = f(&doc);
+        drop(doc);
+        drop(timer);
+        result
     }
 
     /// A Space's directive ledger resolved at `now_ms`.
@@ -1080,6 +1143,7 @@ impl WorkspaceHost {
     }
 
     /// The chat row as currently known (overlay view).
+    #[track_caller]
     pub fn chat(&self, chat_id: &str) -> Result<Option<Chat>, EngineError> {
         Ok(self.read(|doc| doc.chat(chat_id))?)
     }
@@ -1089,6 +1153,7 @@ impl WorkspaceHost {
         Ok(self.read(|doc| doc.space(space_id))?)
     }
 
+    #[track_caller]
     pub fn read_chats(&self) -> Result<Vec<Chat>, EngineError> {
         Ok(self.read(|doc| doc.read_chats())?)
     }
@@ -1249,6 +1314,12 @@ impl WorkspaceHost {
     /// Whether `chat_id` ever held a Space Manager role (on or off).
     pub fn chat_was_space_manager(&self, chat_id: &str) -> bool {
         self.read(|doc| doc.chat_was_space_manager(chat_id))
+    }
+
+    /// Every chat's held role and Space Manager standing, in one registry
+    /// read (see [`mast_doc::RegistryDoc::chat_role_flags`]).
+    pub fn chat_role_flags(&self) -> mast_doc::ChatRoleFlags {
+        self.read(|doc| doc.chat_role_flags())
     }
 
     /// The Space `chat_id` administers as its Space Manager right now.
@@ -1522,6 +1593,7 @@ impl WorkspaceHost {
     /// snapshot: the holder, a first start's provisional marker and a reserved
     /// hand-off are all looked at together, so adoption cannot land between
     /// them and lose the project.
+    #[track_caller]
     pub fn manager_scope(&self, chat_id: &str) -> Option<(String, String, ManagerClaim)> {
         self.read(|doc| {
             let kind = mast_proto::StandingRoleKind::Manager;
@@ -1990,10 +2062,12 @@ impl WorkspaceHost {
         Ok(self.read(|doc| doc.read_devices())?)
     }
 
+    #[track_caller]
     pub fn read_sessions(&self) -> Result<Vec<Session>, EngineError> {
         Ok(self.read(|doc| doc.read_sessions())?)
     }
 
+    #[track_caller]
     pub fn session(&self, chat_id: &str) -> Option<Session> {
         self.read(|doc| doc.session(chat_id))
     }
@@ -2034,65 +2108,110 @@ impl WorkspaceHost {
         self.read(|doc| doc.keep_user_mast_servers(space_id))
     }
 
-    /// On a watch cache miss, sample the key and copy inputs under the same
-    /// registry lock. Use the full generation here: a new subscriber must see
-    /// cross-Space repairs and hidden-run changes as well as local edits.
-    pub(super) fn outline_inputs_since(
-        &self,
-        space_id: &str,
-        previous: Option<(u64, bool)>,
-    ) -> Option<((u64, bool), (u64, u64, bool), mast_doc::WorkOutlineInputs)> {
-        let synced = self.registry_synced();
-        self.read(|doc| {
-            let key = (doc.generation(), synced);
-            (Some(key) != previous).then(|| (
-                key,
-                Self::outline_marker(doc, space_id, synced),
-                doc.work_outline_inputs(space_id, synced),
-            ))
-        })
-    }
-
     /// Clone the Work Outline inputs of one Space under the registry lock;
     /// the caller materializes after the lock is released (the lock also
     /// guards sync-frame application).
+    #[track_caller]
     pub fn work_outline_inputs(&self, space_id: &str) -> mast_doc::WorkOutlineInputs {
         let synced = self.registry_synced();
         self.read(|doc| doc.work_outline_inputs(space_id, synced))
     }
 
-    /// Cheap change marker of the Work Outline inputs of one Space:
-    /// `(generation of the outline row kinds, fingerprint of the Chat and
-    /// session fields the outline reads, registry synced)`. Equal markers ⇒
-    /// equal inputs; chat/session writes the outline cannot see (heartbeats,
-    /// transcript appends, titles) leave it unchanged.
-    pub fn work_outline_inputs_marker(&self, space_id: &str) -> (u64, u64, bool) {
+    /// Cheap change marker of the Work Outline inputs of one Space (see
+    /// [`OutlineMarker`]). Equal markers ⇒ equal inputs; chat/session writes
+    /// the outline cannot see (heartbeats, transcript appends, titles,
+    /// message previews) leave it unchanged.
+    #[track_caller]
+    pub fn work_outline_inputs_marker(&self, space_id: &str) -> OutlineMarker {
         let synced = self.registry_synced();
-        self.read(|doc| Self::outline_marker(doc, space_id, synced))
+        self.read(|doc| self.outline_marker(doc, space_id, synced))
     }
 
-    fn outline_marker(doc: &mast_doc::RegistryDoc, space_id: &str, synced: bool) -> (u64, u64, bool) {
-        (
-            doc.work_outline_structure_generation(),
-            doc.work_outline_chat_session_fingerprint(space_id),
-            synced,
-        )
+    /// The marker is the same for every Space today: the structure
+    /// generation and the Chat fingerprint are both registry-wide (an
+    /// outline reads items and Chats beyond its own Space).
+    fn outline_marker(&self, doc: &RegistryDoc, _space_id: &str, synced: bool) -> OutlineMarker {
+        // Each half is recomputed only when its own kind moved: session
+        // heartbeats never re-decode the Chat rows.
+        let memo = |slot: &mut Option<(u64, u64)>, kind: &str, compute: &dyn Fn() -> u64| {
+            let generation = doc.kinds_generation(&[kind]);
+            match *slot {
+                Some((at, fingerprint)) if at == generation => fingerprint,
+                _ => {
+                    let fingerprint = compute();
+                    *slot = Some((generation, fingerprint));
+                    fingerprint
+                }
+            }
+        };
+        let fingerprint = {
+            let mut memos = lock(&self.inner.outline_fingerprint);
+            let chats = memo(&mut memos.chats, mast_doc::KIND_CHATS, &|| doc.work_outline_chat_fingerprint());
+            let sessions = memo(&mut memos.sessions, mast_doc::KIND_SESSIONS, &|| doc.work_outline_session_fingerprint());
+            chats.rotate_left(1) ^ sessions
+        };
+        (doc.work_outline_structure_generation(), fingerprint, synced)
     }
 
     /// [`Self::work_outline_inputs`] with the marker read under the same
     /// registry lock (so the marker never claims a newer state than the
     /// inputs hold).
+    #[track_caller]
     pub fn work_outline_inputs_marked(
         &self,
         space_id: &str,
-    ) -> ((u64, u64, bool), mast_doc::WorkOutlineInputs) {
+    ) -> (OutlineMarker, mast_doc::WorkOutlineInputs) {
         let synced = self.registry_synced();
-        self.read(|doc| {
-            (
-                Self::outline_marker(doc, space_id, synced),
-                doc.work_outline_inputs(space_id, synced),
-            )
-        })
+        self.read(|doc| (self.outline_marker(doc, space_id, synced), doc.work_outline_inputs(space_id, synced)))
+    }
+
+    /// The materialized Work Outline of one Space, shared by every reader:
+    /// recomputed only when the Space's inputs marker moved since the last
+    /// materialization, and by one caller at a time. The marker is read under
+    /// the same registry lock as the inputs it describes. Blocking: call it
+    /// off the async runtime where a recompute would stall other tasks.
+    pub fn work_outline_snapshot_marked(
+        &self,
+        space_id: &str,
+    ) -> (OutlineMarker, Arc<mast_proto::WorkOutlineSnapshot>) {
+        let slot = lock(&self.inner.outline_cache).entry(space_id.to_owned()).or_default().clone();
+        let mut entry = lock(&slot);
+        let synced = self.registry_synced();
+        let known = entry.as_ref().map(|entry| (entry.inputs_generation, entry.marker));
+        let (generation, marker, inputs) = self.read(|doc| {
+            let generation = doc.work_outline_inputs_generation();
+            if let Some((at, marker)) = known
+                && at == generation
+                && marker.2 == synced
+            {
+                return (generation, marker, None);
+            }
+            let marker = self.outline_marker(doc, space_id, synced);
+            if known.is_some_and(|(_, known)| known == marker) {
+                return (generation, marker, None);
+            }
+            (generation, marker, Some(doc.work_outline_inputs(space_id, synced)))
+        });
+        if let Some(cached) = entry.as_mut()
+            && inputs.is_none()
+        {
+            crate::perf_probe::count("work_outline.cache_hit", 0);
+            cached.inputs_generation = generation;
+            return (marker, cached.snapshot.clone());
+        }
+        let snapshot = {
+            let _span = crate::perf_probe::span("work_outline.materialize");
+            // A miss always read inputs; the fallback is never taken.
+            let inputs = inputs.unwrap_or_else(|| self.work_outline_inputs(space_id));
+            Arc::new(mast_doc::materialize_work_outline(space_id, &inputs))
+        };
+        *entry = Some(OutlineCacheEntry { inputs_generation: generation, marker, snapshot: snapshot.clone() });
+        (marker, snapshot)
+    }
+
+    /// [`Self::work_outline_snapshot_marked`] without the marker.
+    pub fn work_outline_snapshot_shared(&self, space_id: &str) -> Arc<mast_proto::WorkOutlineSnapshot> {
+        self.work_outline_snapshot_marked(space_id).1
     }
 
     /// Apply one Work Outline mutation as one registry write. On success the
@@ -2409,6 +2528,12 @@ impl WorkspaceHost {
         })
     }
 
+    /// Whether an assignment row names a work item for `chat_id` (one row
+    /// read; see `RegistryDoc::chat_has_item_assignment`).
+    pub fn chat_has_item_assignment(&self, chat_id: &str) -> bool {
+        self.read(|doc| doc.chat_has_item_assignment(chat_id))
+    }
+
     /// The live work item `chat_id` is assigned to in `space_id` (the lookup
     /// the agent policy uses; one row read, no materialization).
     pub fn chat_assigned_work_item(&self, chat_id: &str, space_id: &str) -> Option<String> {
@@ -2473,6 +2598,7 @@ impl WorkspaceHost {
     }
 
     /// One overlay registry row with its clocks (diagnostics and tests).
+    #[track_caller]
     pub fn registry_row(&self, kind: &str, id: &str) -> Option<mast_doc::RegistryRow> {
         self.read(|doc| doc.row(kind, id))
     }
@@ -2553,6 +2679,7 @@ impl WorkspaceHost {
     }
 
     /// Live artifacts of one Space, sorted.
+    #[track_caller]
     pub fn artifacts_of_space(&self, space_id: &str) -> Vec<mast_proto::ArtifactView> {
         self.read(|doc| doc.artifacts_of_space(space_id))
     }
@@ -3964,6 +4091,7 @@ impl WorkspaceHost {
         }
     }
 
+    #[track_caller]
     pub fn read_spaces(&self) -> Result<Vec<Space>, EngineError> {
         Ok(self.read(|doc| doc.read_spaces())?)
     }
@@ -4940,6 +5068,7 @@ fn pr_link_source_rank(source: ChatLinkSource) -> u8 {
 
 impl WorkspaceHostInner {
     fn bump_changed(&self) {
+        crate::perf_probe::count("registry.changed_bump", 0);
         self.changed_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
@@ -4951,8 +5080,11 @@ impl WorkspaceHostInner {
         let registry_synced = lock(&self.room)
             .as_ref()
             .is_some_and(|room| room.stats().synced);
+        let _span = crate::perf_probe::span("registry.publish_lists");
         let snapshot = {
+            let mut timer = crate::perf_probe::LockTimer::start();
             let mut doc = lock(&self.reg);
+            timer.locked();
             // An edge-less host has no room to wait for: its own doc is the
             // authority, so readiness must not depend on a sync that never runs.
             let authoritative = registry_synced
@@ -5010,10 +5142,16 @@ impl WorkspaceHostInner {
             (|| -> Result<_, mast_doc::DocError> {
                 let devices = doc.read_devices()?;
                 let chats = (published.chats != Some(chats_gen))
-                    .then(|| doc.read_chats())
+                    .then(|| {
+                        let _span = crate::perf_probe::span("registry.publish.read_chats");
+                        doc.read_chats()
+                    })
                     .transpose()?;
                 let sessions = (published.sessions != Some(sessions_gen))
-                    .then(|| doc.read_sessions())
+                    .then(|| {
+                        let _span = crate::perf_probe::span("registry.publish.read_sessions");
+                        doc.read_sessions()
+                    })
                     .transpose()?;
                 let spaces = (published.spaces != Some(spaces_gen))
                     .then(|| doc.read_spaces())
@@ -5193,8 +5331,11 @@ impl WorkspaceHostInner {
         // `saved` does that; `reg` is held only for the encode, so readers
         // and writers don't wait behind the disk write.
         let mut saved_mark = lock(&self.saved);
+        let _span = crate::perf_probe::span("registry.persist_snapshot");
         let (bytes, marks, mark) = {
+            let mut timer = crate::perf_probe::LockTimer::start();
             let mut doc = lock(&self.reg);
+            timer.locked();
             // Any write that bypassed `mutate` settles before it is persisted.
             self.settle_if_local(&mut doc);
             let mark = doc.persist_mark();
@@ -5817,6 +5958,10 @@ mod snapshot_save_tests;
 #[cfg(test)]
 #[path = "workspace_host/snapshot_bench.rs"]
 mod snapshot_bench;
+
+#[cfg(test)]
+#[path = "workspace_host/outline_cache_tests.rs"]
+mod outline_cache_tests;
 
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)] // moving the module would conflict with open branches
