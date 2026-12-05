@@ -215,31 +215,25 @@ impl RegistryDoc {
         // those rows (and their revisions) are cloned: frames stay the same
         // size however many revisions a Chat has applied over time.
         let mut newest: BTreeMap<String, (DecodedApplication, RegistryRow)> = BTreeMap::new();
-        for row in self.overlay_rows(KIND_INSTRUCTION_REVISION_APPLICATIONS) {
-            if row.fields.get("spaceId").and_then(Value::as_str) != Some(space_id) {
-                continue;
-            }
-            let Some(decoded) = decode_application(&row) else {
-                continue;
+        self.visit_filtered_rows(KIND_INSTRUCTION_REVISION_APPLICATIONS, |row| {
+            row.fields.get("spaceId").and_then(Value::as_str) == Some(space_id)
+        }, |row| {
+            let Some(decoded) = decode_application(row) else {
+                return;
             };
             let replace = newest.get(&decoded.view.chat_id).is_none_or(|(kept, _)| {
                 (&decoded.view.applied_hlc, &decoded.view.id)
                     > (&kept.view.applied_hlc, &kept.view.id)
             });
             if replace {
-                newest.insert(decoded.view.chat_id.clone(), (decoded, row));
+                newest.insert(decoded.view.chat_id.clone(), (decoded, row.clone()));
             }
-        }
+        });
         let applications: Vec<RegistryRow> = newest.into_values().map(|(_, row)| row).collect();
-        let sessions: Vec<RegistryRow> = self
-            .overlay_rows(KIND_SESSIONS)
-            .into_iter()
-            .filter(|row| {
-                row.fields
-                    .get("executionSession")
-                    .is_some_and(Value::is_object)
-            })
-            .collect();
+        let mut sessions = Vec::new();
+        self.visit_filtered_rows(KIND_SESSIONS, |row| {
+            row.fields.get("executionSession").is_some_and(Value::is_object)
+        }, |row| sessions.push(row.clone()));
         let wanted: BTreeSet<&str> = applications
             .iter()
             .filter_map(|row| row.fields.get("revisionId").and_then(Value::as_str))
