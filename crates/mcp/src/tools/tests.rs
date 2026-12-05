@@ -1974,24 +1974,24 @@ async fn input_answers_are_validated_before_queueing() {
 #[tokio::test]
 async fn agent_chat_lookup_by_id_reads_only_the_rows_it_needs() {
     let world = Arc::new(World { beta_parent: Some("chat-alpha-1"), ..World::default() });
-    let tools = tools(world.clone(), Some(BETA_TOKEN));
+    let agent = tools(world.clone(), Some(BETA_TOKEN));
     let reads = |world: &World| std::mem::take(&mut *world.watch_chats.lock().unwrap());
     let full = json!({ "once": true });
 
     // The parent, by full id: the narrowed read is enough.
-    tools.call("send_message", json!({ "chat": "chat-alpha-1", "text": "hi" })).await.unwrap();
+    agent.call("send_message", json!({ "chat": "chat-alpha-1", "text": "hi" })).await.unwrap();
     let seen = reads(&world);
     assert!(seen.contains(&json!({ "ids": ["chat-alpha-1", "chat-beta-2"], "once": true })), "{seen:?}");
     assert!(!seen.contains(&full), "no full read for a reachable full id: {seen:?}");
 
     // By title: the narrowed read misses, so the full list settles it.
-    tools.call("send_message", json!({ "chat": "Alpha", "text": "hi" })).await.unwrap();
+    agent.call("send_message", json!({ "chat": "Alpha", "text": "hi" })).await.unwrap();
     let seen = reads(&world);
     assert!(seen.contains(&json!({ "ids": ["Alpha", "chat-beta-2"], "once": true })), "{seen:?}");
     assert!(seen.contains(&full), "{seen:?}");
 
     // An exact id the caller may not reach this way still errs as before.
-    let err = tools.call("archive_chat", json!({ "chat": "chat-alpha-1" })).await.unwrap_err();
+    let err = agent.call("archive_chat", json!({ "chat": "chat-alpha-1" })).await.unwrap_err();
     assert!(err.contains("no chat this chat created"), "{err}");
     assert!(reads(&world).contains(&full), "a refused id falls back to the full list");
 
