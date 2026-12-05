@@ -664,11 +664,11 @@ fn git_subcommand(args: &[String]) -> Option<&str> {
 /// Rules mode may allow their reads, but a read-only run inspects only local
 /// state: `run_command` starts commands outside the provider's sandbox, so
 /// nothing else would keep them off the network.
-const NETWORK_PROGRAMS: &[&str] = &["gh", "aws"];
+const NETWORK_DEFAULTS: &[&str] = &["gh", "aws"];
 
 /// What a read-only sandbox lets a shell command do: every segment must be in
 /// the local part of the read-only class ([`default_command_rule`] without
-/// [`NETWORK_PROGRAMS`]) or a bare
+/// [`NETWORK_DEFAULTS`]) or a bare
 /// `env`/`printenv` listing, with only formatting
 /// variables set in front. Git commands also need `git_safe` (the
 /// repository's config runs no programs, see [`git_config_runs_programs`])
@@ -709,7 +709,7 @@ pub fn read_only_check(command: &Value, git_safe: &mut dyn FnMut() -> bool) -> R
         }
         let program = argv[0].as_str();
         let args = &argv[1..];
-        if NETWORK_PROGRAMS.contains(&program) {
+        if NETWORK_DEFAULTS.contains(&program) {
             return Err(read_only_refusal(&shown, "it reaches the network"));
         }
         let allowed = default_command_rule(&argv).is_some()
