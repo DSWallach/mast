@@ -157,6 +157,7 @@ log=$out/jobs.log
 layout_sets="minimal,guided:$width compact:$compact_width"
 [ "$width" = "$compact_width" ] && layout_sets="minimal,compact,guided:$width"
 
+succeeded=$(ls "$out"/raw/*/manifest.json 2>/dev/null | wc -l)
 run_job() { # group switches layouts width
     local g=$1 env=$2 layouts=$3 w=$4
     local dest=$out/raw/$g-${layouts//,/-}
@@ -180,21 +181,21 @@ run_job() { # group switches layouts width
             fi
             ph=$home/Work/mast-target-$try/ui-preview-home
             cfg=(
-                --config "env.MAST_PREVIEW_SCREENS={value=\"$screens\",force=true}"
-                --config "env.MAST_PREVIEW_LAYOUTS={value=\"$layouts\",force=true}"
-                --config "env.MAST_PREVIEW_WIDTH={value=\"$w\",force=true}"
-                --config "env.MAST_UI_COMMAND={value=\"scripts/ui-overhaul-shots.sh group=$g layouts=$layouts width=$w\",force=true}"
-                --config "env.VK_DRIVER_FILES={value=\"$icd\",force=true}"
-                --config "env.VK_ICD_FILENAMES={value=\"$icd\",force=true}"
-                --config "env.XDG_CONFIG_HOME={value=\"$ph/config\",force=true}"
-                --config "env.XDG_DATA_HOME={value=\"$ph/data\",force=true}"
-                --config "env.XDG_CACHE_HOME={value=\"$ph/cache\",force=true}"
-                --config "env.XDG_STATE_HOME={value=\"$ph/state\",force=true}"
-                --config "env.XDG_RUNTIME_DIR={value=\"$ph/run\",force=true}"
-                --config "env.DBUS_SESSION_BUS_ADDRESS={value=\"disabled:\",force=true}"
+                --config "env.MAST_PREVIEW_SCREENS.value=\"$screens\"" --config "env.MAST_PREVIEW_SCREENS.force=true"
+                --config "env.MAST_PREVIEW_LAYOUTS.value=\"$layouts\"" --config "env.MAST_PREVIEW_LAYOUTS.force=true"
+                --config "env.MAST_PREVIEW_WIDTH.value=\"$w\"" --config "env.MAST_PREVIEW_WIDTH.force=true"
+                --config "env.MAST_UI_COMMAND.value=\"scripts/ui-overhaul-shots.sh group=$g layouts=$layouts width=$w\"" --config "env.MAST_UI_COMMAND.force=true"
+                --config "env.VK_DRIVER_FILES.value=\"$icd\"" --config "env.VK_DRIVER_FILES.force=true"
+                --config "env.VK_ICD_FILENAMES.value=\"$icd\"" --config "env.VK_ICD_FILENAMES.force=true"
+                --config "env.XDG_CONFIG_HOME.value=\"$ph/config\"" --config "env.XDG_CONFIG_HOME.force=true"
+                --config "env.XDG_DATA_HOME.value=\"$ph/data\"" --config "env.XDG_DATA_HOME.force=true"
+                --config "env.XDG_CACHE_HOME.value=\"$ph/cache\"" --config "env.XDG_CACHE_HOME.force=true"
+                --config "env.XDG_STATE_HOME.value=\"$ph/state\"" --config "env.XDG_STATE_HOME.force=true"
+                --config "env.XDG_RUNTIME_DIR.value=\"$ph/run\"" --config "env.XDG_RUNTIME_DIR.force=true"
+                --config "env.DBUS_SESSION_BUS_ADDRESS.value=\"disabled:\"" --config "env.DBUS_SESSION_BUS_ADDRESS.force=true"
             )
             if [ "$env" != - ]; then
-                for kv in $env; do cfg+=(--config "env.${kv%%=*}={value=\"${kv#*=}\",force=true}"); done
+                for kv in $env; do cfg+=(--config "env.${kv%%=*}.value=\"${kv#*=}\"" --config "env.${kv%%=*}.force=true"); done
             fi
             name=uio-t14-$g-${layouts//,/-}-$try-$(date +%H%M%S)
             name=${name:0:120}
@@ -222,11 +223,14 @@ run_job() { # group switches layouts width
     if [ -z "$manifest" ] || ! printf '%s\n' "$receipt" | grep -q 'exit=0'; then
         echo "FAILED $name: $(printf '%s' "$receipt" | tr '\n' ' ')" | tee -a "$log"
         ssh -o BatchMode=yes desktop "tail -40 /tmp/$name.log" >"$out/raw/$g-${layouts//,/-}.failed.log" 2>&1 || true
+        # A failure before any success is likely systemic (a bad command or environment): stop here.
+        if [ "$succeeded" = 0 ]; then echo "first job failed; stopping. See $out/raw/$g-${layouts//,/-}.failed.log" | tee -a "$log"; exit 1; fi
         return 0
     fi
     mkdir -p "$dest.tmp"
     scp -q -o BatchMode=yes -r "desktop:$(dirname "$manifest")/." "$dest.tmp/"
     mv "$dest.tmp" "$dest"
+    succeeded=1
     echo "done $name -> $dest" | tee -a "$log"
 }
 
