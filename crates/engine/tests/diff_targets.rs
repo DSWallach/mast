@@ -714,3 +714,40 @@ async fn checkout_candidates_report_their_repository_origin() {
         assert_eq!(candidate.repo_slug.as_deref(), Some(expected));
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_lock_only_for_a_chat_whose_target_is_gone() {
+    let f = fixture();
+    f.core
+        .workspace
+        .create_chat("chat-2", None, Some("dev-a"), None, Some(text(&f.ws)))
+        .unwrap();
+    bind(&f, &f.sub_wt, "op-1");
+    f.targets
+        .bind("chat-2", &text(&f.root_wt), ChatDiffTargetSource::Agent, Some("op-2"))
+        .unwrap();
+    let locks = f.targets.test_prune_locks();
+
+    // Every path exists: neither read takes the registry lock.
+    assert_eq!(f.targets.rows().len(), 2);
+    let row = f.targets.row("chat-1").expect("chat-1 row");
+    assert_eq!(row.targets[0].path, text(&f.sub_wt));
+    assert!(f.targets.row("no-such-chat").is_none());
+    assert_eq!(f.targets.test_prune_locks(), locks);
+
+    // chat-2's checkout goes. Reading chat-1 still takes no lock; reading
+    // chat-2 prunes it. (The engine's own diff-sync may prune it first, so
+    // this service locks at most once.)
+    git(&f.ws, &["worktree", "remove", "--force", &text(&f.root_wt)]);
+    assert_eq!(f.targets.row("chat-1").unwrap().targets.len(), 1);
+    assert_eq!(f.targets.test_prune_locks(), locks);
+    let pruned = f.targets.row("chat-2").expect("chat-2 row");
+    assert!(pruned.targets.is_empty());
+    assert_eq!(pruned.selected, None);
+    let after = f.targets.test_prune_locks();
+    assert!(after <= locks + 1, "{after} prune locks");
+
+    // Nothing is missing any more: the full listing takes no lock either.
+    assert_eq!(f.targets.rows().len(), 2);
+    assert_eq!(f.targets.test_prune_locks(), after);
+}
