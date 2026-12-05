@@ -1622,6 +1622,13 @@ impl SharedWatch {
                 });
                 Some(mode)
             }
+            // Already inside a recursive holder's walk: a separate
+            // non-recursive watch would only mark the path non-recursive in
+            // notify, so directories created under it later would be missed.
+            None if !recursive && cfg!(target_os = "linux") && self.under_recursive_holder(path) => {
+                self.paths.insert(path.to_path_buf(), WatchedPath { count: 1, recursive: 0 });
+                Some(mode)
+            }
             None => {
                 if self.watcher.watch(path, mode).is_err() {
                     // A recursive walk that failed part way leaves the
