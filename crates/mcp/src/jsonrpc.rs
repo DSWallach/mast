@@ -761,7 +761,7 @@ mod catalog_tests {
             }
         }
         // The Verifier catalog is unchanged by the ledger. It gains only the reviewer's verdict tool.
-        assert_eq!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.len(), 20);
+        assert_eq!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.len(), 19);
         assert!(mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&mast_proto::agent_tools::tools::APPROVED_BUILD_VERDICT));
         assert!(!mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&mast_proto::agent_tools::tools::APPROVED_BUILD_CONTROL));
         let tools = Tools::new(Arc::new(Mast::with_client(
@@ -818,14 +818,12 @@ mod catalog_tests {
         assert!(!mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&"swap_worker"));
     }
 
-    /// C11: every chat reads quota (the engine trims it to the usage view)
-    /// and artifacts of its Space.
+    /// C11: every chat reads quota (the engine trims it to the usage view).
     #[test]
-    fn quota_status_and_artifact_read_are_visible_to_every_role() {
+    fn quota_status_is_visible_to_every_role() {
         use AgentRoleProfile::*;
         for role in [None, Some(Worker), Some(Verifier), Some(Admin), Some(SpaceManager), Some(Lead), Some(Manager), Some(Coordinator)] {
             assert!(tool_visible(role, "quota_status"), "{role:?}");
-            assert!(tool_visible(role, "artifact_read"), "{role:?}");
         }
     }
 

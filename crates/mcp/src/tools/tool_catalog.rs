@@ -690,22 +690,6 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
             input_schema: json!({"type": "object", "properties": {"artifactId": {"type": "string"}}, "required": ["artifactId"]}),
         },
         ToolDef {
-            name: agent_tool_names::ARTIFACT_READ,
-            description: "Read one artifact of your Space by id (a mast-artifact: link works too): its metadata (title, kind, role, workItemId, chatId, deviceId, pinnedAsPlan, archived, currentRevision, revisions with note, time and size) and the text of the current or a chosen revision. Text is paged: at most 49152 bytes per call; when `truncated` is true, call again with `offset` set to `nextOffset`. `contentAvailable` false means the bytes are not on this device (another device's artifact, or a revision no longer stored) or are not text; `contentNote` says which. Pass `metadataOnly` to skip the content. Artifacts of other Spaces are not found.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "artifactId": { "type": "string", "description": "Id or mast-artifact: link." },
-                    "revision": { "type": "integer", "minimum": 1, "description": "Kept revision; default current." },
-                    "metadataOnly": { "type": "boolean" },
-                    "offset": { "type": "integer", "minimum": 0, "description": "nextOffset of the previous page." },
-                    "maxBytes": { "type": "integer", "minimum": 1, "maximum": 49152, "description": "Page size." }
-                },
-                "required": ["artifactId"],
-                "additionalProperties": false
-            }),
-        },
-        ToolDef {
             name: agent_tool_names::CONTEXT_READ_SLICE,
             description: mast_proto::context_slice::TOOL_DESCRIPTION,
             input_schema: mast_proto::context_slice::tool_input_schema(),
@@ -1043,7 +1027,7 @@ pub(crate) enum ToolCatalogProfile {
     Compact,
 }
 
-const WORKER_TOOLS: [&str; 29] = mast_proto::context_slice::WORKER_TOOL_NAMES;
+const WORKER_TOOLS: [&str; 28] = mast_proto::context_slice::WORKER_TOOL_NAMES;
 
 pub(crate) fn worker_catalog(role: Option<AgentRoleProfile>) -> bool {
     role == Some(AgentRoleProfile::Worker)
@@ -1262,9 +1246,6 @@ impl ToolCatalogProfile {
             agent_tool_names::ARTIFACT_GET_DECISIONS => {
                 tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions.";
             }
-            agent_tool_names::ARTIFACT_READ => {
-                tool.description = "Artifact of your Space by artifactId: metadata, paged text (offset=nextOffset); metadataOnly: no text.";
-            }
             agent_tool_names::QUOTA_STATUS => {
                 tool.description = "Quota windows, your token totals. Manager/Lead/Coordinator: full view; others: usage, opaque accountRef.";
             }
@@ -1469,7 +1450,10 @@ fn normalize_schema(schema: &mut Value, trim: bool) {
         return;
     };
     if trim {
+        // Field text and defaults stay in the full catalog: the engine
+        // applies a default to an omitted field either way.
         object.remove("description");
+        object.remove("default");
     }
     // Conditional required lists are documented in the tool description.
     object.remove("anyOf");

@@ -306,9 +306,9 @@ The queue is off until `<engine data dir>/build-queue.json` (`~/.mast/build-queu
 
 The tool catalog a chat sees depends on its live role. A Worker sees a short list
 (its own reads, `report_to_parent`, `send_message`, user action requests, artifact
-publishing and `artifact_read`, `quota_status` (usage view), `review_publish`, friction, the `build_*` tools, `run_command`,
+publishing, `quota_status` (usage view), `review_publish`, friction, the `build_*` tools, `run_command`,
 `command_status`, `await_background`, `directive_propose`, and `approved_build_verdict`). A Verifier (a reviewer or spec auditor)
-sees a read-and-review list: chat and plan reads, `artifact_read`,
+sees a read-and-review list: chat and plan reads,
 `quota_status` (usage view), `report_to_parent`,
 `review_get`, `review_publish`, friction, `bind_chat_worktree`,
 `command_status`, `await_background`, `build_list`, `build_status` and
@@ -896,17 +896,6 @@ less by default. Each has an opt-in to get everything.
   `omitted` appear when some were left out), cuts `whatHappened`, `workaround`
   and `suggestion` to 300 characters (`<field>Truncated: true`) and leaves out
   `occurrenceHistory`. `full: true` lifts the text cut and returns history.
-- `artifact_read {artifactId, revision?, metadataOnly?, offset?, maxBytes?}`
-  reads one artifact of the caller's Space by id or `mast-artifact:` link; an
-  artifact of another Space, or an unknown id, is `notFound` alike. The reply
-  has the artifact's metadata (`title`, `kind`, `role`, `workItemId`, `chatId`,
-  `deviceId`, `pinnedAsPlan`, `archived`, `currentRevision`, and `revisions`
-  with `revision`, `note`, `at`, `sizeBytes`) and, unless `metadataOnly`, the
-  text of the current or the named kept revision: `content`, `offset`,
-  `totalBytes`, `truncated` and, when truncated, `nextOffset`. A page is at
-  most 48 KiB (`maxBytes` lowers it) and ends on a character boundary.
-  `contentAvailable: false` with a `contentNote` means the bytes are on another
-  device, are no longer stored, or are not text. It writes nothing.
 - `artifact_render_check` returns at most 4 KiB of JSON. Its `warnings` array
   contains up to 20 diagnostics, each at most 200 characters, with render
   errors listed first and prefixed with `Error:`. The byte limit can reduce
