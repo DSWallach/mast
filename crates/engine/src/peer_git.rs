@@ -889,7 +889,7 @@ fn place_branch(
     }
     // Its worktree is in the trash: move it back, files and all, then carry on as for any worktree.
     if let Some(retired) = checked_out.clone().filter(|p| in_trash(p)) {
-        let all = make_room(repo, slug, all, policy, now, busy)?;
+        let all = make_room(repo, slug, all.clone(), policy, now, busy)?;
         let target = worktree_target(repo, slug, branch)?;
         if all.iter().any(|(p, _)| p == &target) || target.exists() {
             return Err(format!("{} is already in use by another branch", target.display()));
@@ -1363,6 +1363,7 @@ mod tests {
         let start = SystemTime::now();
         let hours = |h: u64| start + Duration::from_secs(h * HOUR);
         let feat = send(&sender, &root, &repo, "feat", &policy, start, &NEVER, &NO_PROC).unwrap();
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
         std::fs::write(repo.join(".git/info/exclude"), "build.out\n").unwrap();
         std::fs::write(Path::new(&feat.worktree_path).join("build.out"), "ignored output\n").unwrap();
         // The branch lands on main with a merge commit, now.
@@ -1403,12 +1404,15 @@ mod tests {
         std::fs::write(Path::new(&dirty.worktree_path).join("notes.txt"), "draft\n").unwrap();
         let busy_path = PathBuf::from(&busy.worktree_path);
         let in_use = |p: &Path| p == busy_path;
-        send(&sender, &root, &repo, "x", &policy, later, &in_use, &NO_PROC).unwrap();
         send(&sender, &root, &repo, "resent", &policy, later, &in_use, &NO_PROC).unwrap();
+        assert!(Path::new(&resent.worktree_path).exists(), "the branch being sent is not retired under it");
         assert!(Path::new(&dirty.worktree_path).join("notes.txt").exists(), "untracked work keeps it");
         assert!(busy_path.exists(), "a live chat or build keeps it");
-        assert!(Path::new(&resent.worktree_path).exists(), "the branch being sent is not retired under it");
         assert!(trash_entries(&repo).is_empty());
+        // The next apply of another branch retires it like any other.
+        send(&sender, &root, &repo, "x", &policy, later, &in_use, &NO_PROC).unwrap();
+        assert!(!Path::new(&resent.worktree_path).exists());
+        assert_eq!(trash_entries(&repo).len(), 1);
     }
 
     #[test]
@@ -1466,6 +1470,7 @@ mod tests {
     #[test]
     fn resending_a_retired_branch_brings_its_worktree_back_with_every_file() {
         let (_dir, repo, sender, root) = peer_fixture(&["feat", "other"]);
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
         std::fs::write(repo.join(".git/info/exclude"), "secret.env\n").unwrap();
         // status.showUntrackedFiles=no must not change what is kept or moved.
         run(&repo, &["config", "status.showUntrackedFiles", "no"]);
