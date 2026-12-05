@@ -4524,6 +4524,15 @@ mod shared_watcher_tests {
             assert_eq!(lock(&shared).paths.len(), (count - 1) * 2 + if count == 1 { 0 } else { 2 });
             drop(subscriptions);
             assert!(lock(&shared).paths.is_empty());
+            drop(shared);
+            #[cfg(target_os = "linux")]
+            {
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while native_counts().1 > before.1 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(native_counts().1, before.1, "watcher instance did not close");
+            }
         }
     }
 
