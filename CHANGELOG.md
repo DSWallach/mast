@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.3.33]
+## [0.3.34]
 
 - Mast Manager: the last "personal assistant" names are gone from code, agent text and docs. These are breaking changes with no compatibility shims:
   - The `GetPersonalAssistant`, `SetPersonalAssistant` and `ClearPersonalAssistant` RPCs are removed; use `GetMastManager`, `SetMastManager` and `ClearMastManager`. The `mast_manage` catalog lists `GetMastManager` only.
@@ -9,6 +9,10 @@
   - The relay envelope now reads "(the user's Mast Manager chat; …)". Devices advertise the new capability `mast-manager-envelope-v1`; when the Mast Manager messages a chat, or starts a chat, on a paired device without it, Mast refuses and says "Update Mast on {device} …". Stored transcripts with the old marker still show the right sender.
   - The designation store is now `mast-manager.json` in the data dir. On first start the old `personal-assistant.json` (and its `.corrupt` copy) is moved to the new name, so the current Mast Manager stays set. Downgrading does not move it back.
   - The archive audit reason, hand-off prompts ("Continue the Mast Manager role") and tool descriptions say "Mast Manager".
+
+## [0.3.33]
+
+- Work Outline subscriptions reuse the last unchanged snapshot for the same Space. Cold reads avoid copying unrelated instruction and configuration rows. Chat launch reads the Space’s MCP setting directly.
 
 ## [0.3.32]
 

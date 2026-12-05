@@ -2030,6 +2030,29 @@ impl WorkspaceHost {
         self.inner.changed_tx.subscribe()
     }
 
+    pub(crate) fn keep_user_mast_servers(&self, space_id: &str) -> bool {
+        self.read(|doc| doc.keep_user_mast_servers(space_id))
+    }
+
+    /// On a watch cache miss, sample the key and copy inputs under the same
+    /// registry lock. Use the full generation here: a new subscriber must see
+    /// cross-Space repairs and hidden-run changes as well as local edits.
+    pub(super) fn outline_inputs_since(
+        &self,
+        space_id: &str,
+        previous: Option<(u64, bool)>,
+    ) -> Option<((u64, bool), (u64, u64, bool), mast_doc::WorkOutlineInputs)> {
+        let synced = self.registry_synced();
+        self.read(|doc| {
+            let key = (doc.generation(), synced);
+            (Some(key) != previous).then(|| (
+                key,
+                Self::outline_marker(doc, space_id, synced),
+                doc.work_outline_inputs(space_id, synced),
+            ))
+        })
+    }
+
     /// Clone the Work Outline inputs of one Space under the registry lock;
     /// the caller materializes after the lock is released (the lock also
     /// guards sync-frame application).
