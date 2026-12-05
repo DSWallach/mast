@@ -191,7 +191,7 @@ struct CheckoutEntry {
     /// asynchronously — watcher setup (budget walk + FSEvents registration) can
     /// block for seconds, so [`add_entry`] does it off the runtime and attaches
     /// the result here once ready.
-    watchers: Mutex<Vec<crate::watch_budget::Watcher>>,
+    watchers: Mutex<Vec<WatchSubscription>>,
     /// Fingerprint of the last cheap repair probe (see [`repair_probe`]).
     probe: Mutex<Option<u64>>,
     /// Set by the repair tick: the next sync may be skipped when the probe
@@ -1575,55 +1575,217 @@ fn add_entry(inner: &Arc<DiffSyncInner>, identity: CheckoutIdentity, chats: Vec<
 /// dir — HEAD/index churn and file edits both land here. Failures are fine:
 /// the initial + repair sync still keep the snapshot correct. Blocking — call
 /// from the blocking pool.
-fn build_watchers(
-    identity: &CheckoutIdentity,
-    kick_tx: &Kicker,
-) -> (Vec<crate::watch_budget::Watcher>, bool) {
-    let mut watchers = Vec::new();
-    let targets = watch_targets(identity);
-    let target_count = targets.len();
-    // Fully watched: the working tree root itself has a live watcher.
-    let mut root_watched = false;
-    for target in targets {
-        let is_root = target == identity.root;
-        let tx = kick_tx.clone();
-        let git_dir = identity.git_dir.clone();
-        let start = tracing::enabled!(target: "diff_sync::attach", tracing::Level::DEBUG)
-            .then(std::time::Instant::now);
-        let watcher =
-            crate::watch_budget::Watcher::new(move |event: Result<notify::Event, notify::Error>| {
-                if event.as_ref().is_ok_and(|event| {
-                    is_checkout_change(event) && kick_relevant(&event.paths, &git_dir)
-                }) {
-                    tx.send();
-                }
-            });
-        if let Some(start) = start {
-            tracing::debug!(target: "diff_sync::attach", checkout = %identity.root.display(), path = %target.display(), stage = "watcher_new", elapsed_us = start.elapsed().as_micros() as u64, success = watcher.is_some());
-        }
-        match watcher {
-            Some(mut watcher) => {
-                let start = tracing::enabled!(target: "diff_sync::attach", tracing::Level::DEBUG)
-                    .then(std::time::Instant::now);
-                let result = watcher.watch(&target, notify::RecursiveMode::Recursive);
-                if let Some(start) = start {
-                    tracing::debug!(target: "diff_sync::attach", checkout = %identity.root.display(), path = %target.display(), stage = "watch", elapsed_us = start.elapsed().as_micros() as u64, success = result.is_ok());
-                }
-                match result {
-                    Ok(()) => {
-                        root_watched |= is_root;
-                        watchers.push(watcher)
-                    }
-                    Err(err) => {
-                        tracing::debug!(path = %target.display(), error = %err, "diff-sync: watch failed")
-                    }
+// One native watcher owns all watches for a common Git directory. Its callback
+// holds only the routing table, so it never needs the registry lock.
+struct WatchRoute {
+    root: PathBuf,
+    git_dir: PathBuf,
+    kick: Kicker,
+}
+struct SharedWatch {
+    watcher: crate::watch_budget::Watcher,
+    routes: Arc<Mutex<HashMap<u64, WatchRoute>>>,
+    paths: HashMap<PathBuf, WatchedPath>,
+    next_id: u64,
+}
+/// Holders of one watched path; `recursive` of them asked for a recursive watch.
+#[derive(Clone, Copy, Debug, Default)]
+struct WatchedPath {
+    count: usize,
+    recursive: usize,
+}
+impl WatchedPath {
+    fn mode(self) -> notify::RecursiveMode {
+        if self.recursive > 0 { notify::RecursiveMode::Recursive } else { notify::RecursiveMode::NonRecursive }
+    }
+}
+impl SharedWatch {
+    /// Adds one holder of `path`, upgrading a non-recursive watch when a
+    /// recursive one is asked for. Returns the mode actually held, or `None`
+    /// when the path could not be watched.
+    fn acquire(&mut self, path: &Path, mode: notify::RecursiveMode) -> Option<notify::RecursiveMode> {
+        let recursive = mode == notify::RecursiveMode::Recursive;
+        match self.paths.get(path).copied() {
+            Some(held) if recursive && held.recursive == 0 => {
+                if self.rewatch(path, notify::RecursiveMode::Recursive) {
+                    self.paths.insert(path.to_path_buf(), WatchedPath { count: held.count + 1, recursive: 1 });
+                    Some(notify::RecursiveMode::Recursive)
+                } else {
+                    self.rewatch(path, notify::RecursiveMode::NonRecursive);
+                    None
                 }
             }
-            None => tracing::debug!("diff-sync: watcher unavailable; using repair polling"),
+            Some(held) => {
+                self.paths.insert(path.to_path_buf(), WatchedPath {
+                    count: held.count + 1,
+                    recursive: held.recursive + usize::from(recursive),
+                });
+                Some(mode)
+            }
+            None => {
+                self.watcher.watch(path, mode).ok()?;
+                self.paths.insert(path.to_path_buf(), WatchedPath { count: 1, recursive: usize::from(recursive) });
+                Some(mode)
+            }
         }
     }
-    tracing::debug!(target: "diff_sync::attach", checkout = %identity.root.display(), stage = "coverage", successful = watchers.len(), failed = target_count - watchers.len(), root_watched);
-    (watchers, root_watched)
+
+    /// Drops one holder of `path`. The last holder unwatches it; the last
+    /// recursive holder downgrades it to a non-recursive watch.
+    fn release(&mut self, path: &Path, mode: notify::RecursiveMode) {
+        let Some(held) = self.paths.get_mut(path) else { return };
+        held.count -= 1;
+        let was_recursive = mode == notify::RecursiveMode::Recursive;
+        if was_recursive {
+            held.recursive -= 1;
+        }
+        let held = *held;
+        if held.count == 0 {
+            self.paths.remove(path);
+            let _ = self.watcher.unwatch(path);
+            self.restore_nested(path);
+        } else if was_recursive && held.recursive == 0 && !self.rewatch(path, notify::RecursiveMode::NonRecursive) {
+            warn_watch_fallback();
+        }
+    }
+
+    /// Replaces the native watch on `path` with one in `mode`.
+    fn rewatch(&mut self, path: &Path, mode: notify::RecursiveMode) -> bool {
+        let _ = self.watcher.unwatch(path);
+        let watched = self.watcher.watch(path, mode).is_ok();
+        self.restore_nested(path);
+        watched
+    }
+
+    /// notify's inotify backend drops every watch under a recursive path it
+    /// unwatches, including ones registered separately on the same instance
+    /// (a linked worktree's git dir under the main checkout, `refs` under the
+    /// common dir). Re-add the paths other holders still need, parents first.
+    fn restore_nested(&mut self, parent: &Path) {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let mut nested: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|(path, _)| path.as_path() != parent && path.starts_with(parent))
+            .map(|(path, held)| (path.clone(), held.mode()))
+            .collect();
+        nested.sort_by_key(|(path, _)| path.components().count());
+        for (path, mode) in nested {
+            if self.watcher.watch(&path, mode).is_err() {
+                warn_watch_fallback();
+            }
+        }
+    }
+}
+struct WatchSubscription {
+    shared: Arc<Mutex<SharedWatch>>,
+    id: u64,
+    paths: Vec<(PathBuf, notify::RecursiveMode)>,
+}
+impl Drop for WatchSubscription {
+    fn drop(&mut self) {
+        let mut shared = lock(&self.shared);
+        lock(&shared.routes).remove(&self.id);
+        for (path, mode) in &self.paths {
+            shared.release(path, *mode);
+        }
+    }
+}
+fn shared_watch(common: &Path) -> Option<Arc<Mutex<SharedWatch>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<SharedWatch>>>>> = OnceLock::new();
+    let mut registry = lock(REGISTRY.get_or_init(|| Mutex::new(HashMap::new())));
+    registry.retain(|_, value| value.strong_count() > 0);
+    if let Some(existing) = registry.get(common).and_then(Weak::upgrade) {
+        return Some(existing);
+    }
+    let routes: Arc<Mutex<HashMap<u64, WatchRoute>>> = Arc::new(Mutex::new(HashMap::new()));
+    let callback_routes = Arc::clone(&routes);
+    let common_path = common.to_path_buf();
+    let watcher =
+        crate::watch_budget::Watcher::new(move |event: Result<notify::Event, notify::Error>| {
+            if let Ok(event) = event {
+                dispatch_watch_event(&callback_routes, &common_path, &event);
+            } else {
+                warn_watch_fallback();
+            }
+        })?;
+    let shared = Arc::new(Mutex::new(SharedWatch {
+        watcher,
+        routes,
+        paths: HashMap::new(),
+        next_id: 0,
+    }));
+    registry.insert(common.to_path_buf(), Arc::downgrade(&shared));
+    Some(shared)
+}
+fn warn_watch_fallback() {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("diff-sync: native watch unavailable; using repair polling");
+    }
+}
+
+fn dispatch_watch_event(routes: &Mutex<HashMap<u64, WatchRoute>>, common: &Path, event: &notify::Event) {
+    if !is_checkout_change(event) { return; }
+    for route in lock(routes).values() {
+        if event.paths.is_empty() || event.paths.iter().any(|path| {
+            path.starts_with(common.join("refs")) || path == &common.join("packed-refs")
+                || ((path.starts_with(&route.root) || path.starts_with(&route.git_dir))
+                    && kick_relevant(std::slice::from_ref(path), &route.git_dir))
+        }) { route.kick.send(); }
+    }
+}
+fn build_watchers(identity: &CheckoutIdentity, kick_tx: &Kicker) -> (Vec<WatchSubscription>, bool) {
+    build_watchers_with_limit(identity, kick_tx, crate::watch_budget::inotify_near_limit())
+}
+
+fn build_watchers_with_limit(identity: &CheckoutIdentity, kick_tx: &Kicker, near_limit: bool) -> (Vec<WatchSubscription>, bool) {
+    if near_limit {
+        warn_watch_fallback();
+        return (Vec::new(), false);
+    }
+    let common = common_dir_of(&identity.git_dir);
+    let Some(shared) = shared_watch(&common) else {
+        warn_watch_fallback();
+        return (Vec::new(), false);
+    };
+    let targets = watch_targets(identity);
+    let mut paths = Vec::new();
+    let mut root_watched = false;
+    let mut all_watched = true;
+    {
+        let mut state = lock(&shared);
+        let id = state.next_id;
+        state.next_id += 1;
+        lock(&state.routes).insert(
+            id,
+            WatchRoute {
+                root: identity.root.clone(),
+                git_dir: identity.git_dir.clone(),
+                kick: kick_tx.clone(),
+            },
+        );
+        // Watching refs separately avoids recursively watching all worktrees and objects.
+        let mut requested: Vec<_> = targets.into_iter().map(|path| (path, notify::RecursiveMode::Recursive)).collect();
+        let refs = common.join("refs");
+        if refs.is_dir() { requested.push((refs, notify::RecursiveMode::Recursive)); }
+        if !requested.iter().any(|(path, _)| path == &common) {
+            requested.push((common.clone(), notify::RecursiveMode::NonRecursive));
+        }
+        for (target, mode) in requested {
+            if let Some(held) = state.acquire(&target, mode) {
+                root_watched |= target == identity.root;
+                paths.push((target, held));
+            } else {
+                all_watched = false;
+                warn_watch_fallback();
+            }
+        }
+        drop(state);
+        (vec![WatchSubscription { shared, id, paths }], root_watched && all_watched)
+    }
 }
 
 /// Whether a watch event can change this checkout's diff. A superproject's
@@ -4344,4 +4506,221 @@ mod repository_ref_budget_tests {
         core.diff_sync.shutdown().await;
     }
 
+}
+
+#[cfg(test)]
+mod shared_watcher_tests {
+    use super::*;
+
+    #[test]
+    fn events_route_to_private_checkout_and_shared_refs() {
+        let (one_tx, mut one_rx) = mpsc::unbounded_channel();
+        let (two_tx, mut two_rx) = mpsc::unbounded_channel();
+        let routes = Mutex::new(HashMap::from([
+            (1, WatchRoute { root: "/checkout/one".into(), git_dir: "/repo/worktrees/one".into(), kick: Kicker { tx: one_tx, sent: Arc::new(AtomicU64::new(0)) } }),
+            (2, WatchRoute { root: "/checkout/two".into(), git_dir: "/repo/worktrees/two".into(), kick: Kicker { tx: two_tx, sent: Arc::new(AtomicU64::new(0)) } }),
+        ]));
+        let event = notify::Event::new(notify::EventKind::Any).add_path("/repo/worktrees/two/HEAD".into());
+        dispatch_watch_event(&routes, Path::new("/repo"), &event);
+        assert!(one_rx.try_recv().is_err());
+        assert!(two_rx.try_recv().is_ok());
+        let event = notify::Event::new(notify::EventKind::Any).add_path("/repo/refs/heads/main".into());
+        dispatch_watch_event(&routes, Path::new("/repo"), &event);
+        assert!(one_rx.try_recv().is_ok());
+        assert!(two_rx.try_recv().is_ok());
+        lock(&routes).remove(&2);
+        dispatch_watch_event(&routes, Path::new("/repo"), &event);
+        assert!(one_rx.try_recv().is_ok());
+        assert!(two_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn exhausted_limit_uses_polling() {
+        let identity = CheckoutIdentity { id: "test".into(), root: "/missing".into(), git_dir: "/missing/git".into() };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let kicker = Kicker { tx, sent: Arc::new(AtomicU64::new(0)) };
+        let (subscriptions, fully_watched) = build_watchers_with_limit(&identity, &kicker, true);
+        assert!(subscriptions.is_empty());
+        assert!(!fully_watched);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn native_counts() -> (usize, usize, usize) {
+        let threads = std::fs::read_dir("/proc/self/task").unwrap().flatten()
+            .filter(|entry| std::fs::read_to_string(entry.path().join("comm"))
+                .is_ok_and(|name| name.starts_with("notify-rs"))).count();
+        let mut instances = 0;
+        let mut watches = 0;
+        for fd in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+            if std::fs::read_link(fd.path()).is_ok_and(|path| path == Path::new("anon_inode:inotify")) {
+                instances += 1;
+                if let Ok(info) = std::fs::read_to_string(Path::new("/proc/self/fdinfo").join(fd.file_name())) {
+                    watches += info.lines().filter(|line| line.starts_with("inotify wd:")).count();
+                }
+            }
+        }
+        (threads, instances, watches)
+    }
+
+    #[test]
+    fn subscriptions_scale_and_release_paths() {
+        for count in [1, 10, 200] {
+            #[cfg(target_os = "linux")]
+            let before = native_counts();
+            let temp = tempfile::tempdir().unwrap();
+            let common = temp.path().join("common");
+            std::fs::create_dir_all(common.join("refs")).unwrap();
+            let mut subscriptions = Vec::new();
+            for index in 0..count {
+                let root = temp.path().join(format!("root-{index}"));
+                let git_dir = common.join("worktrees").join(index.to_string());
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::create_dir_all(&git_dir).unwrap();
+                std::fs::write(git_dir.join("commondir"), "../..").unwrap();
+                let identity = CheckoutIdentity { id: index.to_string(), root, git_dir };
+                let (tx, _rx) = mpsc::unbounded_channel();
+                let kicker = Kicker { tx, sent: Arc::new(AtomicU64::new(0)) };
+                let (mut added, covered) = build_watchers(&identity, &kicker);
+                assert!(covered);
+                subscriptions.push(added.pop().unwrap());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let after = native_counts();
+                let delta = (after.0.saturating_sub(before.0), after.1.saturating_sub(before.1), after.2.saturating_sub(before.2));
+                eprintln!("worktrees={count} notify_threads={} inotify_instances={} watches={}", delta.0, delta.1, delta.2);
+                assert_eq!(delta.0, 1);
+                assert_eq!(delta.1, 1);
+            }
+            let shared = subscriptions[0].shared.clone();
+            assert!(subscriptions.iter().all(|s| Arc::ptr_eq(&shared, &s.shared)));
+            assert_eq!(lock(&shared).paths.len(), count * 2 + 2);
+            assert_eq!(lock(&shared).routes.lock().unwrap().len(), count);
+            subscriptions.pop();
+            assert_eq!(lock(&shared).paths.len(), (count - 1) * 2 + if count == 1 { 0 } else { 2 });
+            drop(subscriptions);
+            assert!(lock(&shared).paths.is_empty());
+            drop(shared);
+            #[cfg(target_os = "linux")]
+            {
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                // The fd closes before the notify thread exits; wait for both so
+                // the next case's baseline doesn't count this watcher's thread.
+                let settled = |counts: (usize, usize, usize)| counts.0 <= before.0 && counts.1 <= before.1;
+                while !settled(native_counts()) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let counts = native_counts();
+                assert_eq!(counts.1, before.1, "watcher instance did not close");
+                assert_eq!(counts.0, before.0, "notify thread did not exit");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn route_into(shared: &Arc<Mutex<SharedWatch>>, root: &Path, git_dir: &Path) -> mpsc::UnboundedReceiver<()> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut state = lock(shared);
+        let id = state.next_id;
+        state.next_id += 1;
+        lock(&state.routes).insert(id, WatchRoute {
+            root: root.to_path_buf(),
+            git_dir: git_dir.to_path_buf(),
+            kick: Kicker { tx, sent: Arc::new(AtomicU64::new(0)) },
+        });
+        rx
+    }
+
+    /// Waits for a kick after `write` runs, draining earlier ones first.
+    #[cfg(target_os = "linux")]
+    fn kicked_by(rx: &mut mpsc::UnboundedReceiver<()>, write: impl FnOnce()) -> bool {
+        std::thread::sleep(Duration::from_millis(100));
+        while rx.try_recv().is_ok() {}
+        write();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if rx.try_recv().is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Unwatching the main checkout's recursive root must not silence the
+    /// linked worktree git dirs and refs nested under it on the same instance.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn releasing_a_recursive_parent_keeps_nested_watches() {
+        use notify::RecursiveMode::{NonRecursive, Recursive};
+        let temp = tempfile::tempdir().unwrap();
+        let main = std::fs::canonicalize(temp.path()).unwrap().join("main");
+        let common = main.join(".git");
+        let sibling_dirs = [common.join("worktrees/1"), common.join("worktrees/2")];
+        for dir in &sibling_dirs {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::create_dir_all(common.join("refs/heads")).unwrap();
+        let shared = shared_watch(&common).unwrap();
+        {
+            let mut state = lock(&shared);
+            assert_eq!(state.acquire(&main, Recursive), Some(Recursive));
+            for dir in &sibling_dirs {
+                assert_eq!(state.acquire(dir, Recursive), Some(Recursive));
+            }
+            assert_eq!(state.acquire(&common.join("refs"), Recursive), Some(Recursive));
+            assert_eq!(state.acquire(&common, NonRecursive), Some(NonRecursive));
+        }
+        let mut sibling = route_into(&shared, &temp.path().join("linked-2"), &sibling_dirs[1]);
+        // The main checkout goes away, then so does one linked worktree.
+        lock(&shared).release(&main, Recursive);
+        lock(&shared).release(&sibling_dirs[0], Recursive);
+        assert!(kicked_by(&mut sibling, || std::fs::write(sibling_dirs[1].join("HEAD"), "ref: refs/heads/x\n").unwrap()),
+            "the remaining linked worktree no longer hears its HEAD");
+        assert!(kicked_by(&mut sibling, || std::fs::write(common.join("refs/heads/x"), "0\n").unwrap()),
+            "refs under the released root are no longer watched");
+    }
+
+    /// A recursive request on a path held non-recursively upgrades the native
+    /// watch, and dropping the last recursive holder downgrades it again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recursive_request_upgrades_a_non_recursive_watch() {
+        use notify::RecursiveMode::{NonRecursive, Recursive};
+        let temp = tempfile::tempdir().unwrap();
+        let common = std::fs::canonicalize(temp.path()).unwrap().join("common");
+        let module = common.join("modules/sub");
+        std::fs::create_dir_all(&module).unwrap();
+        let shared = shared_watch(&common).unwrap();
+        let mut rx = route_into(&shared, &temp.path().join("root"), &common);
+        assert_eq!(lock(&shared).acquire(&common, NonRecursive), Some(NonRecursive));
+        assert!(!kicked_by(&mut rx, || std::fs::write(module.join("HEAD"), "a\n").unwrap()),
+            "a non-recursive watch should not see modules/*/HEAD");
+        assert_eq!(lock(&shared).acquire(&common, Recursive), Some(Recursive));
+        let held = lock(&shared).paths[&common];
+        assert_eq!((held.count, held.recursive), (2, 1));
+        assert!(kicked_by(&mut rx, || std::fs::write(module.join("HEAD"), "b\n").unwrap()),
+            "the upgraded watch misses the submodule HEAD");
+        lock(&shared).release(&common, Recursive);
+        let held = lock(&shared).paths[&common];
+        assert_eq!((held.count, held.recursive), (1, 0));
+        assert!(!kicked_by(&mut rx, || std::fs::write(module.join("HEAD"), "c\n").unwrap()),
+            "the downgraded watch still sees nested paths");
+        assert!(kicked_by(&mut rx, || std::fs::write(common.join("HEAD"), "d\n").unwrap()),
+            "the downgraded watch lost its own directory");
+    }
+
+    #[test]
+    fn subscriptions_share_and_release_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path();
+        let first = shared_watch(common).unwrap();
+        for _ in 0..200 {
+            let other = shared_watch(common).unwrap();
+            assert!(Arc::ptr_eq(&first, &other));
+        }
+        let weak = Arc::downgrade(&first);
+        drop(first);
+        assert!(weak.upgrade().is_none());
+    }
 }

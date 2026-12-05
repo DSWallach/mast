@@ -5832,6 +5832,13 @@ impl DocHost {
                 return;
             }
         };
+        // An archived side chat's queue is dropped by the side-chat reaper,
+        // never delivered. Archiving interrupts the turn first, and that
+        // turn's end kicks a drain which, without this, could start the
+        // follow-up as a fresh turn before the reaper takes the row (C46).
+        if self.is_archived_side_chat(&handle.chat_id) {
+            return;
+        }
         loop {
             let head = match handle.doc.read_queue() {
                 Ok(rows) => {
@@ -6173,6 +6180,11 @@ impl DocHost {
         self.sessions().is_some_and(|sessions| {
             sessions.agent_tokens().manager_status().test_hook("queued_delivery_crash_after_take", chat_id)
         })
+    }
+
+    fn is_archived_side_chat(&self, chat_id: &str) -> bool {
+        self.inner.workspace.get().and_then(|workspace| workspace.chat(chat_id).ok().flatten())
+            .is_some_and(|chat| chat.archived && chat.is_side_chat())
     }
 
     async fn dispatch_queued_unsettled(

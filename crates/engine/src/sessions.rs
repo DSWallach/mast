@@ -706,6 +706,10 @@ impl SessionsEngine {
             chat.parent_chat_id.is_some(),
             spec,
         );
+        // The user's own `mast mcp` servers duplicate this chat's injected
+        // server; they are left out unless the Space keeps them.
+        injection.keep_user_mast_servers = !space_id.is_empty()
+            && workspace.keep_user_mast_servers(&space_id);
         Some((lease, injection))
     }
 
@@ -7649,6 +7653,7 @@ mod worker_scrub_tests {
             claude_worker_setting_sources: None,
             tool_policy: None,
             autonomous_leaf: false,
+            keep_user_mast_servers: true,
             server_name: "mast-agent".into(),
             command: "/bin/true".into(),
             args: Vec::new(),

@@ -48,6 +48,14 @@ provenance-budget = { max-threads = 1 }
 # workload, so it is both the first victim of load and a load source for the tail of a run
 # (a manager hand-off test timed out beside it). Run it alone, like provenance_budget.
 latency-sensitive = { max-threads = 1 }
+# Race- and budget-sensitive tests that fail under a loaded full-workspace run and pass alone
+# (friction clusters C45 C46 C47 C51). Each runs with no other test beside it.
+run-alone = { max-threads = 1 }
+# The quota_probes entry-point tests use short submission timeouts (C51): one at a time.
+quota-entry-point = { max-threads = 1 }
+# work_outline_launch hand-off and successor tests wait on a one-second hand-off watcher and
+# time out when the whole suite starves it (C22). At most two run together.
+handoff-launch = { max-threads = 2 }
 
 [[profile.default.overrides]]
 filter = '(binary(engine) & test(/^managed_accounts::/)) | (binary(engine) & test(/^m5_repos_diffs_terminals::/)) | (binary(engine) & test(/^pr_ticket_cache_login_shell::/))'
@@ -102,6 +110,47 @@ threads-required = 'num-test-threads'
 filter = 'binary(engine) & test(/^work_outline_rpc::mutations_stay_fast_on_a_large_local_registry$/)'
 test-group = 'latency-sensitive'
 threads-required = 'num-test-threads'
+
+# Friction wave 5 (C22 C45 C46 C47 C51): see the run-alone, quota-entry-point and
+# handoff-launch groups above.
+[[profile.default.overrides]]
+filter = '(binary(engine) & (test(/^side_chat::archiving_a_side_chat_interrupts_its_turn_and_drops_its_queue$/) | test(/^orchestrator_wakes::queued_wake_is_discarded/) | test(/^agent_tools::a_chat_may_have_only_a_few_commands_running_but_can_still_attach_to_them$/))) | (package(mast-engine) & kind(lib) & (test(/^workspace_files::symbols::tests::checkout_index_budget_and_no_changes$/) | test(/^quota_probes::entry_point_tests::(active_worker_keeps_queued_continuation|a_cancelled_command_drops_its_hold|archiving_a_chat_drops_its_holds|claude_already_held_row)/)))'
+test-group = 'run-alone'
+threads-required = 'num-test-threads'
+
+[[profile.default.overrides]]
+filter = 'package(mast-engine) & kind(lib) & test(/^quota_probes::entry_point_tests::/) & not test(/^quota_probes::entry_point_tests::(active_worker_keeps_queued_continuation|a_cancelled_command_drops_its_hold|archiving_a_chat_drops_its_holds|claude_already_held_row)/)'
+test-group = 'quota-entry-point'
+
+[[profile.default.overrides]]
+filter = 'binary(engine) & test(/^work_outline_launch::.*(hand_off|handoff|successor|takeover)/)'
+test-group = 'handoff-launch'
+
+[[profile.release.overrides]]
+filter = '(binary(engine) & (test(/^side_chat::archiving_a_side_chat_interrupts_its_turn_and_drops_its_queue$/) | test(/^orchestrator_wakes::queued_wake_is_discarded/) | test(/^agent_tools::a_chat_may_have_only_a_few_commands_running_but_can_still_attach_to_them$/))) | (package(mast-engine) & kind(lib) & (test(/^workspace_files::symbols::tests::checkout_index_budget_and_no_changes$/) | test(/^quota_probes::entry_point_tests::(active_worker_keeps_queued_continuation|a_cancelled_command_drops_its_hold|archiving_a_chat_drops_its_holds|claude_already_held_row)/)))'
+test-group = 'run-alone'
+threads-required = 'num-test-threads'
+
+[[profile.release.overrides]]
+filter = 'package(mast-engine) & kind(lib) & test(/^quota_probes::entry_point_tests::/) & not test(/^quota_probes::entry_point_tests::(active_worker_keeps_queued_continuation|a_cancelled_command_drops_its_hold|archiving_a_chat_drops_its_holds|claude_already_held_row)/)'
+test-group = 'quota-entry-point'
+
+[[profile.release.overrides]]
+filter = 'binary(engine) & test(/^work_outline_launch::.*(hand_off|handoff|successor|takeover)/)'
+test-group = 'handoff-launch'
+
+[[profile.quarantine.overrides]]
+filter = '(binary(engine) & (test(/^side_chat::archiving_a_side_chat_interrupts_its_turn_and_drops_its_queue$/) | test(/^orchestrator_wakes::queued_wake_is_discarded/) | test(/^agent_tools::a_chat_may_have_only_a_few_commands_running_but_can_still_attach_to_them$/))) | (package(mast-engine) & kind(lib) & (test(/^workspace_files::symbols::tests::checkout_index_budget_and_no_changes$/) | test(/^quota_probes::entry_point_tests::(active_worker_keeps_queued_continuation|a_cancelled_command_drops_its_hold|archiving_a_chat_drops_its_holds|claude_already_held_row)/)))'
+test-group = 'run-alone'
+threads-required = 'num-test-threads'
+
+[[profile.quarantine.overrides]]
+filter = 'package(mast-engine) & kind(lib) & test(/^quota_probes::entry_point_tests::/) & not test(/^quota_probes::entry_point_tests::(active_worker_keeps_queued_continuation|a_cancelled_command_drops_its_hold|archiving_a_chat_drops_its_holds|claude_already_held_row)/)'
+test-group = 'quota-entry-point'
+
+[[profile.quarantine.overrides]]
+filter = 'binary(engine) & test(/^work_outline_launch::.*(hand_off|handoff|successor|takeover)/)'
+test-group = 'handoff-launch'
 
 [profile.default]
 test-threads = 8

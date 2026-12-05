@@ -80,6 +80,7 @@ fn decode_model(row: Option<&RegistryRow>, field: &str) -> Option<String> {
 pub(crate) fn decode_space_settings(row: Option<&RegistryRow>) -> WorkOutlineSpaceSettings {
     WorkOutlineSpaceSettings {
         worker_worktrees: row.and_then(|r| r.fields.get("workerWorktrees")).and_then(Value::as_bool).unwrap_or(false),
+        user_mast_mcp_in_chats: row.and_then(|r| r.fields.get("userMastMcpInChats")).and_then(Value::as_bool).unwrap_or(false),
         merged_pr_completion: row.and_then(|r| r.fields.get("mergedPrCompletion")).and_then(|v| serde_json::from_value(v.clone()).ok()),
         merged_pr_completion_since: row.and_then(|r| r.fields.get("mergedPrCompletionSince")).and_then(Value::as_i64),
         archive_workers_after_days: row.and_then(|r| r.fields.get("archiveWorkersAfterDays")).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).filter(|v| *v > 0),
@@ -148,6 +149,13 @@ pub(crate) fn merge_modified_fields(current: &[String], add: &[&str]) -> Option<
 }
 
 impl RegistryDoc {
+    /// Chat launch needs only this Space setting, even for a large outline.
+    pub fn keep_user_mast_servers(&self, space_id: &str) -> bool {
+        self.row_state(crate::registry::KIND_SPACES, space_id) == RowState::Live
+            && decode_space_settings(self.overlay_row(KIND_WORK_OUTLINE_SPACE_SETTINGS, space_id).as_ref())
+                .user_mast_mcp_in_chats
+    }
+
     pub fn set_worker_automation(
         &mut self,
         p: &mast_proto::work_outline::SetWorkerAutomationParams,
@@ -173,6 +181,13 @@ impl RegistryDoc {
         }
         if p.field.is_none_or(|field| field == WorkerAutomationField::ArchiveWorkers) {
             fields.insert("archiveWorkersAfterDays".into(), json!(p.archive_workers_after_days));
+        }
+        if p.field.is_none_or(|field| field == WorkerAutomationField::UserMastMcp) {
+            if let Some(keep) = p.user_mast_mcp_in_chats {
+                fields.insert("userMastMcpInChats".into(), json!(keep));
+            } else if p.field.is_some() {
+                return Err(invalid("userMastMcpInChats is required for the userMastMcp field"));
+            }
         }
         let planned = match self.row_state(KIND_WORK_OUTLINE_SPACE_SETTINGS, &p.space_id) {
             RowState::Live => Planned::update(KIND_WORK_OUTLINE_SPACE_SETTINGS, &p.space_id, fields),

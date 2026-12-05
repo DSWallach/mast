@@ -512,6 +512,36 @@ async fn new_and_recovered_chats_get_run_scoped_tools() {
     rig.harness.release.notify_one();
 }
 
+/// A chat Mast starts leaves the user's own `mast mcp` servers out by
+/// default; the Space setting keeps them for the next run.
+#[tokio::test(flavor = "multi_thread")]
+async fn user_mast_mcp_servers_follow_the_space_setting() {
+    let rig = rig().await;
+    rig.core.doc_host.queue_command(CHAT, run_command("first", &rig.space_path)).unwrap();
+    wait_for(|| rig.harness.spawns.lock().unwrap().len() == 1, "first run").await;
+    let Spawn::WithTools { tools, .. } = rig.harness.spawns.lock().unwrap()[0].clone() else {
+        panic!("a Chat in a Space gets agent tools");
+    };
+    assert!(!tools.keep_user_mast_servers, "default off");
+    rig.harness.release.notify_one();
+    wait_for(|| rig.core.sessions.agent_tokens().live_count() == 0, "first run ends").await;
+
+    rig.client
+        .call(methods::WORK_OUTLINE_MUTATE, json!({
+            "op": "setWorkerAutomation", "spaceId": SPACE, "field": "userMastMcp",
+            "userMastMcpInChats": true, "operationId": "keep-user-mast-mcp",
+        }))
+        .await
+        .unwrap();
+    rig.core.doc_host.queue_command(CHAT, run_command("second", &rig.space_path)).unwrap();
+    wait_for(|| rig.harness.spawns.lock().unwrap().len() == 2, "second run").await;
+    let Spawn::WithTools { tools, .. } = rig.harness.spawns.lock().unwrap()[1].clone() else {
+        panic!("a Chat in a Space gets agent tools");
+    };
+    assert!(tools.keep_user_mast_servers, "the Space opted back in");
+    rig.harness.release.notify_one();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_tool_calls_are_recorded_on_the_completed_turn() {
     let rig = rig().await;
@@ -8167,6 +8197,85 @@ async fn friction_dismissal_requires_orchestrator_and_records_reason() {
     assert_eq!(list["reports"][0]["dismissalReason"], "Fixed in branch example");
 }
 
+/// Bug 7e06ebc6: on a registry shaped like the live one (thousands of
+/// friction reports and chats), `dismiss_friction` answers well under a
+/// second, refuses another Space's id, an unknown id and a repeat at once,
+/// writes one single-op batch, and `list_friction` shows the dismissal.
+#[tokio::test(flavor = "multi_thread")]
+async fn dismiss_friction_is_cheap_on_a_large_registry() {
+    const REPORTS: usize = 3000;
+    const CHATS: usize = 3000;
+    let rig = rig().await;
+    rig.client.call(methods::MUTATE, json!({"op":"createSpace", "spaceId":OTHER_SPACE, "deviceId":rig.core.device_id, "path":"/tmp/other-space"})).await.unwrap();
+    let lease = rig.core.sessions.agent_tokens().mint(CHAT, "dismiss-large", SPACE, &rig.core.device_id);
+    let token = lease.token();
+    let first = tool(&rig, token, "report_friction", json!({"kind":"bug", "summary":"large registry 0", "whatHappened":"seed"})).await.unwrap();
+    let template: mast_proto::FrictionReport = serde_json::from_value(first["report"].clone()).unwrap();
+    let workspace = &rig.core.workspace;
+    let seed = |space: &str, i: usize| {
+        let mut report = template.clone();
+        report.id.clear();
+        report.fingerprint.clear();
+        report.provenance.space_id = space.into();
+        report.summary = format!("large registry {space} {i}");
+        report.what_happened = "w".repeat(600);
+        report.suggestion = Some("s".repeat(300));
+        workspace.record_friction(report).unwrap()
+    };
+    let mut target = None;
+    for i in 1..REPORTS {
+        let row = seed(SPACE, i);
+        if i == REPORTS / 2 { target = Some(row.id); }
+    }
+    let target = target.unwrap();
+    let mut foreign = None;
+    for i in 0..200 {
+        foreign = Some(seed(OTHER_SPACE, i));
+    }
+    let foreign = foreign.unwrap();
+    for i in 0..CHATS {
+        workspace.create_chat(&format!("large-chat-{i}"), Some(SPACE), None, None, None).unwrap();
+    }
+    workspace.create_chat_with_parent("large-child", Some(SPACE), None, None, None, Some(CHAT.into())).unwrap();
+    let timed = |args: Value| {
+        let rig = &rig;
+        async move {
+            let started = std::time::Instant::now();
+            let result = tool(rig, token, "dismiss_friction", args).await;
+            (result, started.elapsed())
+        }
+    };
+
+    let (foreign_result, foreign_took) = timed(json!({"id":foreign.id, "reason":"Fixed"})).await;
+    let (unknown_result, unknown_took) = timed(json!({"id":"0123456789abcdef", "reason":"Fixed"})).await;
+    let batches = workspace.registry_batches_written();
+    let (dismissed, dismiss_took) = timed(json!({"id":&target[..8], "reason":"Fixed in v0.3.x"})).await;
+    let dismiss_batches = workspace.registry_batches_written() - batches;
+    let batches = workspace.registry_batches_written();
+    let (repeat, repeat_took) = timed(json!({"id":target, "reason":"Again"})).await;
+    let repeat_batches = workspace.registry_batches_written() - batches;
+    eprintln!(
+        "DISMISS-COST reports={REPORTS} chats={CHATS} dismiss={dismiss_took:?} batches={dismiss_batches} repeat={repeat_took:?} repeat_batches={repeat_batches} unknown={unknown_took:?} foreign={foreign_took:?}"
+    );
+
+    assert!(foreign_result.unwrap_err().contains("another Space"));
+    assert!(unknown_result.unwrap_err().contains("not found"));
+    let dismissed = dismissed.unwrap();
+    assert_eq!(dismissed["report"]["id"], target);
+    assert_eq!(dismissed["report"]["status"], "dismissed");
+    assert_eq!(dismiss_batches, 1, "one dismissal is one single-op batch");
+    let repeat = repeat.unwrap_err();
+    assert!(repeat.contains("already dismissed") && repeat.contains("Fixed in v0.3.x"), "{repeat}");
+    assert_eq!(repeat_batches, 0, "a repeat dismissal writes nothing");
+    let list = tool(&rig, token, "list_friction", json!({"status":"dismissed"})).await.unwrap();
+    let rows = list["reports"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], target);
+    assert_eq!(rows[0]["dismissalReason"], "Fixed in v0.3.x");
+    // Timings are printed above for profiling only: a wall-clock budget flakes under a loaded
+    // full-workspace run, so the batch counts are the regression guard.
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn project_orchestrator_can_dismiss_friction() {
     let rig = rig().await;
@@ -8224,6 +8333,19 @@ async fn assistant_management_errors_list_valid_methods_and_variants() {
         unknown_op.contains("applyContainerTemplate"),
         "{unknown_op}"
     );
+    assert!(unknown_op.contains("Guide entry WorkOutlineMutate (work outline)"), "{unknown_op}");
+    // A missing field points at the method's guide entry and the call shape.
+    let missing = tool(&rig, lease.token(), name, json!({"method":"WatchWorkOutline", "params":{}}))
+        .await
+        .unwrap_err();
+    assert!(missing.contains("missing field `spaceId`"), "{missing}");
+    assert!(missing.contains("params: {\"spaceId\":\"SPACE\"}"), "{missing}");
+    assert!(missing.contains("operationId is a fresh UUID"), "{missing}");
+    // A top-level field outside method/params/view names the call shape.
+    let outer = tool(&rig, lease.token(), name, json!({"method":"WatchWorkOutline", "spaceId":"s"}))
+        .await
+        .unwrap_err();
+    assert!(outer.contains("unknown field `spaceId`") && outer.contains("Call as {"), "{outer}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

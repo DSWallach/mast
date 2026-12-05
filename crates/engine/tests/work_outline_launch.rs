@@ -399,8 +399,11 @@ fn service(rig: &Rig) -> WorkItemLaunchService {
 async fn wait_for(mut predicate: impl FnMut() -> bool, what: &str) {
     // Only a failure bound: every caller waits on a condition, never a duration. It is
     // wide because a loaded run starves background tasks (the hand-off watcher retries on
-    // a one-second tick) for well over the 15 s that once sufficed.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    // a one-second tick) for well over the 15 s that once sufficed, and 60 s still timed
+    // out on a loaded desktop (friction C22). MAST_TEST_WAIT_SCALE (a whole number,
+    // default 1) multiplies the 120 s for slower machines.
+    let scale = std::env::var("MAST_TEST_WAIT_SCALE").ok().and_then(|v| v.parse::<u64>().ok()).filter(|n| *n > 0).unwrap_or(1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120 * scale);
     while !predicate() {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -408,6 +411,12 @@ async fn wait_for(mut predicate: impl FnMut() -> bool, what: &str) {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// A turn is in flight before the harness has received the prompt. Wait for
+/// the mock itself before injecting usage or releasing a held turn.
+async fn wait_for_prompt(rig: &Rig, text: &str, what: &str) {
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains(text)), what).await;
 }
 
 /// Turns whose prompt starts with `prefix` (auto-titling runs use other
@@ -2256,7 +2265,7 @@ async fn assistant_handoff_resumes_after_restart_with_one_successor() {
     })));
     rig.mock.hold_matching(Some("Restart threshold"));
     continue_chat(&rig, &source, "assistant-restart-turn", "Restart threshold").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn").await;
+    wait_for_prompt(&rig, "Restart threshold", "threshold turn").await;
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
     rig.mock.hold_matching(None);
     rig.mock.release();
@@ -2434,7 +2443,7 @@ async fn manager_asked_for_status(rig: &Rig, op: &str) -> (String, Evaluations) 
     settle(rig, &source).await;
     rig.mock.hold_matching(Some("Threshold work"));
     continue_chat(rig, &source, &format!("{op}-trigger"), "Threshold work").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn").await;
+    wait_for_prompt(rig, "Threshold work", "threshold turn").await;
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(80), Some(100)).unwrap();
     let evaluations = Evaluations::watch(&rig.core, &source);
     rig.mock.hold_matching(None);
@@ -2662,7 +2671,7 @@ async fn manager_hand_off_waits_for_a_message_steered_into_its_live_turn() {
     let (source, _) = manager_asked_for_status(&rig, "warm-steer-live").await;
     rig.mock.hold_matching(Some("Live work"));
     continue_chat(&rig, &source, "warm-live", "Live work").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "live turn").await;
+    wait_for_prompt(&rig, "Live work", "live turn").await;
     // A newer status is there, so the next completed turn hands off.
     publish_manager_status(&rig.core, &rig.client, &source, "warm-live-status").await;
     rig.client.call(methods::QUEUE_MESSAGE, json!({
@@ -8792,6 +8801,89 @@ async fn start_worker(rig: &Rig, item: &str, op: &str, parent: &str) -> Result<S
     Ok(launch(rig, &p).await?.chat_id)
 }
 
+/// Item orchestration is an explicit grant, the Coordinator item role: a
+/// worker on an item that merely has child items keeps the Worker catalog and
+/// can neither run those items' chats nor grant itself the role, while the
+/// Coordinator a Manager starts on the item lists its subtree and starts chats
+/// for its descendants, never for an item outside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn item_orchestration_needs_the_coordinator_role_a_manager_grants() {
+    use mast_proto::agent_tools::{AUTHENTICATE_METHOD, TOOL_CALL_METHOD};
+
+    let (rig, manager) = lead_rig().await;
+    // A worker's item: an implementer spec that wants a report.
+    let item = lead_item(&rig, "Bugs", None, json!({ "requiredReport": true, "ownedPaths": ["crates/bugs/**"] })).await;
+    let bug = lead_item(&rig, "A bug", Some(&item), json!({ "ownedPaths": ["crates/bugs/a/**"] })).await;
+    let elsewhere = lead_item(&rig, "Elsewhere", None, json!({ "ownedPaths": ["crates/else/**"] })).await;
+    let tokens = rig.core.sessions.agent_tokens();
+    let call = |token: String, tool: &'static str, arguments: Value| {
+        let client = &rig.client;
+        async move { client.call(TOOL_CALL_METHOD, json!({ "token": token, "tool": tool, "arguments": arguments })).await }
+    };
+    let role_of = |token: String| {
+        let client = &rig.client;
+        async move { client.call(AUTHENTICATE_METHOD, json!({ "token": token })).await.unwrap()["catalogRole"].clone() }
+    };
+    let launch_args = |key: &str, item: &str, standing: Option<&str>| {
+        let mut args = json!({
+            "idempotencyKey": key, "workItemId": item, "prompt": "go",
+            "config": { "harness": "mock", "model": null, "reasoning": null,
+                        "modelOptions": {}, "sandbox": "workspace-write", "autoApprove": false },
+        });
+        if let Some(role) = standing {
+            args["standingRole"] = json!(role);
+        }
+        args
+    };
+
+    // Ungranted: a worker on the item with a child item.
+    let worker = start_worker(&rig, &item, "bugs-worker", &manager).await.unwrap();
+    rig.core.workspace.set_chat_launch_role_if_absent(&worker, mast_proto::LaunchRole::Worker).unwrap();
+    let worker_token = tokens.mint(&worker, "bugs-worker-run", SPACE, &rig.core.device_id);
+    assert_eq!(role_of(worker_token.token().to_owned()).await, "worker");
+    let refused = call(worker_token.token().to_owned(), "work_outline_read_subtree", json!({})).await.unwrap_err();
+    assert!(refused.to_string().contains("not available to this role"), "{refused}");
+    let refused = call(worker_token.token().to_owned(), "chat_launch_child_for_item", launch_args("w-bug", &bug, None))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("not available to this role"), "{refused}");
+    // Nor can it grant the role, to itself or a new chat.
+    let refused = call(worker_token.token().to_owned(), "chat_launch_child_for_item", launch_args("w-coord", &item, Some("coordinator")))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("not available to this role"), "{refused}");
+    assert!(rig.core.workspace.standing_role_chat(Coordinator, &item).is_none());
+
+    // Granted: the Manager starts the item's Coordinator.
+    let manager_token = tokens.mint(&manager, "manager-run", SPACE, &rig.core.device_id);
+    let started = call(manager_token.token().to_owned(), "chat_launch_child_for_item", launch_args("m-coord", &item, Some("coordinator")))
+        .await
+        .unwrap();
+    let coordinator = started["chatId"].as_str().unwrap().to_owned();
+    wait_for(|| rig.core.workspace.standing_role_chat(Coordinator, &item).as_deref() == Some(coordinator.as_str()), "Coordinator role").await;
+    let token = tokens.mint(&coordinator, "coordinator-run", SPACE, &rig.core.device_id);
+    assert_eq!(role_of(token.token().to_owned()).await, "coordinator");
+    let subtree = call(token.token().to_owned(), "work_outline_read_subtree", json!({})).await.unwrap();
+    assert!(subtree.to_string().contains(&bug), "{subtree}");
+    call(token.token().to_owned(), "list_friction", json!({})).await.unwrap();
+    let launched = call(token.token().to_owned(), "chat_launch_child_for_item", launch_args("c-bug", &bug, None)).await.unwrap();
+    let bug_worker = launched["chatId"].as_str().unwrap();
+    assert_eq!(rig.core.workspace.chat(bug_worker).unwrap().unwrap().parent_chat_id.as_deref(), Some(coordinator.as_str()));
+    // Reach stays inside its own item subtree.
+    let chats_before = rig.core.workspace.read_chats().unwrap().len();
+    let refused = call(token.token().to_owned(), "chat_launch_child_for_item", launch_args("c-else", &elsewhere, None))
+        .await
+        .unwrap_err();
+    // Refused by the item scope or, first, by the subtree's path lease.
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("their own work item, its descendants") || refused.contains("outside the Lead's subtree lease"),
+        "{refused}"
+    );
+    assert_eq!(rig.core.workspace.read_chats().unwrap().len(), chats_before, "no chat starts outside it");
+    rig.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lead_launch_is_read_only_under_the_manager_and_refused_elsewhere() {
     let (rig, manager) = lead_rig().await;
@@ -12735,6 +12827,31 @@ async fn a_reopened_item_tells_its_new_holder_again() {
     assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
     wake_pass(&rig).await;
     assert_eq!(final_status_wakes(&rig.core, &successor), before + 1, "once");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_spaces_outline_leaves_the_completion_marker_alone() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    settle(&rig, &lead).await;
+    complete_item(&rig, &slice, "complete-slice").await;
+    wake_pass(&rig).await;
+    assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
+
+    // Each Space's outline is ingested on its own. One without the item must
+    // not clear the marker (a cleared marker was set again by the item's own
+    // Space: a registry write per pass); the own Space then has nothing to do.
+    let other = mast_doc::materialize_work_outline("other-space", &rig.core.workspace.work_outline_inputs("other-space"));
+    for _ in 0..3 {
+        rig.core.orchestrator_wakes.ingest_snapshot(&other).await;
+        assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice), "another Space's pass keeps the marker");
+    }
+    let own = mast_doc::materialize_work_outline(SPACE, &rig.core.workspace.work_outline_inputs(SPACE));
+    rig.core.orchestrator_wakes.ingest_snapshot(&own).await;
+    assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
+    assert_eq!(final_status_wakes(&rig.core, &lead), 1, "told once");
     rig.core.shutdown().await;
 }
 

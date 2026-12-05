@@ -42,6 +42,9 @@ use mast_proto::work_outline_user_actions::{
 use serde_json::{Value, json};
 
 use super::instructions::{NewInstruction, check_instruction_text, checked_source};
+
+/// The refusal for an approval that left out `approvedText`.
+pub const APPROVED_TEXT_REQUIRED: &str = "approvedText is required: pass the instruction text to approve (the proposal's text, or your edit of it), e.g. {\"op\":\"approveWorkItemInstructionProposal\",\"proposalId\":\"<id>\",\"approvedText\":\"<text>\",\"operationId\":\"<uuid>\"}";
 use super::materialize::{actor_field, decode_instruction, i64_field, space_of, str_field};
 use super::*;
 
@@ -453,6 +456,31 @@ pub(crate) fn materialize_user_actions(
 }
 
 impl RegistryDoc {
+    /// The request portion of a Work Outline snapshot, without materializing
+    /// unrelated outline rows. Keep ordering, deduplication and the resolved
+    /// history limit identical to `materialize_user_actions`.
+    pub fn artifact_question_requests(&self, space_id: &str) -> Vec<UserActionRequestView> {
+        if self.row_state(KIND_SPACES, space_id) != RowState::Live {
+            return Vec::new();
+        }
+        let available: BTreeSet<String> = self.read_chats().unwrap_or_default().into_iter()
+            .filter(|chat| !chat.archived).map(|chat| chat.id).collect();
+        let mut decoded: Vec<_> = self.overlay_rows(KIND_USER_ACTION_REQUESTS).iter()
+            .filter_map(|row| decode_request(row).ok())
+            .filter(|request| request.view.space_id == space_id).collect();
+        finish_requests(&mut decoded, |chat| available.contains(chat));
+        let (mut open, mut resolved): (Vec<_>, Vec<_>) = decoded.into_iter()
+            .map(|request| request.view).partition(UserActionRequestView::is_open);
+        resolved.sort_by(|a, b| {
+            let at = |r: &UserActionRequestView| r.resolution.as_ref().map_or(0, |res| res.at);
+            at(b).cmp(&at(a)).then_with(|| a.id.cmp(&b.id))
+        });
+        resolved.truncate(user_action_limits::MAX_RECENT_RESOLVED_REQUESTS);
+        open.extend(resolved);
+        open.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        open
+    }
+
     // ── reads ───────────────────────────────────────────────────────────────
 
     /// Request and proposal rows of one Space (materializer inputs).
@@ -461,10 +489,11 @@ impl RegistryDoc {
         space_id: &str,
     ) -> (Vec<RegistryRow>, Vec<RegistryRow>) {
         let of_space = |kind: &str| {
-            self.overlay_rows(kind)
-                .into_iter()
-                .filter(|row| row.fields.get("spaceId").and_then(Value::as_str) == Some(space_id))
-                .collect::<Vec<_>>()
+            let mut rows = Vec::new();
+            self.visit_filtered_rows(kind, |row| {
+                row.fields.get("spaceId").and_then(Value::as_str) == Some(space_id)
+            }, |row| rows.push(row.clone()));
+            rows
         };
         (
             of_space(KIND_USER_ACTION_REQUESTS),
@@ -656,6 +685,14 @@ impl RegistryDoc {
                 .collect::<Vec<_>>();
             if blocking.is_empty() {
                 return Ok(Vec::new());
+            }
+            if actor.kind == WorkOutlineActorKind::Agent {
+                let mut ids: Vec<String> =
+                    blocking.iter().filter(|r| r.is_unresolved()).map(|r| r.id.clone()).collect();
+                if ids.is_empty() {
+                    ids = blocking.iter().map(|r| r.id.clone()).collect();
+                }
+                return Err(WorkOutlineError::open_user_action_requests_for_agent(&ids));
             }
             let count = blocking.iter().filter(|r| r.is_unresolved()).count().max(1);
             return Err(WorkOutlineError::open_user_action_requests(count));
@@ -1330,6 +1367,14 @@ impl RegistryDoc {
             .instruction_proposal(&p.proposal_id)
             .ok_or_else(|| not_found("Proposal not found"))?;
         self.require_space(&proposal.space_id)?;
+        // `approvedText` defaults to empty on the wire: name the missing
+        // field rather than reporting an instruction without text.
+        if proposal.action != ProposalAction::Remove
+            && proposal.status != InstructionProposalStatus::Approved
+            && p.approved_text.trim().is_empty()
+        {
+            return Err(invalid(APPROVED_TEXT_REQUIRED));
+        }
         if proposal.target.scope == ProposalTargetScope::ChildTemplate {
             return self.approve_template_instruction_proposal(p, &proposal, actor, now_ms);
         }
@@ -1633,6 +1678,15 @@ impl RegistryDoc {
     }
 
     // ── agent policy (contract section 8) ──────────────────────────────────
+
+    /// Whether an assignment row names a work item for `chat_id`, in any
+    /// Space (one row read). `false` ⇒ no Work Outline lists the Chat among
+    /// an item's Chats, so a caller can skip materializing one.
+    pub fn chat_has_item_assignment(&self, chat_id: &str) -> bool {
+        self.overlay_row(KIND_WORK_ITEM_CHAT_ASSIGNMENTS, chat_id)
+            .and_then(|row| row.fields.get("workItemId").and_then(Value::as_str).map(|id| !id.is_empty()))
+            .unwrap_or(false)
+    }
 
     /// The live work item Chat `chat_id` is associated with in `space_id`.
     pub fn chat_assigned_work_item(&self, chat_id: &str, space_id: &str) -> Option<String> {

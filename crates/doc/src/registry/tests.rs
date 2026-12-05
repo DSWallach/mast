@@ -2677,7 +2677,7 @@ fn outline_fingerprint_ignores_chat_and_session_writes_the_outline_cannot_see() 
     let mark = |doc: &RegistryDoc| {
         (
             doc.work_outline_structure_generation(),
-            doc.work_outline_chat_session_fingerprint("space-1"),
+            doc.work_outline_chat_session_fingerprint(),
         )
     };
     let start = mark(&doc);
@@ -2690,11 +2690,23 @@ fn outline_fingerprint_ignores_chat_and_session_writes_the_outline_cannot_see() 
     // Archiving a chat is visible.
     doc.set_chat_archived("chat-1", true).unwrap();
     assert_ne!(mark(&doc), start);
-    // A chat in another Space does not move this Space's marker.
+    // A chat in another Space moves it too: an assignment here may name it.
     let after = mark(&doc);
     let mut other = chat("chat-2", "dev-a");
     other.space_id = Some("space-2".into());
     doc.upsert_chat(&other).unwrap();
+    assert_ne!(mark(&doc), after);
+    // Becoming a standing role's predecessor hides a chat: visible.
+    let after = mark(&doc);
+    let mut replaced = other.clone();
+    replaced.standing_role_successor = Some("chat-1".into());
+    doc.upsert_chat(&replaced).unwrap();
+    assert_ne!(mark(&doc), after);
+    // A message preview is not.
+    let after = mark(&doc);
+    let mut previewed = replaced.clone();
+    previewed.last_message_preview = Some("hello".into());
+    doc.upsert_chat(&previewed).unwrap();
     assert_eq!(mark(&doc), after);
 }
 
@@ -2926,4 +2938,55 @@ fn set_chat_parent_moves_detaches_and_refuses_cycles() {
     other.space_id = Some("other".into());
     doc.upsert_chat(&other).unwrap();
     assert!(doc.set_chat_parent("o", Some("a"), "u", 5).unwrap_err().contains("Spaces"));
+}
+
+// ── snapshot encoding and persist marks ─────────────────────────────────────
+
+/// The by-reference encoder writes the same bytes the owned `PersistedState`
+/// did, so snapshots from either build load in the other.
+#[test]
+fn to_bytes_matches_the_owned_persisted_state_layout() {
+    let mut doc = RegistryDoc::new("dev-a");
+    doc.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+    doc.upsert_session(&session("chat-1", "dev-a", SessionStatus::Working)).unwrap();
+    assert!(doc.apply_rows(1, Vec::new()));
+    let bytes = doc.to_bytes().unwrap();
+    let owned = PersistedState {
+        v: 1,
+        resync_epoch: CURRENT_RESYNC_EPOCH,
+        device_id: doc.device_id.clone(),
+        server_seq: doc.server_seq,
+        gc_floor: doc.gc_floor,
+        clock: doc.clock.clone(),
+        rows: doc.authoritative.values().flat_map(|m| m.values().cloned()).collect(),
+        pending: doc.pending.clone(),
+    };
+    assert_eq!(bytes, serde_json::to_vec(&owned).unwrap());
+    let reloaded = RegistryDoc::from_bytes(&bytes, "dev-a").unwrap();
+    assert_eq!(reloaded.to_bytes().unwrap(), bytes);
+}
+
+/// Reads leave the persist mark alone; every kind of persisted change moves it.
+#[test]
+fn persist_mark_moves_only_when_persisted_state_changes() {
+    let mut doc = RegistryDoc::new("dev-a");
+    let start = doc.persist_mark();
+    let _ = doc.read_sessions().unwrap();
+    let _ = doc.take_pushable();
+    doc.mark_disconnected();
+    assert_eq!(doc.persist_mark(), start, "reads and in-flight flags are not persisted");
+
+    doc.upsert_session(&session("chat-1", "dev-a", SessionStatus::Working)).unwrap();
+    let written = doc.persist_mark();
+    assert_ne!(written, start, "a row write");
+
+    let _ = doc.mint_hlc();
+    let minted = doc.persist_mark();
+    assert_ne!(minted, written, "a minted clock is persisted");
+
+    assert!(doc.settle_pending_locally());
+    assert_ne!(doc.persist_mark(), minted, "settling empties the queue");
+    let settled = doc.persist_mark();
+    assert!(!doc.settle_pending_locally());
+    assert_eq!(doc.persist_mark(), settled, "a settle with nothing queued");
 }

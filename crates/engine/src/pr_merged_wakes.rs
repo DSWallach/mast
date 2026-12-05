@@ -548,7 +548,7 @@ mod tests {
                 }));
             }
             mutate(mast_proto::WorkOutlineMutation::SetWorkerAutomation(mast_proto::work_outline::SetWorkerAutomationParams {
-                space_id: space.into(), field: None, worker_worktrees: false, merged_pr_completion: mode, archive_workers_after_days: None, operation_id: format!("configure-{space}"),
+                space_id: space.into(), field: None, worker_worktrees: false, merged_pr_completion: mode, archive_workers_after_days: None, user_mast_mcp_in_chats: None, operation_id: format!("configure-{space}"),
             }));
             completion_items.push((space, mode, item));
         }
@@ -573,7 +573,7 @@ mod tests {
         }));
         mutate(mast_proto::WorkOutlineMutation::SetWorkerAutomation(mast_proto::work_outline::SetWorkerAutomationParams {
             space_id: "branch-space".into(), field: None, worker_worktrees: false,
-            merged_pr_completion: Some(mast_proto::work_outline::MergedPrCompletion::Ask), archive_workers_after_days: None, operation_id: "branch-setting".into(),
+            merged_pr_completion: Some(mast_proto::work_outline::MergedPrCompletion::Ask), archive_workers_after_days: None, user_mast_mcp_in_chats: None, operation_id: "branch-setting".into(),
         }));
         let legacy_path = directory.path().join("legacy");
         std::fs::create_dir_all(legacy_path.join(".git/objects")).unwrap();

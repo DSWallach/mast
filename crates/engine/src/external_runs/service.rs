@@ -401,9 +401,13 @@ impl ExternalRuns {
         }
         *last_markers = markers;
         let this = self.clone();
+        let started = std::time::Instant::now();
         let Ok(gathered) = tokio::task::spawn_blocking(move || this.gather(now)).await else {
             return;
         };
+        if crate::artifact_questions::BENCH_DIAGNOSTICS.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("artifact-sync-bench listener=external_runs elapsed_ms={}", started.elapsed().as_millis());
+        }
         *lock(&self.inner.meta) = gathered.meta;
         *lock(&self.inner.last_input) = gathered.input.clone();
         let has_live = gathered.input.has_live();
@@ -454,8 +458,10 @@ impl ExternalRuns {
             let mut last_markers = Vec::new();
             let mut force_capacity = false;
             loop {
+                let span = crate::perf_probe::span("external_runs.step");
                 this.step(&mut last_signature, &mut last_markers, force_capacity)
                     .await;
+                drop(span);
                 force_capacity = false;
                 let sleep = async {
                     match this.wait_for(now_ms()) {

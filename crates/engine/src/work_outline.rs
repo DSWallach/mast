@@ -49,7 +49,7 @@
 //!   whose content changed, stamp a per-stream monotone `revision`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -883,10 +883,16 @@ impl WorkOutlineService {
             .capture_chat_execution_binding(chat_id, resolved, operation_id, &actor)
     }
 
-    /// The current snapshot of one Space (revision 0).
+    /// The current snapshot of one Space (revision 0): a copy of the shared
+    /// one, recomputed only when its inputs changed.
     pub fn snapshot(&self, space_id: &str) -> WorkOutlineSnapshot {
-        let inputs = self.workspace.work_outline_inputs(space_id);
-        mast_doc::materialize_work_outline(space_id, &inputs)
+        let _span = crate::perf_probe::span("work_outline.snapshot");
+        WorkOutlineSnapshot::clone(&self.workspace.work_outline_snapshot_shared(space_id))
+    }
+
+    /// The shared snapshot of one Space, without the copy.
+    pub fn snapshot_shared(&self, space_id: &str) -> Arc<WorkOutlineSnapshot> {
+        self.workspace.work_outline_snapshot_shared(space_id)
     }
 
     /// `WatchWorkOutline`: the current snapshot first, then one frame per
@@ -896,7 +902,7 @@ impl WorkOutlineService {
             workspace: WorkspaceHost,
             changes: tokio::sync::watch::Receiver<u64>,
             space_id: String,
-            last: Option<WorkOutlineSnapshot>,
+            last: Option<Arc<WorkOutlineSnapshot>>,
             /// Inputs marker of the last recompute.
             marker: Option<(u64, u64, bool)>,
             revision: u64,
@@ -926,15 +932,15 @@ impl WorkOutlineService {
                 let space_id = state.space_id.clone();
                 #[cfg(feature = "startup-bench")]
                 let queued = std::time::Instant::now();
-                let (marker, mut snapshot) = tokio::task::spawn_blocking(move || {
+                let (marker, snapshot) = tokio::task::spawn_blocking(move || {
                     #[cfg(feature = "startup-bench")]
                     eprintln!("BENCH phase | outline_blocking_queue | ms={:.3}", queued.elapsed().as_secs_f64() * 1000.0);
                     #[cfg(feature = "startup-bench")]
                     let outline_started = std::time::Instant::now();
                     #[cfg(feature = "startup-bench")]
                     eprintln!("BENCH event | outline_build_start | us={}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros());
-                    let (marker, inputs) = workspace.work_outline_inputs_marked(&space_id);
-                    let snapshot = mast_doc::materialize_work_outline(&space_id, &inputs);
+                    let _span = crate::perf_probe::span("work_outline.watch.materialize");
+                    let (marker, snapshot) = workspace.work_outline_snapshot_marked(&space_id);
                     #[cfg(feature = "startup-bench")]
                     eprintln!("BENCH phase | outline_snapshot | ms={:.3}", outline_started.elapsed().as_secs_f64() * 1000.0);
                     (marker, snapshot)
@@ -950,10 +956,11 @@ impl WorkOutlineService {
                     continue;
                 }
                 state.revision += 1;
-                snapshot.revision = state.revision;
                 #[cfg(feature = "startup-bench")]
                 let serialization_started = std::time::Instant::now();
-                let value = serde_json::to_value(&snapshot).ok()?;
+                // The shared snapshot is revision 0; this stream numbers its own.
+                let mut value = serde_json::to_value(&*snapshot).ok()?;
+                value["revision"] = serde_json::json!(state.revision);
                 #[cfg(feature = "startup-bench")]
                 eprintln!("BENCH phase | outline_to_value | ms={:.3} bytes={}", serialization_started.elapsed().as_secs_f64() * 1000.0, serde_json::to_vec(&value).map_or(0, |bytes| bytes.len()));
                 #[cfg(feature = "startup-bench")]

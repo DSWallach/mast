@@ -73,7 +73,8 @@ mod sidebar_pins;
 mod sidebar_sections;
 mod standing_roles;
 pub use standing_roles::{
-    KIND_STANDING_ROLES, MAX_SPACE_MANAGER_OPERATION_ID_LEN, SpaceManagerDisablePending, SpaceManagerToggle,
+    ChatRoleFlags, KIND_STANDING_ROLES, MAX_SPACE_MANAGER_OPERATION_ID_LEN, SpaceManagerDisablePending,
+    SpaceManagerToggle,
 };
 pub mod work_outline;
 pub use work_outline::{
@@ -445,6 +446,41 @@ struct PersistedState {
     pending: Vec<PendingBatch>,
 }
 
+/// Borrowing twin of [`PersistedState`] for [`RegistryDoc::to_bytes`]: same
+/// fields in the same order, so the bytes are identical.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedStateRef<'a> {
+    v: u32,
+    resync_epoch: u32,
+    device_id: &'a str,
+    server_seq: u64,
+    gc_floor: u64,
+    clock: &'a HlcClock,
+    rows: RowsRef<'a>,
+    pending: &'a [PendingBatch],
+}
+
+struct RowsRef<'a>(&'a HashMap<String, HashMap<String, RegistryRow>>);
+
+impl Serialize for RowsRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.values().flat_map(|by_id| by_id.values()))
+    }
+}
+
+/// See [`RegistryDoc::persist_mark`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistMark {
+    generation: u64,
+    server_seq: u64,
+    gc_floor: u64,
+    clock_ms: i64,
+    clock_counter: u32,
+    pending: usize,
+    batches_written: u64,
+}
+
 /// The local registry replica. Pure data — no I/O, no async; the transport
 /// (`mast_sync::RegistryClient`) and the engine host drive it under a lock.
 pub struct RegistryDoc {
@@ -543,6 +579,19 @@ impl RegistryDoc {
             .max(self.all_kinds_generation)
     }
 
+    /// The kinds whose rows changed after `generation` (diagnostics: which
+    /// kinds a write touched).
+    pub fn kinds_changed_since(&self, generation: u64) -> Vec<&str> {
+        let mut kinds: Vec<&str> = self
+            .kind_generations
+            .iter()
+            .filter(|(_, at)| **at > generation)
+            .map(|(kind, _)| kind.as_str())
+            .collect();
+        kinds.sort_unstable();
+        kinds
+    }
+
     /// Record that rows of `kind` changed at the current generation (call
     /// after bumping it).
     fn touch_kind(&mut self, kind: &str) {
@@ -568,21 +617,36 @@ impl RegistryDoc {
 
     // (see PersistedState::resync_epoch)
 
-    pub fn to_bytes(&self) -> Result<Vec<u8>, DocError> {
-        let rows = self
-            .authoritative
-            .values()
-            .flat_map(|m| m.values().cloned())
-            .collect();
-        let state = PersistedState {
-            v: 1,
-            resync_epoch: CURRENT_RESYNC_EPOCH,
-            device_id: self.device_id.clone(),
+    /// Cheap fingerprint of everything [`Self::to_bytes`] writes. Every row,
+    /// cursor or queue change bumps [`Self::generation`]. The clock and queue
+    /// length are included too, because minting an HLC moves the clock
+    /// without a row write. Equal marks mean equal snapshots, so a host can
+    /// skip re-encoding and rewriting a snapshot that is already on disk.
+    pub fn persist_mark(&self) -> PersistMark {
+        PersistMark {
+            generation: self.generation,
             server_seq: self.server_seq,
             gc_floor: self.gc_floor,
-            clock: self.clock.clone(),
-            rows,
-            pending: self.pending.clone(),
+            clock_ms: self.clock.last_ms,
+            clock_counter: self.clock.counter,
+            pending: self.pending.len(),
+            batches_written: self.batches_written,
+        }
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, DocError> {
+        // Serialized by reference: the registry is tens of MB, and a deep
+        // clone of every row doubled the allocation and the time the caller
+        // holds the registry lock. The bytes match `PersistedState`.
+        let state = PersistedStateRef {
+            v: 1,
+            resync_epoch: CURRENT_RESYNC_EPOCH,
+            device_id: &self.device_id,
+            server_seq: self.server_seq,
+            gc_floor: self.gc_floor,
+            clock: &self.clock,
+            rows: RowsRef(&self.authoritative),
+            pending: &self.pending,
         };
         Ok(serde_json::to_vec(&state)?)
     }
@@ -1003,6 +1067,13 @@ impl RegistryDoc {
     /// result per id is identical to [`Self::overlay_row`] because ops apply
     /// in the same batch order.
     fn overlay_rows(&self, kind: &str) -> Vec<RegistryRow> {
+        if !self.pending.iter().any(|batch| batch.ops.iter().any(|op| op.kind == kind)) {
+            return self.authoritative.get(kind).into_iter()
+                .flat_map(|by_id| by_id.values())
+                .filter(|row| !row.deleted)
+                .cloned()
+                .collect();
+        }
         let mut order: Vec<String> = Vec::new();
         let mut rows: HashMap<String, Option<RegistryRow>> = HashMap::new();
         if let Some(by_id) = self.authoritative.get(kind) {
@@ -1558,6 +1629,18 @@ impl RegistryDoc {
             .overlay_row(KIND_CHATS, chat_id)
             .and_then(|row| row_to::<crate::workspace::RawChat>(&row))
             .map(Chat::from))
+    }
+
+    /// Whether any chat of `space_id` names `parent` as its parent, read
+    /// from the row fields without decoding a chat.
+    pub fn has_child_chat_in_space(&self, parent: &str, space_id: &str) -> bool {
+        let mut found = false;
+        self.visit_rows(KIND_CHATS, |row| {
+            found = found
+                || (row.fields.get("parentChatId").and_then(Value::as_str) == Some(parent)
+                    && row.fields.get("spaceId").and_then(Value::as_str) == Some(space_id));
+        });
+        found
     }
 
     pub fn read_chats(&self) -> Result<Vec<Chat>, DocError> {

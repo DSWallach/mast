@@ -233,6 +233,41 @@ impl ClaudeHarness {
         Ok((args, Some(file)))
     }
 
+    /// The directory holding the CLI's `.claude.json`: the account home,
+    /// else `CLAUDE_CONFIG_DIR`, else the home directory.
+    fn claude_config_dir(&self) -> Option<PathBuf> {
+        self.account_home
+            .clone()
+            .or_else(|| {
+                std::env::var_os("CLAUDE_CONFIG_DIR")
+                    .filter(|dir| !dir.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(crate::executable::home_dir)
+    }
+
+    /// Leave the user's own `mast mcp` servers out of a run that carries the
+    /// injected Mast server (see [`crate::user_mast_servers`]), through
+    /// `deniedMcpServers` in the run's own `--settings`.
+    fn deny_user_mast_servers(
+        &self,
+        settings: &mut serde_json::Map<String, Value>,
+        cwd: &str,
+        injected: Option<&crate::AgentToolsInjection>,
+    ) {
+        let Some(tools) = injected.filter(|tools| !tools.keep_user_mast_servers) else {
+            return;
+        };
+        let names = crate::user_mast_servers::read_claude_user_mast_servers(
+            self.claude_config_dir().as_deref(),
+            cwd,
+            &tools.server_name,
+        );
+        if let Some(denied) = crate::user_mast_servers::claude_denied_servers(&names) {
+            settings.insert("deniedMcpServers".into(), denied);
+        }
+    }
+
     fn instruction_dir(&self) -> PathBuf {
         self.instruction_dir
             .clone()
@@ -894,13 +929,11 @@ impl ClaudeHarness {
         } else {
             None
         };
-        let mut cmd = self.build_command(
-            &exe,
-            &request,
-            extra_args,
-            worker_settings(profile, worker_sources),
-            precompact.as_ref(),
-        );
+        let mut settings = worker_settings(profile, worker_sources);
+        if strict_profile.is_none() {
+            self.deny_user_mast_servers(&mut settings, &request.cwd, mcp_tools);
+        }
+        let mut cmd = self.build_command(&exe, &request, extra_args, settings, precompact.as_ref());
         apply_tool_mode(&mut cmd, title_only, system_prompt, agent_tools, profile);
         crate::account_home::scrub_worker_env(
             &mut cmd,
@@ -2242,6 +2275,7 @@ mod tests {
             claude_worker_setting_sources: None,
             tool_policy: None,
             autonomous_leaf: false,
+            keep_user_mast_servers: true,
             server_name: "mast-agent".into(),
             command: PathBuf::from("/opt/mast/bin/mast"),
             args: vec!["mcp".into()],
