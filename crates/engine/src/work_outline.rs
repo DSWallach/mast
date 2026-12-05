@@ -224,21 +224,12 @@ pub type KeptSessionResolver = std::sync::Arc<
     dyn Fn(&str) -> Option<Option<mast_proto::InstructionRevisionPin>> + Send + Sync,
 >;
 
-/// Last materialized watch snapshot. Keep just one strong reference beyond
-/// live subscriptions so inactive Spaces cannot accumulate in the engine.
-struct CachedWatchOutline {
-    key: (u64, bool),
-    marker: (u64, u64, bool),
-    snapshot: WorkOutlineSnapshot,
-}
-
 /// The engine's Work Outline surface (one per `EngineRpc`).
 pub struct WorkOutlineService {
     workspace: WorkspaceHost,
     /// Serializes check-then-apply so two concurrent calls with one
     /// operation id cannot both pass the replay check.
     gate: Mutex<RecentOperations>,
-    last_watch: Arc<Mutex<Option<Arc<CachedWatchOutline>>>>,
     kept_session: Mutex<Option<KeptSessionResolver>>,
     workflow_pack: crate::workflow_pack_service::WorkflowPackService,
 }
@@ -502,7 +493,6 @@ impl WorkOutlineService {
             workflow_pack: crate::workflow_pack_service::WorkflowPackService::new(workspace.clone()),
             workspace,
             gate: Mutex::new(RecentOperations::default()),
-            last_watch: Arc::default(),
             kept_session: Mutex::new(None),
         }
     }
@@ -893,10 +883,16 @@ impl WorkOutlineService {
             .capture_chat_execution_binding(chat_id, resolved, operation_id, &actor)
     }
 
-    /// The current snapshot of one Space (revision 0).
+    /// The current snapshot of one Space (revision 0): a copy of the shared
+    /// one, recomputed only when its inputs changed.
     pub fn snapshot(&self, space_id: &str) -> WorkOutlineSnapshot {
-        let inputs = self.workspace.work_outline_inputs(space_id);
-        mast_doc::materialize_work_outline(space_id, &inputs)
+        let _span = crate::perf_probe::span("work_outline.snapshot");
+        WorkOutlineSnapshot::clone(&self.workspace.work_outline_snapshot_shared(space_id))
+    }
+
+    /// The shared snapshot of one Space, without the copy.
+    pub fn snapshot_shared(&self, space_id: &str) -> Arc<WorkOutlineSnapshot> {
+        self.workspace.work_outline_snapshot_shared(space_id)
     }
 
     /// `WatchWorkOutline`: the current snapshot first, then one frame per
@@ -906,8 +902,7 @@ impl WorkOutlineService {
             workspace: WorkspaceHost,
             changes: tokio::sync::watch::Receiver<u64>,
             space_id: String,
-            last: Option<Arc<CachedWatchOutline>>,
-            shared: Arc<Mutex<Option<Arc<CachedWatchOutline>>>>,
+            last: Option<Arc<WorkOutlineSnapshot>>,
             /// Inputs marker of the last recompute.
             marker: Option<(u64, u64, bool)>,
             revision: u64,
@@ -917,7 +912,6 @@ impl WorkOutlineService {
             workspace: self.workspace.clone(),
             space_id,
             last: None,
-            shared: self.last_watch.clone(),
             marker: None,
             revision: 0,
         };
@@ -938,49 +932,40 @@ impl WorkOutlineService {
                 let space_id = state.space_id.clone();
                 #[cfg(feature = "startup-bench")]
                 let queued = std::time::Instant::now();
-                let shared = state.shared.clone();
-                let frame = tokio::task::spawn_blocking(move || {
+                let (marker, snapshot) = tokio::task::spawn_blocking(move || {
                     #[cfg(feature = "startup-bench")]
                     eprintln!("BENCH phase | outline_blocking_queue | ms={:.3}", queued.elapsed().as_secs_f64() * 1000.0);
                     #[cfg(feature = "startup-bench")]
                     let outline_started = std::time::Instant::now();
                     #[cfg(feature = "startup-bench")]
                     eprintln!("BENCH event | outline_build_start | us={}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros());
-                    let previous = shared.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                        .filter(|entry| entry.snapshot.space_id == space_id);
-                    let Some((key, marker, inputs)) = workspace.outline_inputs_since(
-                        &space_id, previous.as_ref().map(|entry| entry.key),
-                    ) else {
-                        return previous.expect("an unchanged key came from a cached frame");
-                    };
-                    let snapshot = mast_doc::materialize_work_outline(&space_id, &inputs);
+                    let _span = crate::perf_probe::span("work_outline.watch.materialize");
+                    let (marker, snapshot) = workspace.work_outline_snapshot_marked(&space_id);
                     #[cfg(feature = "startup-bench")]
                     eprintln!("BENCH phase | outline_snapshot | ms={:.3}", outline_started.elapsed().as_secs_f64() * 1000.0);
-                    let frame = Arc::new(CachedWatchOutline { key, marker, snapshot });
-                    let previous = shared.lock().unwrap_or_else(|e| e.into_inner()).replace(frame.clone());
-                    drop(previous);
-                    frame
+                    (marker, snapshot)
                 })
                 .await
                 .ok()?;
-                state.marker = Some(frame.marker);
+                state.marker = Some(marker);
                 if state
                     .last
                     .as_ref()
-                    .is_some_and(|last| last.snapshot.same_content_as(&frame.snapshot))
+                    .is_some_and(|last| last.same_content_as(&snapshot))
                 {
                     continue;
                 }
                 state.revision += 1;
                 #[cfg(feature = "startup-bench")]
                 let serialization_started = std::time::Instant::now();
-                let mut value = serde_json::to_value(&frame.snapshot).ok()?;
-                value["revision"] = state.revision.into();
+                // The shared snapshot is revision 0; this stream numbers its own.
+                let mut value = serde_json::to_value(&*snapshot).ok()?;
+                value["revision"] = serde_json::json!(state.revision);
                 #[cfg(feature = "startup-bench")]
                 eprintln!("BENCH phase | outline_to_value | ms={:.3} bytes={}", serialization_started.elapsed().as_secs_f64() * 1000.0, serde_json::to_vec(&value).map_or(0, |bytes| bytes.len()));
                 #[cfg(feature = "startup-bench")]
                 eprintln!("BENCH event | outline_value_ready | us={}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros());
-                state.last = Some(frame);
+                state.last = Some(snapshot);
                 return Some((value, state));
             }
         })

@@ -265,6 +265,57 @@ impl RegistryDoc {
             })
     }
 
+    /// [`Self::standing_role_of_chat`], [`Self::chat_is_space_manager`] and
+    /// [`Self::chat_was_space_manager`] for every chat at once: the roles are
+    /// decoded once and the chat rows visited once, instead of once per chat.
+    /// Chat ingest reads this on every chat-list change.
+    pub fn chat_role_flags(&self) -> ChatRoleFlags {
+        let raws = self.read_kind::<RawStandingRole>(KIND_STANDING_ROLES);
+        let mut flags = ChatRoleFlags::default();
+        // The first role in read order wins, as in `standing_role_of_chat`.
+        for raw in &raws {
+            if let Some(holder) = raw.holder() {
+                flags.held.entry(holder.to_owned()).or_insert(raw.role);
+            }
+        }
+        for role in raws.into_iter().map(StandingRole::from) {
+            if role.is_enabled_space_manager() {
+                if let Some(chat) = &role.current_chat_id {
+                    flags.space_managers.insert(chat.clone());
+                }
+                if let Some(pending) = self.pending_hand_off_of(&role.id) {
+                    flags.space_managers.insert(pending.to_chat_id);
+                }
+            }
+            if role.role == StandingRoleKind::SpaceManager {
+                flags.space_managers.extend(role.chain.iter().cloned());
+            }
+        }
+        // Marked former holders; provisional first starts are rare, so only
+        // those rows are decoded to read their scope.
+        let mut provisional = Vec::new();
+        self.visit_rows(KIND_CHATS, |row| {
+            if row.fields.get(FORMER_SPACE_MANAGER).and_then(Value::as_str).is_some_and(|space| !space.is_empty()) {
+                flags.space_managers.insert(row.id.clone());
+            } else if row
+                .fields
+                .get("standingRoleSuccessor")
+                .and_then(Value::as_str)
+                .is_some_and(|marker| marker.starts_with(mast_proto::STANDING_ROLE_PROVISIONAL_PREFIX))
+            {
+                provisional.push(row.id.clone());
+            }
+        });
+        for id in provisional {
+            if self.chat(&id).ok().flatten().is_some_and(|chat| {
+                chat.standing_role_provisional_scope(StandingRoleKind::SpaceManager).is_some()
+            }) {
+                flags.space_managers.insert(id);
+            }
+        }
+        flags
+    }
+
     /// The rows marking each of `chats` as a former holder of `space_id`'s
     /// Space Manager: one per chat whose row exists and is not marked yet.
     /// A registry update on a missing row is dropped, so a chat not here yet
@@ -390,6 +441,17 @@ impl RegistryDoc {
             None => Err("the Space has no Space Manager; turn it on first".into()),
         }
     }
+}
+
+/// Role facts of every chat, from [`RegistryDoc::chat_role_flags`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ChatRoleFlags {
+    /// Chat → kind of the role it holds now (what `standing_role_of_chat`
+    /// returns for it).
+    pub held: std::collections::HashMap<String, StandingRoleKind>,
+    /// Chats that are, will be, or ever were a Space Manager
+    /// (`chat_is_space_manager || chat_was_space_manager`).
+    pub space_managers: std::collections::HashSet<String>,
 }
 
 #[cfg(test)]
