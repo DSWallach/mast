@@ -176,6 +176,9 @@ case "$what" in
   fail23) fails a::two a::three; exit 101 ;;
   crash) R unittests; printf 'running 2 tests\ntest a::one ... ok\n'; crashmsg; exit 101 ;;
   crashsum) fails a::two; crashmsg; exit 101 ;;
+  # An ordinary failure whose captured output mentions a child's signal: not a crash, so retried.
+  childsig) R unittests; printf 'running 2 tests\ntest a::one ... ok\ntest a::two ... FAILED\n\nfailures:\n\n---- a::two stdout ----\nchild exited (signal: 9 (SIGKILL))\nprocess didn'"'"'t exit successfully: `helper` (signal: 9, SIGKILL)\n\nfailures:\n    a::two\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n\n'
+    echo "error: test failed, to rerun pass \`--bin mast\`"; exit 101 ;;
   prebanner) fails a::two; R first_run; echo "error: test failed, to rerun pass \`--test first_run\`"; exit 101 ;;
   budget) fails ui::retries_stay_within_a_budget; exit 101 ;;
   signal) fails a::two; kill -ABRT $$ ;;
@@ -230,6 +233,7 @@ fail23:ok:ok|60|0|2|2|two flaky tests in one binary
 fail23:fail:fail:ok|60|101|1|3|one hard, one flaky: fails, the flaky pass still recorded
 crash|60|101|0|0|crash on the first run: no retry
 crashsum|60|101|0|0|crash reported beside a complete summary: no retry
+childsig:ok|60|0|1|1|a signal in a test's captured output is not a crash: retried
 prebanner|60|101|0|0|binary exits before its banner: no retry
 budget|60|101|0|0|budget failure: no retry
 signal|60|134|0|0|first run killed by a signal: no retry

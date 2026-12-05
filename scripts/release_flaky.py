@@ -157,8 +157,10 @@ def stop(signum, _frame):
     sys.exit(128 + signum)
 
 
-# Cargo's report of a test binary that died: "process didn't exit successfully: `...` (signal: 6, SIGABRT)".
-CRASH_RE = re.compile(r"\(signal: \d+")
+# Cargo's own report of a test binary that died, and only that: its diagnostic is "Caused by:" followed
+# by an indented "process didn't exit successfully: `...` (signal: 6, SIGABRT: ...)". A signal mentioned
+# in a test's captured output (e.g. "child exited (signal: 9 (SIGKILL))") is not a crash.
+CRASH_RE = re.compile(r"^Caused by:\n\s+process didn't exit successfully: .*\(signal: \d+", re.M)
 
 
 def terminal(suite, what, code, text, timed_out):

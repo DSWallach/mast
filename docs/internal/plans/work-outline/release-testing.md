@@ -91,8 +91,9 @@ load only, add it to the quarantine and to HANDOFF).
 One load flake used to throw away a whole ~25 minute gate run. Now the release gate retries in place:
 
 - **nextest** (`retries = 2` in `profile.release`, no delay or backoff): a failed test runs up to twice
-  more. Each attempt still has the 3 minute `slow-timeout`, so a real hang costs at most 9 minutes and
-  still fails. The gate's JUnit report marks a test that passed on a retry
+  more. Each attempt keeps its own `slow-timeout`, so a real hang still fails, after at most 9 minutes
+  (3 attempts x 3 minutes) for most tests and 15 minutes (3 x 5 minutes) for the `diff_sync_` engine
+  tests, whose override allows 5 minutes per attempt. The gate's JUnit report marks a test that passed on a retry
   with `<flakyFailure>`. It is written to a path private to the run (a temporary
   `--tool-config-file` sets `profile.release.junit.path`), so another nextest run in the same checkout
   cannot replace it. A missing report after the test step fails the run: without it the gate cannot
