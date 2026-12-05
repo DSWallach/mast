@@ -992,7 +992,7 @@ mod tests {
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| assert!(shell.side_chat_pane(1).is_none()));
         state.read_with(cx, |state, _| {
-            assert!(state.sub_prepared.get(CHAT_UI).is_none(), "the pane's own rows go with it");
+            assert!(!state.sub_prepared.contains_key(CHAT_UI), "the pane's own rows go with it");
             assert!(main_cache_intact(state), "closing the pane dropped the main cache");
         });
     }
