@@ -621,10 +621,10 @@ impl Mast {
             bail!("chat is required");
         }
         // An exact id is the first rule, so the one row settles it.
-        if let Ok(rows) = self.chats_by_ids(&[key]).await {
-            if let Some(chat) = rows.into_iter().find(|c| c.id == key) {
-                return Ok(chat);
-            }
+        if let Ok(rows) = self.chats_by_ids(&[key]).await
+            && let Some(chat) = rows.into_iter().find(|c| c.id == key)
+        {
+            return Ok(chat);
         }
         let chats = self.chats().await?;
         resolve_chat_in(&chats, key)

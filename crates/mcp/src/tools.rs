@@ -2468,14 +2468,13 @@ impl Tools {
         // An exact id is the first rule of `resolve_chat_in`, so when the key
         // names a reachable chat the key's row and the caller's own (for its
         // parent) settle it without reading every chat.
-        if let Ok(rows) = self.mast.chats_by_ids(&[key, origin.chat_id.as_str()]).await {
-            if let Some(chat) = scope
+        if let Ok(rows) = self.mast.chats_by_ids(&[key, origin.chat_id.as_str()]).await
+            && let Some(chat) = scope
                 .filter(origin, reach, allow_self, admin_ok, rows)
                 .into_iter()
                 .find(|c| c.id == key)
-            {
-                return Ok(chat);
-            }
+        {
+            return Ok(chat);
         }
         let all = self.mast.chats().await?;
         let chats = scope.filter(origin, reach, allow_self, admin_ok, all);

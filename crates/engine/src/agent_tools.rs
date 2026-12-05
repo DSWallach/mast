@@ -2096,15 +2096,9 @@ impl AgentToolsService {
         self.live_role_scope(chat, |kind| kind == mast_proto::StandingRoleKind::Manager)
     }
 
-    /// The item whose subtree the chat's role reaches with the chat tools:
-    /// a project Manager's project, or an item role's own item. Only the
-    /// chat tools read it; an item role never gains a Manager's powers.
-    pub(crate) fn role_scope_of(&self, chat: &mast_proto::Chat) -> Option<String> {
-        self.live_role_scope(chat, Self::reaches_with_chat_tools)
-    }
-
-    /// The roles whose item the chat tools reach: a Manager's or an item
-    /// role's.
+    /// The roles whose item the chat tools reach (a project Manager's
+    /// project, or an item role's own item). Only the chat tools read it; an
+    /// item role never gains a Manager's powers.
     fn reaches_with_chat_tools(kind: mast_proto::StandingRoleKind) -> bool {
         kind == mast_proto::StandingRoleKind::Manager || crate::coordination_tier::is_item_role(kind)
     }
