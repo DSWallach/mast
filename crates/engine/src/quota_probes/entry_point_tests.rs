@@ -2162,13 +2162,20 @@ async fn a_cancelled_command_drops_its_hold_and_stops_polling_and_redrain() {
         .unwrap();
     // The polling loop's own activity check is what drops it.
     let activity = fixture.core.sessions.quota_activity(store.clone());
-    assert!(
-        !activity(),
-        "a cancelled hold no longer keeps polling alive"
-    );
+    // This first poll must discard the hold. A run winding down can still
+    // independently keep polling active until it leaves the sessions table.
+    let active = activity();
     assert!(!held_attempts(&fixture));
     assert!(store.quota_held_sources().unwrap().is_empty());
     assert!(store.quota_held_chats(None).unwrap().is_empty());
+
+    if active {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while activity() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("polling activity outlived the hold and every run");
+    }
 
     // Headroom arrives: nothing is left to wake or start.
     fixture.reading(Provider::ClaudeCode, 0.10);
