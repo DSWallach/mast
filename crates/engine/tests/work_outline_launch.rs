@@ -7931,6 +7931,35 @@ async fn an_unsent_review_round_is_retried_and_a_new_reviewer_replaces_an_archiv
     rig.core.shutdown().await;
 }
 
+// An unsent round whose Manager handed off since is taken over by the new
+// Manager with the same message, instead of staying blocked.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsent_review_round_moves_to_the_new_manager_after_a_hand_off() {
+    use mast_proto::{DispatchKind, DispatchState, dispatch_operation_id};
+    let rig = rig().await;
+    let (manager, item, worker) = manager_with_worker(&rig, "unsent-mgr").await;
+    let reviewer = derive_id(&dispatch_operation_id(DispatchKind::Review, &item, "abcdef1"), roles::CHAT);
+    let record = |sha: &str| {
+        rig.core.review_dispatch.records_for_item(&item).into_iter()
+            .find(|record| record.commit_sha == sha).unwrap()
+    };
+    report_completion(&rig, &worker, "abcdef1").await;
+    settle(&rig, &manager).await;
+    rig.core.review_dispatch.test_fail_review_round(true);
+    let line = report_completion(&rig, &worker, "abcdef2").await["reviewDispatch"].as_str().unwrap().to_owned();
+    assert!(line.contains("not sent yet"), "{line}");
+    rig.core.review_dispatch.test_fail_review_round(false);
+
+    let successor = hand_off_by_hand(&rig, &manager, "unsent-mgr-handoff").await;
+    let line = report_completion(&rig, &worker, "abcdef2").await["reviewDispatch"].as_str().unwrap().to_owned();
+    assert!(line.contains("existing reviewer chat") && line.contains(&reviewer), "{line}");
+    let sent = record("abcdef2");
+    assert_eq!(sent.state, DispatchState::Started { chat_id: reviewer.clone() });
+    assert_eq!(sent.manager_chat_id, successor, "the new Manager owns the round");
+    wait_for(|| has_message(&rig, &reviewer, "Review commit abcdef2"), "the round on the reviewer").await;
+    rig.core.shutdown().await;
+}
+
 // C43: the review reports to the orchestrator that owns the item, a Lead on
 // it here, not to the project's Manager.
 #[tokio::test(flavor = "multi_thread")]

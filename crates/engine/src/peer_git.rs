@@ -41,6 +41,41 @@ const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const GIT_JOB_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// One bundle is applied at a time, so a retried apply cannot race the first.
 static APPLY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Held by a prune from its last in-use check through the removal, and by
+/// [`claim_worktree_use`]: a chat binding or a build queued in a worktree is
+/// either seen by the prune or comes after the worktree is gone.
+static PRUNE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Folders chats bound or build jobs were queued in, newest last.
+static CLAIMS: std::sync::Mutex<std::collections::VecDeque<(PathBuf, Instant)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+/// Claims kept; an apply checks only those made since it read the in-use list.
+const MAX_CLAIMS: usize = 1024;
+
+/// Record that a chat is binding, or a build job is being queued in, `dir`.
+/// Call it before the binding or job is written and before checking that
+/// `dir` still exists: a peer worktree prune that read its in-use list
+/// earlier keeps the worktree, and one already removing it finishes first.
+pub(crate) fn claim_worktree_use(dir: &Path) {
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let _gate = PRUNE_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut claims = CLAIMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if claims.len() >= MAX_CLAIMS {
+        claims.pop_front();
+    }
+    claims.push_back((dir, Instant::now()));
+}
+
+/// Whether a folder inside `dir` was claimed at or after `since`.
+fn claimed_since(dir: &Path, since: Instant) -> bool {
+    let claims: Vec<PathBuf> = CLAIMS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|(_, at)| *at >= since)
+        .map(|(path, _)| path.clone())
+        .collect();
+    holds_any(dir, &claims)
+}
 
 pub fn valid_transfer_id(id: &str) -> bool {
     (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -362,7 +397,24 @@ pub fn apply_bundle(
     size: u64,
     in_use: Option<&[PathBuf]>,
 ) -> Result<PeerGitApplyReply, String> {
-    let busy = |dir: &Path| in_use.is_none_or(|held| holds_any(dir, held)) || process_runs_in(dir);
+    apply_bundle_since(root, peer_id, repo, transfer_id, branch, size, in_use, Instant::now())
+}
+
+/// [`apply_bundle`] with `in_use` read at `since`: a chat bound or a build
+/// queued in a worktree after that (while this apply waited its turn or the
+/// list was read) also keeps it, checked again right before removal.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_bundle_since(
+    root: &Path,
+    peer_id: &str,
+    repo: &Path,
+    transfer_id: &str,
+    branch: &str,
+    size: u64,
+    in_use: Option<&[PathBuf]>,
+    since: Instant,
+) -> Result<PeerGitApplyReply, String> {
+    let busy = |dir: &Path| in_use.is_none_or(|held| holds_any(dir, held)) || claimed_since(dir, since) || process_runs_in(dir);
     apply_bundle_with(root, peer_id, repo, transfer_id, branch, size, &PeerWorktreePolicy::from_env(), SystemTime::now(), &busy)
 }
 
@@ -571,10 +623,16 @@ fn survey_peer_worktrees(
 
 /// Remove this peer's merged or idle, clean, unused worktrees. A merged
 /// branch goes with its worktree; an unmerged one stays, so sending it again
-/// brings its worktree back. Returns the worktrees removed.
-fn prune_peer_worktrees(repo: &Path, candidates: &[PeerWorktree]) -> Vec<PathBuf> {
+/// brings its worktree back. `busy` is asked again for each one right before
+/// it goes, under the gate [`claim_worktree_use`] also takes, so a chat or
+/// build that claimed it since the survey keeps it. Returns the worktrees removed.
+fn prune_peer_worktrees(repo: &Path, candidates: &[PeerWorktree], busy: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let _gate = PRUNE_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut removed = Vec::new();
     for w in candidates.iter().filter(|w| w.keep.is_none()) {
+        if busy(&w.path) {
+            continue;
+        }
         let path = w.path.to_string_lossy();
         // Without --force: git refuses a worktree with changes or untracked files.
         let gone = if w.path.exists() { git(repo, &["worktree", "remove", &path]).is_ok() } else { git(repo, &["worktree", "prune"]).is_ok() };
@@ -648,7 +706,7 @@ fn make_room(
     if owned(&all).len() < policy.limit {
         return Ok(all);
     }
-    prune_peer_worktrees(repo, &survey_peer_worktrees(repo, &owned(&all), policy, now, busy));
+    prune_peer_worktrees(repo, &survey_peer_worktrees(repo, &owned(&all), policy, now, busy), busy);
     let all = worktrees(repo)?;
     let held = owned(&all);
     if held.len() >= policy.limit {
@@ -1194,7 +1252,7 @@ mod tests {
         let policy = PeerWorktreePolicy { limit: 2, idle_age: Duration::from_secs(60) };
         let later = SystemTime::now() + Duration::from_secs(2 * 60 * 60);
         let candidates = survey_peer_worktrees(&repo, &owned, &policy, later, &|_: &Path| false);
-        prune_peer_worktrees(&repo, &candidates);
+        prune_peer_worktrees(&repo, &candidates, &|_: &Path| false);
         assert!(kept.join("secret.env").exists(), "the ignored file survives");
         assert!(!clean.exists(), "a clean worktree is still pruned");
     }
@@ -1221,9 +1279,46 @@ mod tests {
         run(&repo, &["add", "."]);
         run(&repo, &["commit", "-q", "-m", "new"]);
         run(&repo, &["checkout", "-q", "main"]);
-        prune_peer_worktrees(&repo, &candidates);
+        prune_peer_worktrees(&repo, &candidates, &|_: &Path| false);
         assert!(git_ok(&repo, &["show-ref", "--verify", "--quiet", "refs/heads/peer/peerone/moving"]), "the moved branch is kept");
         assert!(!git_ok(&repo, &["show-ref", "--verify", "--quiet", "refs/heads/peer/peerone/still"]), "the unmoved merged branch goes");
+    }
+
+    #[test]
+    fn a_worktree_bound_or_built_in_after_the_in_use_list_was_read_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        repo_with_commit(&repo);
+        let (bound, queued, free) = (dir.path().join("bound"), dir.path().join("queued"), dir.path().join("free"));
+        for (path, name) in [(&bound, "bound"), (&queued, "queued"), (&free, "free")] {
+            run(&repo, &["worktree", "add", "-q", "-b", &format!("peer/peerone/{name}"), path.to_str().unwrap()]);
+        }
+        let owned: Vec<(PathBuf, String)> = [(&bound, "bound"), (&queued, "queued"), (&free, "free")]
+            .into_iter()
+            .map(|(path, name)| (path.clone(), format!("refs/heads/peer/peerone/{name}")))
+            .collect();
+        let policy = PeerWorktreePolicy { limit: 3, idle_age: Duration::from_secs(60) };
+        let later = SystemTime::now() + Duration::from_secs(2 * 60 * 60);
+        // The apply read the in-use list (nothing held) before waiting its turn.
+        let since = Instant::now();
+        let in_use: Vec<PathBuf> = Vec::new();
+        let busy = |d: &Path| holds_any(d, &in_use) || claimed_since(d, since);
+        let candidates = survey_peer_worktrees(&repo, &owned, &policy, later, &busy);
+        assert!(candidates.iter().all(|w| w.keep.is_none()), "all three looked free at the survey");
+        // Meanwhile a chat binds one worktree and a build is queued in a subfolder of another.
+        std::fs::create_dir_all(queued.join("crates")).unwrap();
+        claim_worktree_use(&bound);
+        claim_worktree_use(&queued.join("crates"));
+        let removed = prune_peer_worktrees(&repo, &candidates, &busy);
+        assert_eq!(removed, vec![free.clone()], "only the unclaimed worktree goes");
+        assert!(bound.exists() && queued.exists() && !free.exists());
+
+        // A claim made before the list was read is the list's job, not the recheck's.
+        let read_later = Instant::now();
+        let candidates = survey_peer_worktrees(&repo, &owned[..1], &policy, later, &|_: &Path| false);
+        let removed = prune_peer_worktrees(&repo, &candidates, &|d: &Path| claimed_since(d, read_later));
+        assert_eq!(removed, vec![bound.clone()]);
     }
 
     #[cfg(unix)]

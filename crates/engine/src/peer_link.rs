@@ -1389,17 +1389,30 @@ impl PeerGate {
             .ok_or_else(|| "could not read this device's chats".to_string())
     }
 
-    /// Folders a worktree prune must keep: those of this device's live chats and
-    /// of the Space's build jobs that wait for approval or a slot, or run.
-    /// `None` when either list cannot be read, so nothing is pruned.
+    /// Folders a worktree prune must keep: those of this device's live chats
+    /// and the worktrees they bound, and of the Space's build jobs that wait
+    /// for approval or a slot, or run. `None` when a list cannot be read, so
+    /// nothing is pruned.
     async fn folders_in_use(&self, space_id: &str) -> Option<Vec<PathBuf>> {
         let chats = self.first_item(methods::WATCH_CHATS).await?;
         let jobs = self.first_item_with(methods::WATCH_BUILD_JOBS, serde_json::json!({ "spaceId": space_id })).await?;
-        let live = chats.as_array()?.iter().filter(|row| row.get("archived").and_then(|v| v.as_bool()) != Some(true));
+        let bound = self.first_item(methods::WATCH_CHAT_DIFF_TARGETS).await?;
+        let live: Vec<&serde_json::Value> =
+            chats.as_array()?.iter().filter(|row| row.get("archived").and_then(|v| v.as_bool()) != Some(true)).collect();
+        let live_ids: HashSet<&str> = live.iter().filter_map(|row| row.get("id").and_then(|v| v.as_str())).collect();
         let mut folders: Vec<PathBuf> = live
+            .iter()
             .flat_map(|row| ["cwd", "harnessSessionCwd"].map(|key| row.get(key).and_then(|v| v.as_str()).map(PathBuf::from)))
             .flatten()
             .collect();
+        folders.extend(
+            bound
+                .as_array()?
+                .iter()
+                .filter(|row| row.get("chatId").and_then(|v| v.as_str()).is_some_and(|id| live_ids.contains(id)))
+                .flat_map(|row| row.get("targets").and_then(|v| v.as_array()).into_iter().flatten())
+                .filter_map(|target| target.get("path").and_then(|v| v.as_str()).map(PathBuf::from)),
+        );
         let waiting = |row: &&serde_json::Value| matches!(row.get("state").and_then(|v| v.as_str()), Some("awaiting_approval" | "queued" | "running"));
         folders.extend(
             jobs.get("jobs")?.as_array()?.iter().filter(waiting).filter_map(|row| row.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from)),
@@ -1801,9 +1814,12 @@ impl PeerGate {
                 let repo = self.space_path(&p.space_id).await.map_err(failed)?;
                 let _slot = GIT_JOBS.acquire().await.map_err(|e| failed(e.to_string()))?;
                 let space_id = p.space_id.clone();
+                // Chats bound and builds queued after this read are rechecked
+                // right before any worktree is removed (see claim_worktree_use).
+                let since = std::time::Instant::now();
                 let in_use = self.folders_in_use(&space_id).await;
                 let mut reply = tokio::task::spawn_blocking(move || {
-                    crate::peer_git::apply_bundle(&root, &peer_id, &repo, &p.transfer_id, &p.branch, p.size, in_use.as_deref())
+                    crate::peer_git::apply_bundle_since(&root, &peer_id, &repo, &p.transfer_id, &p.branch, p.size, in_use.as_deref(), since)
                 })
                     .await
                     .map_err(|e| failed(e.to_string()))?

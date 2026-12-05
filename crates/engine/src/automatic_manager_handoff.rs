@@ -91,6 +91,7 @@ fn start_inner(
         if let Some(paused) = paused {
             tokio::select! { _ = stopped.cancelled() => return, _ = paused => {} }
         }
+        launch.recover_role_moves(&wakes).await;
         launch.recover_manual_manager_handoffs(&wakes).await;
         let mut recheck = tokio::time::interval(std::time::Duration::from_secs(1));
         recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

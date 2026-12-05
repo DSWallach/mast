@@ -365,6 +365,8 @@ struct WorkspaceHostInner {
     /// Test hook: `reparent_chat_children` fails while set.
     fail_reparent: std::sync::atomic::AtomicBool,
     fail_role_rotation: std::sync::atomic::AtomicBool,
+    /// Test hook: a role move stops before its rotation as if the process died.
+    halt_role_move: std::sync::atomic::AtomicBool,
     fail_registry_save: std::sync::atomic::AtomicBool,
 }
 
@@ -676,6 +678,7 @@ impl WorkspaceHost {
                 briefing_writes: std::sync::atomic::AtomicBool::new(mast_proto::capabilities::briefing_enabled()),
                 fail_reparent: std::sync::atomic::AtomicBool::new(false),
                 fail_role_rotation: std::sync::atomic::AtomicBool::new(false),
+                halt_role_move: std::sync::atomic::AtomicBool::new(false),
                 fail_registry_save: std::sync::atomic::AtomicBool::new(false),
             }),
         };
@@ -1132,6 +1135,17 @@ impl WorkspaceHost {
     #[doc(hidden)]
     pub fn set_fail_role_rotation(&self, fail: bool) {
         self.inner.fail_role_rotation.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make `move_standing_role` stop right before its rotation, undoing
+    /// nothing, as a process that died there would. For restart tests.
+    #[doc(hidden)]
+    pub fn set_halt_role_move_before_rotation(&self, halt: bool) {
+        self.inner.halt_role_move.store(halt, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn role_move_halts_before_rotation(&self) -> bool {
+        self.inner.halt_role_move.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Point `chat_id` at `new_parent` (`None` detaches it); see
@@ -1625,6 +1639,33 @@ impl WorkspaceHost {
     /// The operation of the role move that gave `chat` its role, if one did.
     pub(crate) fn role_move_operation(&self, chat: &str) -> Option<String> {
         self.read(|doc| doc.role_move_operation(chat))
+    }
+
+    /// See `RegistryDoc::record_role_move_intent`.
+    /// Saved to disk before it returns: a move changes nothing until its
+    /// intent would survive a restart. A failed save drops the intent again.
+    pub(crate) fn record_role_move_intent(&self, from: &str, intent: &mast_doc::RoleMoveIntent) -> Result<(), String> {
+        self.mutate(|doc| doc.record_role_move_intent(from, intent))?;
+        self.inner.persist_snapshot().map_err(|error| {
+            if let Err(undo) = self.clear_role_move_intent(from) {
+                tracing::warn!(chat = %from, error = %undo, "could not drop an unsaved role move intent");
+            }
+            format!("could not save the role move before starting it: {error}")
+        })
+    }
+
+    /// See `RegistryDoc::clear_role_move_intent`.
+    pub(crate) fn clear_role_move_intent(&self, from: &str) -> Result<(), String> {
+        self.mutate(|doc| doc.clear_role_move_intent(from))
+    }
+
+    /// The move `from` started and has not rotated yet.
+    pub fn role_move_intent(&self, from: &str) -> Option<mast_doc::RoleMoveIntent> {
+        self.read(|doc| doc.role_move_intent(from))
+    }
+
+    pub(crate) fn role_move_intents(&self) -> Vec<(String, mast_doc::RoleMoveIntent)> {
+        self.read(|doc| doc.role_move_intents())
     }
 
     pub(crate) fn rotate_standing_role_for_handoff(

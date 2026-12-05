@@ -2563,6 +2563,13 @@ impl AgentToolsService {
             integration: arguments.get("integration").and_then(Value::as_bool).unwrap_or(false),
             awaiting_approval: rule.is_none(), ..Default::default()
         };
+        // A queued job has no process in cwd yet: claim it so a peer worktree
+        // prune that read its in-use list earlier keeps it, then make sure the
+        // prune did not remove it first.
+        crate::peer_git::claim_worktree_use(&cwd);
+        if !cwd.is_dir() {
+            return Err(AgentToolError::invalid("cwd must be an existing directory"));
+        }
         let queued = jobs.enqueue(new).map_err(|e| AgentToolError::invalid(e.to_string()))?;
         let mut job = queued.job;
         // This chat cancelled its part of a shared job: it can no longer read it, so say that

@@ -1615,6 +1615,36 @@ impl WorkItemLaunchService {
         // Refuse a move the rotation would refuse before anything changes, so
         // a refusal leaves no half-moved state.
         self.workspace.check_standing_role_hand_off(source, target, Some(&space)).map_err(invalid)?;
+        // Write the move down, saved to disk, before the first change: a
+        // restart part-way (target re-parented or assigned, workers moved,
+        // role not rotated) is finished by `recover_role_moves`. A recovered
+        // move keeps the target's parent and item from before the first try.
+        let intent = match self.workspace.role_move_intent(source) {
+            Some(intent) if intent.target_chat_id != target || intent.operation_id != operation_id => {
+                return Err(conflict(format!(
+                    "A move of this role to chat {} is in progress; retry it with its own key, or wait for it, before moving the role again",
+                    intent.target_chat_id,
+                )));
+            }
+            Some(intent) => intent,
+            None => {
+                let intent = mast_doc::RoleMoveIntent {
+                    target_chat_id: target.to_owned(),
+                    operation_id: operation_id.to_owned(),
+                    summary: summary.map(str::to_owned),
+                    previous_parent_chat_id: to.parent_chat_id.clone(),
+                    previous_work_item_id: target_item.clone(),
+                };
+                self.workspace.record_role_move_intent(source, &intent).map_err(invalid)?;
+                intent
+            }
+        };
+        // Drop the intent once a refused move has undone its writes.
+        let abandon = || {
+            if let Err(undo) = self.workspace.clear_role_move_intent(source) {
+                tracing::warn!(%source, %target, error = %undo, "could not drop the intent of a refused role move");
+            }
+        };
         // The target takes the source's place in the tree: it reports where
         // the source reported, whoever its parent was (a worker of the source
         // also leaves the source's workers, since a chat cannot be its own
@@ -1622,10 +1652,11 @@ impl WorkItemLaunchService {
         let now = chrono::Utc::now().timestamp_millis();
         self.workspace
             .set_chat_parent(target, from.parent_chat_id.as_deref(), source, now)
-            .map_err(invalid)?;
+            .map_err(invalid)
+            .inspect_err(|_| abandon())?;
         // Put the target back where it was if a later step fails.
         let restore_target = || {
-            if let Err(undo) = self.workspace.set_chat_parent(target, to.parent_chat_id.as_deref(), source, now) {
+            if let Err(undo) = self.workspace.set_chat_parent(target, intent.previous_parent_chat_id.as_deref(), source, now) {
                 tracing::warn!(%source, %target, error = %undo, "could not restore the target's parent after a failed role move");
             }
         };
@@ -1636,12 +1667,16 @@ impl WorkItemLaunchService {
                 operation_id: derive_id(operation_id, "role-move-assignment"),
             }))
             .map(drop)
-            .inspect_err(|_| restore_target())?;
+            .inspect_err(|_| {
+                restore_target();
+                abandon();
+            })?;
         }
         let restore_assignment = || {
-            if target_item.as_deref() != Some(item.as_str()) {
+            let previous = intent.previous_work_item_id.as_deref();
+            if previous != Some(item.as_str()) {
                 let undo_op = derive_id(operation_id, "role-move-assignment-undo");
-                let back = match target_item.as_deref() {
+                let back = match previous {
                     Some(previous) => self.mutate(WorkOutlineMutation::AssignChatToWorkItem(AssignChatToWorkItemParams {
                         chat_id: target.to_owned(),
                         work_item_id: previous.to_owned(),
@@ -1662,9 +1697,13 @@ impl WorkItemLaunchService {
             Err(detail) => {
                 restore_assignment();
                 restore_target();
+                abandon();
                 return Err(conflict(detail));
             }
         };
+        if self.workspace.role_move_halts_before_rotation() {
+            return Err(conflict("test hook: the role move stopped before its rotation".into()));
+        }
         let rotated = self.workspace.rotate_standing_role_for_move(source, target, operation_id).map_err(|detail| {
             // The registry still names the source: give it back exactly the
             // workers (and any paired peer Lead) this move took, clear the
@@ -1679,8 +1718,12 @@ impl WorkItemLaunchService {
             }
             restore_assignment();
             restore_target();
+            abandon();
             invalid(detail)
         })?;
+        // The rotation cleared the intent in its own batch (this covers a
+        // source that held no role by then).
+        abandon();
         let workers = done.workers;
         self.finish_role_move(wakes, source, target, role.role.as_str(), &item, &workers, summary, operation_id).await?;
         Ok(reply(rotated.or(Some(role)), workers, false))
@@ -2249,6 +2292,85 @@ impl WorkItemLaunchService {
             detail,
             failover: None,
         })
+    }
+
+    /// Startup recovery of role moves a restart stopped between their first
+    /// change and the rotation. Each runs again under its own key, which
+    /// finishes it: every step is idempotent and the target gets its notice
+    /// once. A move refused now (its target was archived meanwhile, say) is
+    /// undone as far as the registry recorded it, and the source is told.
+    pub(crate) async fn recover_role_moves(&self, wakes: &crate::orchestrator_wakes::OrchestratorWakes) {
+        for (source, intent) in self.workspace.role_move_intents() {
+            if !self.workspace.hosted_here(&source) {
+                continue;
+            }
+            let target = intent.target_chat_id.as_str();
+            let operation = intent.operation_id.as_str();
+            let result = Box::pin(self.move_standing_role(wakes, &source, target, intent.summary.as_deref(), operation)).await;
+            let Err(refused) = result else {
+                tracing::info!(%source, %target, %operation, "finished a role move a restart interrupted");
+                continue;
+            };
+            // A refusal after the move's own checks undid its writes and
+            // dropped the intent; one before them left both.
+            if self.workspace.role_move_intent(&source).is_some() {
+                self.undo_interrupted_role_move(wakes, &source, &intent).await;
+            }
+            let text = format!(
+                "Role move {operation} to chat {target} was interrupted by a restart and could not be finished: {}. \
+                 This chat keeps the role; check its workers and move the role again with a new key.",
+                refused.message,
+            );
+            tracing::warn!(chat = %source, %text);
+            if self.notify_chat(&source, &derive_id(operation, "role-move-recovery"), &text).is_ok() {
+                let _ = self.doc_host.persist_chat_now(&source);
+            }
+        }
+    }
+
+    /// Put back what an interrupted, now refused, role move recorded: the
+    /// source's workers and route, and the target's parent and item.
+    async fn undo_interrupted_role_move(
+        &self,
+        wakes: &crate::orchestrator_wakes::OrchestratorWakes,
+        source: &str,
+        intent: &mast_doc::RoleMoveIntent,
+    ) {
+        let target = intent.target_chat_id.as_str();
+        let _gate = self.gate.lock().await;
+        if let Some(workers) = self.workspace.hand_off_workers(source, target)
+            && let Err(undo) = self.workspace.undo_chat_hand_off(source, target, &workers).and_then(|_| {
+                wakes.revert_orchestrator_hand_off(source, target, &crate::orchestrator_wakes::OrchestratorHandOff::recorded(workers.clone()))
+            })
+        {
+            tracing::warn!(%source, %target, error = %undo, "could not return workers of an interrupted role move");
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        if let Err(undo) = self.workspace.set_chat_parent(target, intent.previous_parent_chat_id.as_deref(), source, now) {
+            tracing::warn!(%source, %target, error = %undo, "could not restore the target's parent after an interrupted role move");
+        }
+        let space = self.workspace.chat(target).ok().flatten().and_then(|chat| chat.space_id).unwrap_or_default();
+        let current = self.workspace.chat_assigned_work_item(target, &space);
+        if current != intent.previous_work_item_id {
+            let undo_op = derive_id(&intent.operation_id, "role-move-assignment-undo");
+            let back = match intent.previous_work_item_id.as_deref() {
+                Some(previous) => self.mutate(WorkOutlineMutation::AssignChatToWorkItem(AssignChatToWorkItemParams {
+                    chat_id: target.to_owned(),
+                    work_item_id: previous.to_owned(),
+                    operation_id: undo_op,
+                })),
+                None => self.mutate(WorkOutlineMutation::RemoveChatFromWorkItem(RemoveChatFromWorkItemParams {
+                    chat_id: target.to_owned(),
+                    operation_id: undo_op,
+                })),
+            };
+            if let Err(undo) = back {
+                tracing::warn!(%source, %target, error = ?undo, "could not restore the target's item after an interrupted role move");
+            }
+        }
+        if let Err(undo) = self.workspace.clear_role_move_intent(source) {
+            tracing::warn!(%source, %target, error = %undo, "could not drop the intent of an interrupted role move");
+        }
     }
 
     /// Startup recovery of saved manual Manager operations. An older build

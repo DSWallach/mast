@@ -663,6 +663,15 @@ pub(crate) struct OrchestratorHandOff {
     wakes: Option<WakeTransfer>,
 }
 
+impl OrchestratorHandOff {
+    /// A hand-off known only from the registry (a process that made it has
+    /// stopped): reverting it moves `workers` back and drops the route, but
+    /// cannot tell which wakes moved with it.
+    pub(crate) fn recorded(workers: Vec<String>) -> Self {
+        Self { workers, lead_moved: false, wakes: None }
+    }
+}
+
 #[derive(Default)]
 struct State {
     core: WakeCore,

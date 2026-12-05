@@ -277,6 +277,51 @@ async fn a_move_whose_save_fails_after_rotation_still_tells_the_target_and_a_ret
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_move_a_restart_stopped_before_its_rotation_is_finished_at_startup() {
+    let (rig, _tmp) = host().await;
+    chat(&rig, "lead");
+    rig.core.workspace
+        .create_chat_with_parent("target", Some(SPACE), Some(&rig.core.device_id), None, None, Some("lead".into()))
+        .unwrap();
+    rig.core.workspace.set_halt_role_move_before_rotation(true);
+    let error = move_role(&rig, json!({"targetChat":"target","summary":"Restarted midway.","idempotencyKey":"move-restart"}))
+        .await
+        .unwrap_err();
+    assert!(error.contains("stopped before its rotation"), "{error}");
+    // The process stops here: the target is re-parented and assigned and the
+    // worker moved, all saved, but the role was never rotated.
+    assert_eq!(parent_of(&rig, "target"), None);
+    assert_eq!(parent_of(&rig, "worker-1").as_deref(), Some("target"));
+    assert_eq!(rig.core.workspace.chat_assigned_work_item("target", SPACE).as_deref(), Some(rig.item.as_str()));
+    assert!(rig.core.workspace.standing_role_of_chat("manager").is_some(), "the role did not rotate");
+    rig.core.workspace.persist_registry_now().unwrap();
+    let (data, item) = (rig.root.join("data"), rig.item.clone());
+    rig.core.shutdown().await;
+    assert!(!rig.runs.lock().unwrap().iter().any(|prompt| prompt.contains("Restarted midway.")), "no notice before the restart");
+    drop(rig);
+
+    let runs: Runs = Arc::default();
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(Scripted { runs: runs.clone() }));
+    let core = EngineCore::assemble(&data, Arc::new(registry), HarnessId::ClaudeCode, None).unwrap();
+    core.test_disable_quota_gate();
+    until("the interrupted move finishes at startup", || core.workspace.standing_role_of_chat("target").is_some()).await;
+    let role = core.workspace.standing_role_of_chat("target").unwrap();
+    assert_eq!((role.role, role.scope_item_id.as_str()), (StandingRoleKind::Manager, item.as_str()));
+    assert_eq!(core.workspace.standing_role_of_chat("manager"), None);
+    assert_eq!(core.workspace.superseded_by("manager").as_deref(), Some("target"));
+    assert_eq!(core.workspace.chat("worker-1").unwrap().unwrap().parent_chat_id.as_deref(), Some("target"));
+    assert_eq!(core.workspace.chat("target").unwrap().unwrap().parent_chat_id, None);
+    assert_eq!(core.workspace.chat_assigned_work_item("target", SPACE).as_deref(), Some(item.as_str()));
+    until("the target gets its notice with the summary", || {
+        runs.lock().unwrap().iter().any(|prompt| prompt.contains("moved its") && prompt.contains("Restarted midway."))
+    })
+    .await;
+    assert_eq!(core.workspace.role_move_intent("manager"), None, "the rotation dropped the intent");
+    core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_retry_with_another_key_replays_nothing_and_sends_no_second_notice() {
     let (rig, _tmp) = host().await;
     chat(&rig, "target");

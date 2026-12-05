@@ -523,17 +523,29 @@ impl ReviewDispatcher {
                 // A round queued to an existing reviewer whose delivery was
                 // not confirmed: send it again (it is sent once by id) while
                 // that reviewer is live. An archived or deleted one cannot
-                // take it, so the review is chosen again below.
+                // take it, so the review is chosen again below. Nothing was
+                // delivered, so a Manager that changed since takes the round
+                // over (same message id) instead of blocking it.
                 Some(record)
                     if matches!(&record.state, DispatchState::Sending { chat_id } if self.live_reviewer(chat_id)) =>
                 {
-                    if let Some(line) = replay_blocked_line(&blocked, &manager, record) {
-                        return Ok(Some((line, None)));
+                    if let Some((reason, owner)) = &blocked {
+                        return Ok(Some((format!("Review blocked ({owner}): {reason}"), None)));
+                    }
+                    let mut record = record.clone();
+                    if record.manager_chat_id != manager {
+                        let previous = record.clone();
+                        record.manager_chat_id = manager.clone();
+                        records.insert(operation_id.clone(), record.clone());
+                        if let Err(error) = self.save(&records) {
+                            records.insert(operation_id.clone(), previous);
+                            return Err(error);
+                        }
                     }
                     if let DispatchState::Sending { chat_id } = &record.state {
-                        round = Some(self.review_round(&records, record, chat_id));
+                        round = Some(self.review_round(&records, &record, chat_id));
                     }
-                    Some((None, record.clone()))
+                    Some((None, record))
                 }
                 // Only a half-made chat needs its original launch back, because
                 // the launch inputs include the parent. With no chat yet,

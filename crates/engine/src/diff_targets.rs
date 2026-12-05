@@ -258,6 +258,9 @@ impl DiffTargets {
         operation_id: Option<&str>,
     ) -> Result<BindOutcome, DiffTargetError> {
         let requested = parse_path_argument(path)?;
+        // Before the worktree is checked: a peer worktree prune either sees
+        // this claim or has already removed the folder.
+        crate::peer_git::claim_worktree_use(&requested);
         let chat = self.local_chat(chat_id)?;
         self.prune_missing(chat_id);
         let family = Family::resolve(&chat, false)?;
