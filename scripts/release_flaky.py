@@ -66,12 +66,14 @@ def libtest_failures(text):
     """Failed test names from libtest output, or None when the failure cannot be retried test by
     test. Each test binary that fails ends with a `failures:` list of indented names (after the
     captured output) and `test result: FAILED. ... N failed`; with --no-fail-fast every binary runs,
-    so there may be several. Retrying is only safe when every started binary printed its summary (a
-    binary that crashed or was killed mid-run did not, and its unrun tests would be lost) and the
-    named failures account for every failed count."""
+    so there may be several. Retrying is only safe when every test binary Cargo launched
+    (`     Running ...` lines) printed its `running N tests` banner and its summary, and the named
+    failures account for every failed count. A binary that exits during start-up (before its
+    banner), crashes or is killed mid-run breaks that, and its unrun tests would be lost."""
+    launched = len(re.findall(r"^\s+Running \S.*\(.+\)$", text, re.M))
     started = len(re.findall(r"^running \d+ tests?$", text, re.M))
     finished = re.findall(r"^test result: (ok|FAILED)\..*?(\d+) failed", text, re.M)
-    if not started or started != len(finished):
+    if not launched or not launched == started == len(finished):
         return None
     names = []
     for block in re.findall(r"^failures:\n((?:    \S+\n)+)", text, re.M):

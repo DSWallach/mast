@@ -157,7 +157,13 @@ echo "nextest packages: ${non_ui_packages[*]:-<none>}   ui suite: $run_ui   mast
 status=0; build_pid=""
 flaky_helper="$(dirname "$0")/release_flaky.py"
 flaky_list="$(mktemp "${TMPDIR:-/tmp}/release-flaky.XXXXXX")"
-nextest_junit="$PWD/target/nextest/release/junit.xml"
+# The nextest JUnit report goes to a path private to this run (a nextest tool config file adds it to
+# the release profile), so another nextest run in the same checkout cannot replace it.
+junit_dir="$(mktemp -d "${TMPDIR:-/tmp}/release-junit.XXXXXX")"
+nextest_junit="$junit_dir/junit.xml"
+python3 -I -c 'import json,sys; print("[profile.release.junit]\npath = " + json.dumps(sys.argv[1]))' \
+  "$nextest_junit" > "$junit_dir/nextest-junit.toml"
+nextest_junit_config=(--tool-config-file "mast-release-gate:$junit_dir/nextest-junit.toml")
 # A libtest suite with in-place retries of failed tests (see release_flaky.py libtest).
 # Usage: libtest_retry SUITE CARGO_ARGS... -- LIBTEST_ARGS...
 libtest_retry() {
@@ -186,11 +192,11 @@ compile_and_test() {
 }
 if [ ${#non_ui_packages[@]} -gt 0 ]; then
   command -v cargo-nextest >/dev/null || { echo "cargo-nextest missing: cargo install cargo-nextest --locked" >&2; exit 3; }
-  # The JUnit report lists the tests nextest retried; drop any left from an earlier run first. A
-  # missing report after the test step fails the run (its flaky tests could not be listed).
-  rm -f "$nextest_junit"
+  # The JUnit report lists the tests nextest retried. A missing report after the test step fails the
+  # run (its flaky tests could not be listed).
   if run_step "Nextest release compile" with_time_limit cargo nextest run --profile release "${non_ui_packages[@]}" --no-run; then
-    run_step "Nextest release test" with_time_limit cargo nextest run --profile release "${non_ui_packages[@]}" || status=1
+    run_step "Nextest release test" with_time_limit cargo nextest run --profile release \
+      "${nextest_junit_config[@]}" "${non_ui_packages[@]}" || status=1
     python3 -I "$flaky_helper" junit "$nextest_junit" "$flaky_list" || status=1
   else
     status=1
@@ -288,5 +294,5 @@ if [ $status = 0 ]; then
 else
   echo "RESULT: FAIL"
 fi
-rm -f "$flaky_list"
+rm -rf "$flaky_list" "$junit_dir"
 exit $status

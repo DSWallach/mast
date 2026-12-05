@@ -92,15 +92,17 @@ One load flake used to throw away a whole ~25 minute gate run. Now the release g
 
 - **nextest** (`retries = 2` in `profile.release`, no delay or backoff): a failed test runs up to twice
   more. Each attempt still has the 3 minute `slow-timeout`, so a real hang costs at most 9 minutes and
-  still fails. The JUnit report (`target/nextest/release/junit.xml`) marks a test that passed on a retry
-  with `<flakyFailure>`. A missing report after the test step fails the run: without it the gate cannot
+  still fails. The gate's JUnit report marks a test that passed on a retry
+  with `<flakyFailure>`. It is written to a path private to the run (a temporary
+  `--tool-config-file` sets `profile.release.junit.path`), so another nextest run in the same checkout
+  cannot replace it. A missing report after the test step fails the run: without it the gate cannot
   say which tests were flaky.
 - **libtest suites** (`mast`, `mast-ui`, UI preview provenance) cannot retry one test inside a
   `cargo test` run. `scripts/release_flaky.py libtest` runs the suite as before; when it fails, it reruns
   each failed test alone (`-- --exact NAME --test-threads=1`, a fresh process) up to twice more. A
   rerun counts as a pass only when it prints `test NAME ... ok`. The `mast` suite runs with
   `--no-fail-fast`, so a failure in the `mast` binary cannot skip `first_run`. Retries happen only when
-  every binary that started printed its summary and the named failures account for every failed count;
+  every test binary Cargo launched (`Running ...`) printed its banner and summary and the named failures account for every failed count;
   a crash, a binary killed mid-run or a build error is not retried. A test that fails only after other tests ran in the same process shows up
   as flaky, which is what it is.
 - **Budget tests are never retried**: a budget that passes only on retry is a failure. The release

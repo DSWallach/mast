@@ -165,9 +165,10 @@ fail-fast = false
 failure-output = "immediate-final"
 status-level = "retry"
 # Retry a failed test in place, up to 2 more times, with no delay or backoff. A test that passes on a
-# retry is flaky: scripts/run_release_tests.sh lists it (FLAKY:) from the JUnit report below and
-# records it in the perf-gate stamp; one that fails every attempt still fails the run. A hung test is
-# still terminated by slow-timeout on each attempt, so a real hang costs at most 3 x 3 minutes.
+# retry is flaky: scripts/run_release_tests.sh lists it (FLAKY:) from a JUnit report written to a
+# per-run path (its own --tool-config-file) and records it in the perf-gate stamp; one that fails
+# every attempt still fails the run. A hung test is still terminated by slow-timeout on each attempt,
+# so a real hang costs at most 3 x 3 minutes.
 retries = 2
 default-filter = '''
 not (
@@ -205,11 +206,6 @@ not (
 [[profile.release.overrides]]
 filter = 'test(/budget/)'
 retries = 0
-
-# Written to target/nextest/release/junit.xml (under the workspace, whatever CARGO_TARGET_DIR is).
-# Tests that passed on a retry carry <flakyFailure>/<flakyError> elements.
-[profile.release.junit]
-path = "junit.xml"
 
 [profile.quarantine]
 test-threads = 2
