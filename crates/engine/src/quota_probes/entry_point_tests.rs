@@ -3617,3 +3617,63 @@ fn an_override_is_active_only_until_its_expiry() {
         "another Space is not covered"
     );
 }
+
+/// A queued row held at the cap, on a chat the user then archives: room
+/// returning does not bring the chat back, and the row takes no new hold. It
+/// runs once when the chat is un-archived.
+#[tokio::test]
+async fn a_queued_row_held_when_the_chat_is_archived_runs_once_when_it_is_unarchived() {
+    let fixture = Fixture::new(ProviderQuotaPolicy::PinnedFreeze).await;
+    fixture.reading(Provider::ClaudeCode, 0.30);
+    let chat = fixture
+        .create(&Fixture::args("archive-row-chat", "quota fixture archived row base"))
+        .await
+        .unwrap()
+        .chat_id;
+    fixture.wait_for_first_completion(&chat).await;
+    fixture.reading(Provider::ClaudeCode, 0.85);
+    fixture.clock.advance(Duration::from_secs(90));
+    fixture.poll();
+    let host = &fixture.core.doc_host;
+    let text = "quota fixture row paused by the archive";
+    host.queue_user_message(&chat, Some("archived-row"), text, Vec::new(), true, None)
+        .await
+        .unwrap();
+    let handle = host.open(&chat).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while handle.doc().read_entries().unwrap().iter().all(|entry| entry.id != "provider-quota-hold:archived-row") {
+            host.drain_queue(&handle).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the capped queue head records a hold notice");
+
+    fixture.core.workspace.set_chat_archived(&chat, true).unwrap();
+    let activity = fixture.core.sessions.quota_activity(host.quota_store());
+    wait_for_no_activity(&activity).await;
+    assert!(!held_attempts(&fixture), "the archive dropped the row's hold");
+
+    // Room, the quota waker and plain drains leave the row queued and the chat archived.
+    fixture.reading(Provider::ClaudeCode, 0.10);
+    fixture.poll();
+    fixture.core.doc_host.kick_drains();
+    for _ in 0..3 {
+        host.drain_queue(&handle).await;
+    }
+    let queued = || handle.doc().read_queue().unwrap().into_iter().map(|row| row.id).collect::<Vec<_>>();
+    assert_eq!(queued(), ["archived-row"], "the row waits");
+    assert!(chat_archived(&fixture, &chat), "the archive stands");
+    assert!(fixture.starts(text).is_empty());
+    assert!(!held_attempts(&fixture), "a waiting row takes no quota hold");
+
+    // Un-archiving runs it, once.
+    fixture.core.workspace.set_chat_archived(&chat, false).unwrap();
+    fixture.poll_until_start(text).await;
+    host.drain_queue(&handle).await;
+    fixture.core.doc_host.kick_drains();
+    host.drain_queue(&handle).await;
+    assert_eq!(fixture.starts(text).len(), 1);
+    assert!(queued().is_empty());
+    fixture.core.shutdown().await;
+}

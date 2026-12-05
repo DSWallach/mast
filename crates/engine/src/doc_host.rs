@@ -1780,8 +1780,8 @@ impl DocHost {
     /// the chat2 adopt path. A handle with a LIVE local writer (a running
     /// turn's doc ref) is left alone — the host never flips mid-run, and a
     /// racing writer must never lose its doc out from under it.
-    /// Drain a chat when it is un-archived: worker work issued before an
-    /// explicit archive waited for this (see `explicit_archive_time`).
+    /// Drain a chat when it is un-archived: worker work and queued rows held
+    /// by an explicit archive waited for this (see `explicit_archive_time`).
     fn spawn_unarchive_watcher(&self, mut chats: watch::Receiver<Vec<mast_proto::Chat>>) {
         let host = self.clone();
         let archived_ids = |chats: &[mast_proto::Chat]| -> HashSet<String> {
@@ -1804,7 +1804,10 @@ impl DocHost {
                 archived = now;
                 for handle in restored {
                     let drain = host.clone();
-                    host.spawn_worker(async move { drain.drain_commands(&handle).await });
+                    host.spawn_worker(async move {
+                        drain.drain_commands(&handle).await;
+                        drain.drain_queue(&handle).await;
+                    });
                 }
             }
         });
@@ -5983,6 +5986,22 @@ impl DocHost {
                 // Filtered out of the head selection above.
                 Some(QueueDeliveryGate::HeldUntilWork { .. }) | None => {}
             }
+            // An explicit archive is the user's stop: the queue waits, in
+            // order and with no quota hold, until the chat is un-archived (a
+            // send revives it, and the un-archive drains). A queued wake goes
+            // on to dispatch, which discards it on an archived chat as before.
+            // Hand-off, swap, final hand-back and side-chat archives are not
+            // a stop (`explicit_archive_time`).
+            if self.explicit_archive_time(&handle.chat_id).is_some()
+                && !self.inner.event_turns.is_event_message(&head.id)
+            {
+                return;
+            }
+            // Test seam: a drain held after it found the chat live, so an
+            // archive can land before the row is dispatched.
+            while sessions.agent_tokens().manager_status().test_hook("queue_drain_after_archive_hold", &handle.chat_id) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
             // A row that reached a handed-off chat after the forward above
             // read its queue waits for the next forward, never runs here.
             if handed_off && self.is_forwardable_row(&handle.chat_id, &head) {
@@ -6053,7 +6072,7 @@ impl DocHost {
                 if let EngineError::QuotaHeld(reason) = &err {
                     handle.note_quota_hold(&item.id, reason);
                 }
-                if !gated && !matches!(err, EngineError::QuotaHeld(_) | EngineError::ProviderTurnBusy) {
+                if !gated && !matches!(err, EngineError::QuotaHeld(_) | EngineError::ProviderTurnBusy | EngineError::ArchivedHold) {
                     handle.queue_paused.store(true, Ordering::Release);
                 }
                 return;
@@ -6305,6 +6324,7 @@ impl DocHost {
             pin: pin.clone(),
             reset_confirmed,
             note: None,
+            hold_while_archived: send == QueueSend::NextTurn,
         };
         // Keep the queue row's identity when it becomes a real user message.
         // The submitting viewport learns this id from QueueMessage and can
@@ -7325,7 +7345,7 @@ impl DocHost {
     /// (`worker_swap_completed_to`, forwards likewise), a final hand-back
     /// (restored by new work), and an archive with no stamp of its own
     /// (standing-role rotation, or a backfilled time).
-    fn explicit_archive_time(&self, chat_id: &str) -> Option<i64> {
+    pub(crate) fn explicit_archive_time(&self, chat_id: &str) -> Option<i64> {
         let workspace = self.workspace()?;
         let chat = workspace.chat(chat_id).ok().flatten()?;
         if !chat.archived

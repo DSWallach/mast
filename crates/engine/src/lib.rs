@@ -208,6 +208,10 @@ pub enum EngineError {
     Other(String),
     #[error("a worker swap is starting a successor")]
     WorkerSwapInProgress,
+    /// A queued row reached a chat the user archived after its drain checked:
+    /// the row goes back to the head of the queue and waits for an un-archive.
+    #[error("this chat is archived; its queued messages wait until it is restored")]
+    ArchivedHold,
     #[error("{0}")]
     QuotaHeld(String),
     #[error("Waiting for the active provider turn to finish")]

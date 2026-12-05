@@ -3035,3 +3035,139 @@ async fn usage_reported_once_a_fresh_turn_is_in_flight_survives_the_driver_start
     let _ = harness.finish.send(());
     core.shutdown().await;
 }
+
+fn archived(core: &EngineCore) -> bool {
+    core.workspace.chat(CHAT).unwrap().unwrap().archived
+}
+
+/// Start "opening", queue `rows` behind it, archive the chat and end the
+/// turn: the rows were queued before the explicit archive.
+async fn archive_with_queued_rows(
+    core: &EngineCore,
+    harness: &HeldHarness,
+    prompts: &Mutex<Vec<String>>,
+    rows: &[&str],
+) {
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    harness.wait_for_prompt("opening").await;
+    for row in rows {
+        core.doc_host.queue_message(CHAT, row, Vec::new()).unwrap();
+    }
+    core.workspace.set_chat_archived(CHAT, true).unwrap();
+    let _ = harness.finish.send(());
+    wait_for(|| !core.sessions.turn_in_flight(CHAT), "the opening turn to end").await;
+    let handle = core.doc_host.open(CHAT).unwrap();
+    core.doc_host.drain_queue(&handle).await;
+    settle(core).await;
+    assert_eq!(*prompts.lock().unwrap(), ["opening"], "no queued row ran on the archived chat");
+    assert_eq!(queue_texts(core), rows, "the rows wait in order");
+    assert!(archived(core), "the archive stands");
+}
+
+/// Release turns one at a time until the agent has had `expected`, in order.
+async fn run_turns(harness: &HeldHarness, prompts: &Mutex<Vec<String>>, expected: &[&str]) {
+    for (index, prompt) in expected.iter().enumerate() {
+        harness.wait_for_prompt(prompt).await;
+        if index + 1 < expected.len() {
+            let _ = harness.finish.send(());
+            wait_for(|| prompts.lock().unwrap().len() > index + 1, "the next queued turn").await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(*prompts.lock().unwrap(), expected, "each row reached the agent once, in order");
+}
+
+/// cc0938f5: rows queued before an explicit archive no longer revive the
+/// chat at turn end. They wait, and run once each, in order, on un-archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_queued_before_an_explicit_archive_wait_and_drain_once_in_order_on_unarchive() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    archive_with_queued_rows(&core, &harness, &prompts, &["first", "second"]).await;
+    core.workspace.set_chat_archived(CHAT, false).unwrap();
+    run_turns(&harness, &prompts, &["opening", "first", "second"]).await;
+    assert!(queue_texts(&core).is_empty());
+    expect_user_messages(&core, ["opening", "first", "second"]).await;
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// A send after the archive revives the chat, and the rows from before the
+/// archive go first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_after_the_archive_revives_the_chat_behind_its_earlier_rows() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    archive_with_queued_rows(&core, &harness, &prompts, &["first"]).await;
+    core.doc_host.queue_message(CHAT, "later", Vec::new()).unwrap();
+    assert!(!archived(&core), "the send revives the chat");
+    run_turns(&harness, &prompts, &["opening", "first", "later"]).await;
+    expect_user_messages(&core, ["opening", "first", "later"]).await;
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// An archive that lands after the drain found the chat live, before the row
+/// is dispatched: the row is refused, goes back to the head of the queue (not
+/// delivered, not lost), and the queue is not paused: the un-archive sends it
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_archive_between_the_drain_check_and_dispatch_puts_the_row_back_at_the_head() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    core.doc_host.queue_message(CHAT, "opening", Vec::new()).unwrap();
+    harness.wait_for_prompt("opening").await;
+    for row in ["first", "second"] {
+        core.doc_host.queue_message(CHAT, row, Vec::new()).unwrap();
+    }
+    let (reached, hold) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+    let (seen, held) = (reached.clone(), hold.clone());
+    core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event, chat| {
+        if event != "queue_drain_after_archive_hold" || chat != CHAT { return false; }
+        seen.store(true, Relaxed);
+        held.load(Relaxed)
+    })));
+    let _ = harness.finish.send(());
+    wait_for(|| !core.sessions.turn_in_flight(CHAT), "the opening turn to end").await;
+    let handle = core.doc_host.open(CHAT).unwrap();
+    let host = core.doc_host.clone();
+    let drain = tokio::spawn({
+        let handle = handle.clone();
+        async move { host.drain_queue(&handle).await }
+    });
+    wait_for(|| reached.load(Relaxed), "a drain past its archive check").await;
+    core.workspace.set_chat_archived(CHAT, true).unwrap();
+    hold.store(false, Relaxed);
+    drain.await.unwrap();
+    settle(&core).await;
+    assert_eq!(*prompts.lock().unwrap(), ["opening"], "the raced row was not delivered");
+    assert_eq!(queue_texts(&core), ["first", "second"], "the raced row is back at the head");
+    assert_eq!(user_message_id(&core, "first"), None);
+    assert!(archived(&core), "the refused dispatch did not un-archive the chat");
+    core.sessions.agent_tokens().manager_status().set_test_hook(None);
+
+    core.workspace.set_chat_archived(CHAT, false).unwrap();
+    run_turns(&harness, &prompts, &["opening", "first", "second"]).await;
+    expect_user_messages(&core, ["opening", "first", "second"]).await;
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}
+
+/// An un-archive racing a new send: the row from before the archive and the
+/// new one each reach the agent once, in queue order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unarchive_racing_a_send_delivers_each_row_once_in_order() {
+    let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
+    archive_with_queued_rows(&core, &harness, &prompts, &["first"]).await;
+    let workspace = core.workspace.clone();
+    let restore = tokio::task::spawn_blocking(move || workspace.set_chat_archived(CHAT, false).unwrap());
+    let host = core.doc_host.clone();
+    let send = tokio::task::spawn_blocking(move || host.queue_message(CHAT, "later", Vec::new()).unwrap());
+    let (restored, sent) = tokio::join!(restore, send);
+    restored.unwrap();
+    sent.unwrap();
+    assert!(!archived(&core));
+    run_turns(&harness, &prompts, &["opening", "first", "later"]).await;
+    assert!(queue_texts(&core).is_empty());
+    expect_user_messages(&core, ["opening", "first", "later"]).await;
+    let _ = harness.finish.send(());
+    core.shutdown().await;
+}

@@ -212,6 +212,10 @@ pub(crate) struct QueuedSteer {
     /// it. The transcript note carries this, never the folded prompt, whether
     /// it is written inline or after a quota gate admits the turn.
     pub note: Option<String>,
+    /// Set on a row the queue drain took: an explicit archive holds it rather
+    /// than being undone by it (`DocHost::explicit_archive_time`). A row the
+    /// user sent with Send now or Steer now revives the chat as a send does.
+    pub hold_while_archived: bool,
 }
 
 impl QueuedSteer {
@@ -1747,7 +1751,22 @@ impl SessionsEngine {
                 if chat.is_side_chat() {
                     return Err(EngineError::Other("this side chat was archived; it does not run again".into()));
                 }
-                workspace.set_chat_archived(chat_id, false)?;
+                // A row the queue drain took waits out an explicit archive
+                // that landed after the drain checked. The check and the
+                // restore share the archive transition lock, so an archive
+                // either holds the row here or lands after the restore, as an
+                // archive of a running chat.
+                if queued.as_ref().is_some_and(|queued| queued.hold_while_archived) {
+                    let doc_host = self.inner.doc_host();
+                    let archive_stands = || {
+                        doc_host.as_ref().is_some_and(|host| host.explicit_archive_time(chat_id).is_some())
+                    };
+                    if !workspace.unarchive_unless(chat_id, archive_stands)? {
+                        return Err(EngineError::ArchivedHold);
+                    }
+                } else {
+                    workspace.set_chat_archived(chat_id, false)?;
+                }
             }
         }
         let user_retry = retry_error.is_some();
@@ -2454,7 +2473,7 @@ impl SessionsEngine {
                 Some((pin, confirmed)) => (Some(pin), confirmed),
                 None => (live_pin, false),
             };
-            QueuedSteer { item, pin, reset_confirmed, note: None }
+            QueuedSteer { item, pin, reset_confirmed, note: None, hold_while_archived: false }
         });
         if from_queue {
             self.inner.admit_recovered_steer(chat_id, handle.doc(), user_id)?;

@@ -4288,6 +4288,32 @@ impl WorkspaceHost {
         }
     }
 
+    /// Restore an archived `chat_id` unless `keep_archived` says its archive
+    /// stands. Decided under the archive transition lock that every archive
+    /// takes, so an archive is either seen by `keep_archived` or lands after
+    /// the restore. `false` when the archive stands; `true` when the chat was
+    /// restored or was not archived.
+    pub(crate) fn unarchive_unless(
+        &self,
+        chat_id: &str,
+        keep_archived: impl FnOnce() -> bool,
+    ) -> Result<bool, EngineError> {
+        let changed = {
+            let _transition = lock(&self.inner.chat_archive_transition);
+            if !self.chat(chat_id)?.is_some_and(|chat| chat.archived) {
+                return Ok(true);
+            }
+            if keep_archived() {
+                return Ok(false);
+            }
+            let hook = lock(&self.inner.before_chat_unarchive).clone();
+            if let Some(hook) = hook { hook(chat_id).map_err(EngineError::Other)?; }
+            self.mutate(|doc| doc.set_chat_archived(chat_id, false))?
+        };
+        if changed { self.inner.publish(); }
+        Ok(true)
+    }
+
     /// Archive a chat unless `keep` finds it in use. Takes the archive
     /// transition lock and then the chat's work ingress, the order every other
     /// archive path uses, so `keep` sees a command admitted up to this point.
