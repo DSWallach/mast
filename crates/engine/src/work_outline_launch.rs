@@ -280,6 +280,17 @@ const WORK_BRANCH_PREFIX: &str = "work/";
 /// successors before it reuses the last one.
 pub(crate) const MAX_HAND_OFF_ATTEMPTS: u32 = 32;
 
+/// The operation of fresh attempt `n` of hand-off `operation`.
+fn hand_off_attempt(operation: &str, n: u32) -> String {
+    derive_id(operation, &format!("hand-off-attempt-{n}"))
+}
+
+/// Every operation a hand-off with `operation` can run under: its own, then
+/// each fresh attempt in order.
+pub(crate) fn hand_off_attempts(operation: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(operation.to_owned()).chain((1..=MAX_HAND_OFF_ATTEMPTS).map(move |n| hand_off_attempt(operation, n)))
+}
+
 /// Rename a new worker worktree's branch `<slug>` to `work/<slug>`.
 fn move_to_work_branch(worktree: &Path, slug: &str) -> Result<(), String> {
     let target = format!("{WORK_BRANCH_PREFIX}{slug}");
@@ -1748,21 +1759,21 @@ impl WorkItemLaunchService {
             .as_ref()
             .filter(|role| role.role == mast_proto::StandingRoleKind::Manager);
         let submitted_hash = launch_inputs_hash(&successor, origin.archive_choice());
+        // A retry of a hand-off that committed replays it: the key's own
+        // successor, or the successor of a fresh attempt the same key ran
+        // after an earlier successor died (see `live_hand_off_attempt`).
         if !swap
-            && self.workspace.superseded_by(source).as_deref() == Some(requested_successor.as_str())
+            && let Some(to) = self.workspace.superseded_by(source)
+            && let Some(attempt) = hand_off_attempts(&p.operation_id).find(|attempt| derive_id(attempt, roles::CHAT) == to)
             && self
                 .workspace
-                .standing_role_of_chat(&requested_successor)
+                .standing_role_of_chat(&to)
                 .is_some_and(|role| role.role == mast_proto::StandingRoleKind::Manager)
             && self.operation_claimed(&p.operation_id)
+            && self.operation_claimed(&attempt)
         {
             self.claim_inputs(&p.operation_id, &submitted_hash)?;
-            return self.finish_committed_manager_handoff(
-                wakes,
-                source,
-                &requested_successor,
-                &p.operation_id,
-            );
+            return self.finish_committed_manager_handoff(wakes, source, &to, &attempt);
         }
         let mut legacy_recovery = false;
         let tokens = self.sessions.agent_tokens();
@@ -4210,7 +4221,7 @@ No active workers.");
             if !dead {
                 return attempt;
             }
-            attempt = derive_id(operation_id, &format!("hand-off-attempt-{n}"));
+            attempt = hand_off_attempt(operation_id, n);
         }
         attempt
     }

@@ -5482,9 +5482,7 @@ pub struct OrchestratorSuccessor {
 /// the successor of each fresh attempt a same-key retry may run (see
 /// `WorkOutlineLaunch::live_hand_off_attempt`).
 pub(crate) fn hand_off_successors(operation: &str) -> impl Iterator<Item = String> + '_ {
-    std::iter::once(operation.to_owned())
-        .chain((1..=crate::work_outline_launch::MAX_HAND_OFF_ATTEMPTS).map(move |n| derive_id(operation, &format!("hand-off-attempt-{n}"))))
-        .map(|attempt| derive_id(&attempt, roles::CHAT))
+    crate::work_outline_launch::hand_off_attempts(operation).map(|attempt| derive_id(&attempt, roles::CHAT))
 }
 
 pub(crate) struct RoleMove {
