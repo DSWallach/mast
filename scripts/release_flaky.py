@@ -153,6 +153,28 @@ def stop(signum, _frame):
     sys.exit(128 + signum)
 
 
+# Cargo's report of a test binary that died: "process didn't exit successfully: `...` (signal: 6, SIGABRT)".
+CRASH_RE = re.compile(r"\(signal: \d+")
+
+
+def terminal(suite, what, code, text, timed_out):
+    """The exit code for an attempt that must end the step, or None when the attempt only passed or
+    failed normally. A timeout, a run killed by a signal and a test binary that crashed are terminal
+    on every attempt (first run or retry): retrying them could turn a crash into a pass."""
+    if timed_out:
+        print(f"{suite}: {what} timed out; the suite deadline covers the run and every retry, so "
+              "the step fails", file=sys.stderr)
+        return TIMED_OUT
+    if code < 0:
+        print(f"{suite}: {what} was killed by signal {-code}; the step fails", file=sys.stderr)
+        return 128 - code
+    if CRASH_RE.search(text):
+        print(f"{suite}: {what}: a test binary crashed (killed by a signal); the step fails",
+              file=sys.stderr)
+        return code or 1
+    return None
+
+
 def cmd_libtest(argv):
     if len(argv) < 5 or argv[4] != "--" or "--" not in argv[5:]:
         sys.exit("usage: release_flaky.py libtest LIST SUITE RETRIES TIMEOUT -- CARGO_TEST_ARGS... -- [LIBTEST_ARGS...]")
@@ -164,20 +186,16 @@ def cmd_libtest(argv):
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, stop)
     code, text, timed_out = run(cargo + ["--"] + test_args, deadline)
-    if timed_out:
-        print(f"{suite}: timed out after {argv[3]}s; the step fails and is not retried",
-              file=sys.stderr)
-        return TIMED_OUT
+    end = terminal(suite, "the run", code, text, timed_out)
+    if end is not None:
+        return end
     if code == 0:
         return 0
-    if code < 0:
-        print(f"{suite}: killed by signal {-code}; not retrying", file=sys.stderr)
-        return 128 - code
     failed = libtest_failures(text)
     if not failed:
-        # A build error, a crash or a timeout: nothing to retry test by test.
-        print(f"{suite}: exit {code} without a complete list of failed tests (build error, crash or "
-              "timeout); not retrying", file=sys.stderr)
+        # A build error, or a binary that did not report: nothing to retry test by test.
+        print(f"{suite}: exit {code} without a complete list of failed tests (build error, or a "
+              "test binary that did not report); not retrying", file=sys.stderr)
         return code
     budget = [n for n in failed if BUDGET_RE.search(n)]
     if budget:
@@ -185,26 +203,24 @@ def cmd_libtest(argv):
               file=sys.stderr)
         return code
     # Rerun each failure alone (fresh process, one thread), keeping the libtest flags but not the
-    # name filters: --exact NAME selects exactly that test.
+    # name filters: --exact NAME selects exactly that test. Each flaky pass is recorded as soon as
+    # it happens, so a later terminal attempt cannot lose it from the FLAKY: section.
     flags = [a for a in test_args if a.startswith("-")]
-    flaky, hard = [], []
+    hard = []
     for name in failed:
         for attempt in range(2, retries + 2):
             print(f"\n{suite}: RETRY {attempt - 1}/{retries} {name}", flush=True)
             rcode, rtext, timed_out = run(cargo + ["--"] + flags + ["--exact", name], deadline)
-            if timed_out:
-                print(f"{suite}: timed out during the retries of {name}; the suite deadline is "
-                      "shared by the run and its retries, so the step fails", file=sys.stderr)
-                return TIMED_OUT
+            end = terminal(suite, f"retry {attempt - 1} of {name}", rcode, rtext, timed_out)
+            if end is not None:
+                return end
             # Exit 0 alone is not enough: a filter that matched nothing also exits 0.
             if rcode == 0 and re.search(rf"^test {re.escape(name)} \.\.\. ok$", rtext, re.M):
-                flaky.append({"suite": suite, "name": name, "attempts": attempt})
+                append(list_path, [{"suite": suite, "name": name, "attempts": attempt}])
+                print(f"{suite}: FLAKY {name} passed on attempt {attempt}")
                 break
         else:
             hard.append(name)
-    append(list_path, flaky)
-    for entry in flaky:
-        print(f"{suite}: FLAKY {entry['name']} passed on attempt {entry['attempts']}")
     if hard:
         print(f"{suite}: failed on every attempt: {' '.join(hard)}", file=sys.stderr)
         return code

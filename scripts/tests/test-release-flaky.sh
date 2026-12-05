@@ -148,7 +148,86 @@ out="$(L signaled "$tmp/lsg" 2>&1)"; code=$?
 lacks "$out" "RETRY" "libtest: a run killed by a signal is not retried"
 out="$(L slowretry "$tmp/lsr" 5 2>&1)"; code=$?
 [ $code = 124 ] && ok "libtest: one deadline covers the run and its retries" || bad "libtest slowretry exit $code"
-has "$out" "timed out during the retries of a::two" "libtest: says the retries ran out of time"
+has "$out" "of a::two timed out" "libtest: says the retries ran out of time"
+
+# --- Every exit path of `libtest`, table-driven. planfake plays one outcome per invocation from
+# FAKE_PLAN (first run, then each retry in order), so a row describes a whole step.
+# First-run outcomes: pass | fail2 (a::two fails) | fail23 (a::two and a::three fail) | crash (a
+# binary dies, Cargo reports the signal) | crashsum (complete summary plus a crashed binary) |
+# signal (the run is killed) | hang | stuck (a child holds stdout) | prebanner | budget.
+# Retry outcomes: ok | fail | nomatch (exit 0, no test ran) | crash | signal | hang.
+cat > "$tmp/planfake" <<'SH'
+#!/usr/bin/env bash
+n=$(( $(cat "$FAKE_STATE" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE_STATE"
+IFS=: read -ra plan <<< "$FAKE_PLAN"; what="${plan[$((n - 1))]:-fail}"
+all="$*"; name="${all##* --exact }"; name="${name%% *}"
+R() { printf '     Running %s (target/debug/deps/%s-0123)\n' "$1" "$1"; }
+fails() { # fails NAME... : one binary whose listed tests failed
+  R unittests; printf 'running %s tests\ntest a::one ... ok\n' $(( $# + 1 ))
+  for t; do echo "test $t ... FAILED"; done
+  printf '\nfailures:\n'; for t; do echo "    $t"; done
+  printf '\ntest result: FAILED. 1 passed; %s failed; 0 ignored\n\n' $#; }
+crashmsg() { printf "error: test failed, to rerun pass \`--bin mast\`\n\nCaused by:\n  process didn't exit successfully: \`target/debug/deps/mast-0123\` (signal: 6, SIGABRT)\n"; }
+case "$what" in
+  pass) R unittests; printf 'running 1 test\ntest a::one ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n'; exit 0 ;;
+  fail2) fails a::two; exit 101 ;;
+  fail23) fails a::two a::three; exit 101 ;;
+  crash) R unittests; printf 'running 2 tests\ntest a::one ... ok\n'; crashmsg; exit 101 ;;
+  crashsum) fails a::two; crashmsg; exit 101 ;;
+  prebanner) fails a::two; R first_run; echo "error: test failed, to rerun pass \`--test first_run\`"; exit 101 ;;
+  budget) fails ui::retries_stay_within_a_budget; exit 101 ;;
+  signal) fails a::two; kill -ABRT $$ ;;
+  hang) fails a::two; sleep 30; exit 101 ;;
+  stuck) fails a::two; ( exec sleep 30 ) & exit 101 ;;
+  ok) R unittests; printf 'running 1 test\ntest %s ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n' "$name"; exit 0 ;;
+  nomatch) R unittests; printf 'running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored\n'; exit 0 ;;
+  fail) R unittests; printf 'running 1 test\ntest %s ... FAILED\n\nfailures:\n    %s\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n' "$name" "$name"; exit 101 ;;
+  # A retry that crashes after its test line: Cargo exits 101 and reports the signal.
+  rcrash) R unittests; printf 'running 1 test\ntest %s ... ' "$name"; echo; crashmsg; exit 101 ;;
+esac
+echo "planfake: unknown outcome $what"; exit 2
+SH
+chmod +x "$tmp/planfake"
+# plan | timeout | exit | flaky recorded | retries run | what the row checks
+while IFS='|' read -r plan secs want_code want_flaky want_retries label; do
+  [ -z "$plan" ] && continue
+  rm -f "$tmp/pstate" "$tmp/plist"
+  start=$SECONDS
+  out="$(FAKE_STATE="$tmp/pstate" FAKE_PLAN="$plan" H libtest "$tmp/plist" ui 2 "$secs" -- "$tmp/planfake" -- --test-threads=1 2>&1)"; code=$?
+  took=$((SECONDS - start))
+  got_flaky=$( [ -s "$tmp/plist" ] && wc -l < "$tmp/plist" || echo 0); got_flaky=$((got_flaky))
+  got_retries=$(grep -c "RETRY" <<< "$out")
+  summary="$(H report "$tmp/plist" 3 2>&1)"
+  if [ "$code" = "$want_code" ] && [ "$got_flaky" = "$want_flaky" ] && [ "$got_retries" = "$want_retries" ] \
+     && [ $took -lt $((secs + 10)) ] && grep -q "FLAKY: $want_flaky test(s)" <<< "$summary"; then
+    ok "path [$plan]: $label"
+  else
+    bad "path [$plan] $label: exit $code (want $want_code), flaky $got_flaky (want $want_flaky), retries $got_retries (want $want_retries), ${took}s"
+    printf '%s\n' "$out" | sed 's/^/    /' | tail -15
+  fi
+done <<'ROWS'
+pass|60|0|0|0|clean pass
+fail2:ok|60|0|1|1|flaky: passes on retry 1
+fail2:fail:ok|60|0|1|2|flaky: passes on retry 2
+fail2:fail:fail|60|101|0|2|hard failure after every retry
+fail2:nomatch:nomatch|60|101|0|2|a retry that runs no test is not a pass
+fail2:nomatch:ok|60|0|1|2|a retry that runs no test, then a real pass
+fail23:ok:ok|60|0|2|2|two flaky tests in one binary
+fail23:fail:fail:ok|60|101|1|3|one hard, one flaky: fails, the flaky pass still recorded
+crash|60|101|0|0|crash on the first run: no retry
+crashsum|60|101|0|0|crash reported beside a complete summary: no retry
+prebanner|60|101|0|0|binary exits before its banner: no retry
+budget|60|101|0|0|budget failure: no retry
+signal|60|134|0|0|first run killed by a signal: no retry
+hang|2|124|0|0|first run hangs: timeout, no retry
+stuck|2|124|0|0|a child holds stdout: timeout, no retry
+fail2:rcrash:ok|60|101|0|1|crash on retry 1 is terminal: retry 2 never runs
+fail2:signal:ok|60|134|0|1|retry killed by a signal is terminal
+fail2:hang|3|124|0|1|retry hangs: timeout
+fail23:ok:rcrash|60|101|1|2|crash on a later test's retry keeps the earlier flaky pass
+fail23:ok:hang|4|124|1|2|timeout on a later test's retry keeps the earlier flaky pass
+ROWS
+# Missing JUnit is the other way a run could lose its flaky list; `junit` covers it above.
 
 # --- End to end: run_release_tests.sh --all in a throwaway repo with a mock cargo.
 repo="$tmp/repo"; mkdir -p "$repo/scripts/tests" "$repo/crates/core" "$repo/bin"
