@@ -822,7 +822,7 @@ pub fn suggest_rule(request: &PermissionRequest) -> Option<String> {
         // One rule can't cover a request that reads some paths and changes
         // others (`Edit` doesn't cover reads), so a mixed one gets none.
         PermissionRequest::File { access, paths, path_access } => {
-            if path_access.iter().any(|a| *a == FileAccess::Read) && path_access.iter().any(|a| *a != FileAccess::Read) {
+            if path_access.contains(&FileAccess::Read) && path_access.iter().any(|a| *a != FileAccess::Read) {
                 None
             } else {
                 suggest_file_rule(*access, paths)
