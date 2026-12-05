@@ -201,6 +201,7 @@ impl Overview {
     }
 
     /// Hold the digest card open regardless of the pointer (previews).
+    #[cfg(feature = "snapshot")]
     pub(crate) fn pin_mast_manager_digest(&mut self, pinned: bool, cx: &mut Context<Self>) {
         self.mast_manager_hover.pinned = pinned;
         cx.notify();

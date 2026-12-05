@@ -56,6 +56,7 @@ impl GeneralPage {
     }
 
     /// Show the "Change chat…" list (previews).
+    #[cfg(feature = "snapshot")]
     pub(crate) fn open_change_list(&mut self, cx: &mut Context<Self>) {
         self.choosing = true;
         cx.notify();
