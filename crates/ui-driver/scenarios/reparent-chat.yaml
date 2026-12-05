@@ -22,14 +22,20 @@ steps:
     caption: Filter the targets by typing.
   - expect:
       visible: "#move-under-target-chat-f893a2eefb32555e"
+      not_visible: "#move-under-target-chat-beeb8da1658eec67"
     criterion: reparent-chat.7
-    caption: The Lead still matches the filter.
+    caption: The Lead still matches the filter, and the Manager (the current parent) is filtered out.
   - key: "escape"
     caption: Escape closes the pop-up and leaves the menu open.
   - expect:
       not_visible: "#move-under-menu"
     criterion: reparent-chat.8
     caption: The pop-up is closed.
+  - hover: "#outline-menu-move-under"
+    caption: Rest the pointer on the Move under line again.
+  - expect:
+      not_visible: "#move-under-menu"
+    caption: Hovering the line straight after Escape doesn't reopen the pop-up.
   - expect:
       visible: "#outline-menu-detach-from-parent"
     criterion: reparent-chat.3
@@ -40,7 +46,7 @@ steps:
       not_visible: "button[name='Retry after failure']"
     criterion: reparent-chat.4
     caption: The worker has no parent or work item now, so its row no longer nests under the Manager.
-  - right_click: "#outline-row-manager:space-910a2dec89025cc1:d927b2df6cedf5cd1de2bec17f695966"
+  - right_click: "button[name='Review the workspace']"
     caption: Open the Manager's row menu.
   - expect:
       not_visible: "#outline-menu-move-under"

@@ -623,6 +623,7 @@ impl AgentToolsLaunch {
             claude_worker_setting_sources: None,
             tool_policy: None,
             autonomous_leaf: false,
+            keep_user_mast_servers: false,
             server_name: agent_tools::SERVER_NAME.into(),
             command: self.command.clone(),
             args: self.args.clone(),
@@ -1345,6 +1346,16 @@ impl CallContext<'_> {
         Ok(agent_tools::operation_id(&self.grant.chat_id, &derive()?))
     }
 
+    /// The operation id for the caller's key or, when it is omitted, for a
+    /// [`agent_tools::turn_idempotency_key`] that also takes `state` (see
+    /// [`agent_tools::STATE_KEY_TOOLS`]): a repeat in one turn replays only
+    /// while that state is unchanged.
+    fn state_operation_id(&self, tool: &str, arguments: &Value, state: &[&str]) -> Result<String, AgentToolError> {
+        self.operation_id_or_derived(arguments, || {
+            Ok(agent_tools::turn_idempotency_key(tool, &self.grant.chat_id, &self.grant.run_id, arguments, state))
+        })
+    }
+
     /// A registry row's numeric field as text (`""` when absent): the state
     /// a derived key depends on, so a later call never replays an older one.
     fn row_stamp(&self, kind: &str, id: &str, field: &str) -> String {
@@ -1435,6 +1446,34 @@ enum ReservedCard {
 
 /// Dedupe keys only the engine's own build approval cards may use.
 const BUILD_APPROVAL_KEY_PREFIX: &str = "build:";
+
+/// How long `bind_chat_worktree` waits for its git probes.
+const BIND_WORKTREE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs `work` on a thread of its own and waits at most `timeout` for it.
+/// `None` when it did not finish in time (or could not start); the thread is
+/// left to finish on its own, since a blocked git call cannot be cancelled.
+pub(crate) fn run_with_deadline<T: Send + 'static>(
+    name: &str,
+    timeout: std::time::Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .map_err(|error| tracing::warn!(%error, name, "cannot start a deadline thread"))
+        .ok()?;
+    match rx.recv_timeout(timeout) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            tracing::warn!(name, timeout_secs = timeout.as_secs(), "gave up waiting");
+            None
+        }
+    }
+}
 
 pub(crate) fn is_build_approval_key(key: &str) -> bool {
     key.trim_start().starts_with(BUILD_APPROVAL_KEY_PREFIX)
@@ -1624,9 +1663,10 @@ impl AgentToolsService {
         let kind = match arguments.get("kind").and_then(Value::as_str).map(str::trim) {
             None | Some("") | Some("scheduled-results") => crate::briefing::BriefingKind::ScheduledResults,
             Some(mast_proto::MANAGER_STATUS_KIND) => crate::briefing::BriefingKind::ManagerStatus,
+            Some("edition") => return self.briefing_edition(&caller.space_id, arguments),
             Some(other) => {
                 return Err(AgentToolError::invalid(format!(
-                    "kind must be scheduled-results or manager-status, not {other:?}"
+                    "kind must be scheduled-results, manager-status or edition, not {other:?}"
                 )));
             }
         };
@@ -1674,6 +1714,44 @@ impl AgentToolsService {
             "briefings": entries.iter().map(crate::briefing::BriefingEntry::to_json).collect::<Vec<_>>(),
             "needYou": need_you,
         }))
+    }
+
+    /// `briefing_read {kind: "edition"}`: one Daily Briefing edition.
+    /// `briefing` is `global`, `space:<id>` for the caller's own Space, or
+    /// absent for the caller's Space; `date` is `YYYY-MM-DD`, today by
+    /// default. The Global edition is assembled on this device; a Space
+    /// edition is the stored one. An edition is at most 64 KB (D6), well
+    /// under the single-briefing content limit.
+    fn briefing_edition(&self, space_id: &str, arguments: &Value) -> Result<Value, AgentToolError> {
+        let date = match arguments.get("date").and_then(Value::as_str).map(str::trim).filter(|d| !d.is_empty()) {
+            None => None,
+            Some(text) => Some(chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|_| {
+                AgentToolError::invalid(format!("date must be YYYY-MM-DD, not {text:?}"))
+            })?),
+        };
+        let own = format!("space:{space_id}");
+        let briefing = arguments
+            .get("briefing")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .unwrap_or(own.as_str());
+        let now = chrono::Utc::now().timestamp_millis();
+        let edition = if briefing == mast_proto::briefing::GLOBAL_BRIEFING_KEY {
+            Some(crate::briefing_sync::global_edition_for_space(&self.workspace, space_id, date, now))
+        } else if briefing == own {
+            crate::briefing_sync::space_edition(&self.workspace, space_id, date, now)
+                .map_err(AgentToolError::invalid)?
+        } else {
+            return Err(AgentToolError::invalid(format!(
+                "briefing must be \"global\" or {own:?} (the caller's Space), not {briefing:?}"
+            )));
+        };
+        let edition = edition.map(|mut edition| {
+            crate::briefing_sync::fit_edition(&mut edition);
+            edition
+        });
+        Ok(json!({ "briefing": briefing, "edition": edition }))
     }
 
     fn artifact_call(
@@ -2048,18 +2126,49 @@ impl AgentToolsService {
             _ => {}
         }
         let context = self.call_context(params)?;
-        let arguments = agent_tools::normalize_arguments(&params.tool, &params.arguments);
+        let mut arguments = agent_tools::normalize_arguments(&params.tool, &params.arguments);
+        // A mutation that omits its key gets one derived from the call, the
+        // chat and the turn: a same-turn retry replays, a later turn is new.
+        agent_tools::fill_turn_idempotency_key(
+            &params.tool,
+            &context.grant.chat_id,
+            &context.grant.run_id,
+            &mut arguments,
+        );
+        // A command run without a key gets a fresh one, returned in its
+        // state: the same command twice in one turn runs twice.
+        if params.tool == tools::RUN_COMMAND
+            && !agent_tools::has_explicit_key(&arguments)
+            && let Some(object) = arguments.as_object_mut()
+        {
+            object.remove("idempotencyKey");
+            object.insert(
+                "idempotencyKey".into(),
+                Value::String(format!("run-{}", uuid::Uuid::new_v4().simple())),
+            );
+        }
         // Reminder tracking is disabled along with the watcher. In particular,
         // ordinary tool calls must not retain per-chat state indefinitely.
         let result = self.dispatch(&context, &params.tool, &arguments);
-        result
-            .map_err(|error| match error {
-                AgentToolError::Refused {
-                    code: AgentToolErrorCode::Invalid,
-                    message,
-                } => AgentToolError::invalid(agent_tools::with_usage(&params.tool, &message)),
-                other => other,
-            })
+        result.map_err(|error| match error {
+            AgentToolError::Refused {
+                code: AgentToolErrorCode::Invalid,
+                message,
+            } => AgentToolError::invalid(agent_tools::with_usage(&params.tool, &message)),
+            AgentToolError::WorkOutline(mut error)
+                if error.code == mast_proto::WorkOutlineErrorCode::Invalid =>
+            {
+                error.message = agent_tools::with_usage(&params.tool, &error.message);
+                AgentToolError::WorkOutline(error)
+            }
+            AgentToolError::Artifact(mut error)
+                if error.code == mast_proto::ArtifactErrorCode::Invalid =>
+            {
+                error.message = agent_tools::with_usage(&params.tool, &error.message);
+                AgentToolError::Artifact(error)
+            }
+            other => other,
+        })
     }
 
     /// Admit a mutation the MCP server runs for an agent through the engine
@@ -2380,7 +2489,6 @@ impl AgentToolsService {
     /// Queue a validated argv. A Space `ApprovalRule` match queues it at once (and counts as a rule
     /// use); otherwise it waits in `awaiting_approval` behind an Approve Required Action.
     fn build_enqueue(&self, context: &CallContext, jobs: &crate::build_jobs::BuildJobs, arguments: &Value) -> Result<Value, AgentToolError> {
-        let op_id = context.operation_id(arguments)?;
         let string_list = |key: &str| arguments.get(key).and_then(Value::as_array)
             .map(|items| items.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>());
         let argv = string_list("argv").flatten().ok_or_else(|| AgentToolError::invalid("argv must be an array of strings"))?;
@@ -2408,6 +2516,11 @@ impl AgentToolsService {
             return Err(AgentToolError::invalid("label cannot contain control, bidirectional or invisible characters"));
         }
         let cwd_text = cwd.to_string_lossy().into_owned();
+        // An omitted key derives from the call, the turn and the commit
+        // checked out in cwd: a retry replays, a re-enqueue after a new
+        // commit is a new job.
+        let checked_out = checked_out_commit(&cwd).unwrap_or_default();
+        let op_id = context.state_operation_id("build_enqueue", arguments, &[&cwd_text, &checked_out])?;
         let sessions = lock(&self.sessions).clone();
         let rule = sessions.as_ref().and_then(|s| s.match_build_rule(&context.grant.chat_id, &argv, &cwd_text));
         if rule.is_none() && context.current_item_id().is_none() {
@@ -2742,7 +2855,9 @@ impl AgentToolsService {
     }
 
     /// `bind_chat_worktree`: record a worktree as the calling Chat's diff
-    /// target. Blocking git runs inline (this is already on a blocking thread).
+    /// target. Its git probes run on their own thread with a deadline
+    /// ([`BIND_WORKTREE_TIMEOUT`]): a git that hangs (a stuck lock, a slow
+    /// filesystem) used to hold the call for 300 s and more.
     fn bind_chat_worktree(
         &self,
         context: &CallContext,
@@ -2770,19 +2885,27 @@ impl AgentToolsService {
             )
         })?;
         let chat_id = &context.grant.chat_id;
-        let outcome = diff_targets
-            .bind(
-                chat_id,
-                path,
-                ChatDiffTargetSource::Agent,
-                operation_id.as_deref(),
-            )
-            .map_err(|e| match e {
-                DiffTargetError::NotLocal { .. } => {
-                    AgentToolError::refused(AgentToolErrorCode::Forbidden, e.to_string())
-                }
-                other => AgentToolError::invalid(other.to_string()),
-            })?;
+        let bind = {
+            let (chat_id, path, operation_id) = (chat_id.clone(), path.to_owned(), operation_id.clone());
+            move || diff_targets.bind(&chat_id, &path, ChatDiffTargetSource::Agent, operation_id.as_deref())
+        };
+        let Some(result) = run_with_deadline("bind-chat-worktree", BIND_WORKTREE_TIMEOUT, bind) else {
+            return Err(AgentToolError::refused(
+                AgentToolErrorCode::Internal,
+                format!(
+                    "bind_chat_worktree gave up after {} s: git did not answer for {path} (a stuck \
+                     index.lock or a slow disk?). The bind may still finish in the background; check \
+                     `git -C {path} status` and call bind_chat_worktree again with the same arguments.",
+                    BIND_WORKTREE_TIMEOUT.as_secs()
+                ),
+            ));
+        };
+        let outcome = result.map_err(|e| match e {
+            DiffTargetError::NotLocal { .. } => {
+                AgentToolError::refused(AgentToolErrorCode::Forbidden, e.to_string())
+            }
+            other => AgentToolError::invalid(other.to_string()),
+        })?;
         Ok(json!({
             "chatId": chat_id,
             "path": outcome.path,
@@ -3265,7 +3388,12 @@ impl AgentToolsService {
         if status.is_none() && !waiting_changed {
             return Err(AgentToolError::invalid("Provide status or waitingUntil"));
         }
-        let operation_id = if waiting_changed { context.operation_id(arguments)? } else { context.operation_id_or_derived(arguments, || {
+        // A waiting change derives per turn and the item's updatedAt: a
+        // retry replays, but set, clear, set in one turn sets it again.
+        let operation_id = if waiting_changed {
+            let updated = context.row_stamp(mast_doc::work_outline::KIND_WORK_ITEMS, &target, "updatedAt");
+            context.state_operation_id(tools::SET_STATUS, arguments, &[&target, &updated])?
+        } else { context.operation_id_or_derived(arguments, || {
             let updated = context.row_stamp(
                 mast_doc::work_outline::KIND_WORK_ITEMS,
                 &target,
@@ -3369,7 +3497,8 @@ impl AgentToolsService {
                         .and_then(Value::as_str)
                         .unwrap_or("<unlabeled>");
                     return Err(AgentToolError::invalid(format!(
-                        "invalid link {index} '{label}'; allowed target types: artifact, file, diff, pr, chat, url"
+                        "invalid link {index} '{label}'; allowed target types: artifact, file, diff, pr, chat, url; {}",
+                        mast_proto::work_outline_user_actions::REQUEST_LINK_SHAPES
                     )));
                 }
             }
@@ -3523,8 +3652,9 @@ impl AgentToolsService {
                 };
             if !valid {
                 return Err(AgentToolError::invalid(format!(
-                    "invalid link '{}'; allowed target types: artifact, file, diff, pr, chat, url; example: {{\"label\":\"Changes\",\"target\":{{\"type\":\"diff\",\"branch\":\"feature\"}}}}",
-                    link.label
+                    "invalid link '{}'; allowed target types: artifact, file, diff, pr, chat, url; {}",
+                    link.label,
+                    mast_proto::work_outline_user_actions::REQUEST_LINK_SHAPES
                 )));
             }
         }
@@ -3920,7 +4050,48 @@ impl AgentToolsService {
             "chatIds": chat_ids,
             "handoffSourceChatIds": handoff_sources,
             "managerChatIds": self.manager_scope_chats(context),
+            "enclosingManagerChatIds": self.enclosing_manager_chats(context),
         })
+    }
+
+    /// The chats a project Manager may message and read above its own
+    /// project: the current holder of the Manager role of every project that
+    /// strictly encloses it, the Space's enabled Space Manager, and its own
+    /// parent chat. Read live from the role registry, so a hand-off successor
+    /// is in and a superseded holder is out. Empty for anyone but a Manager.
+    /// Only message and read reach use it; archive and control reach never do.
+    fn enclosing_manager_chats(&self, context: &CallContext) -> Vec<String> {
+        let Some(root) = context.manager_scope.as_deref() else {
+            return Vec::new();
+        };
+        let space = &context.grant.space_id;
+        let snapshot = self.work_outline.snapshot(space);
+        let mut chats: Vec<String> = self
+            .workspace
+            .standing_roles()
+            .into_iter()
+            .filter(|role| match role.role {
+                mast_proto::StandingRoleKind::Manager => {
+                    role.scope_item_id != root && snapshot.is_within(&role.scope_item_id, root)
+                }
+                mast_proto::StandingRoleKind::SpaceManager => {
+                    role.is_enabled_space_manager() && role.scope_item_id == *space
+                }
+                _ => false,
+            })
+            .filter_map(|role| role.current_chat_id)
+            .collect();
+        chats.extend(
+            self.workspace
+                .chat(&context.grant.chat_id)
+                .ok()
+                .flatten()
+                .and_then(|chat| chat.parent_chat_id),
+        );
+        chats.retain(|id| *id != context.grant.chat_id);
+        chats.sort();
+        chats.dedup();
+        chats
     }
 
     /// Every chat assigned inside the caller's managed project, or that held a
@@ -4729,7 +4900,6 @@ impl AgentToolsService {
         }
         // The project itself stands for its worker destination, except when a
         // Manager starts that project's own Manager.
-        let mut args = args;
         if args.standing_role == Some(mast_proto::StandingRoleKind::Manager) {
             self.check_manager_launch(&context, &snapshot, &args.work_item_id)?;
         }
@@ -4822,6 +4992,7 @@ impl AgentToolsService {
             continues,
             requested_sandbox,
             requested_auto,
+            explicit_route: !(args.harness_omitted && args.model_omitted),
         })
     }
 
@@ -5238,6 +5409,9 @@ pub struct ChildLaunch {
     pub continues: Option<String>,
     pub requested_sandbox: Option<SandboxLevel>,
     pub requested_auto: Option<bool>,
+    /// The caller named the harness or the model: balanced failover keeps the
+    /// launch there while that provider is under its soft cap.
+    pub explicit_route: bool,
 }
 
 /// An authorized `hand_off_orchestrator` launch.
@@ -5474,6 +5648,19 @@ fn live_build_approval(state: crate::build_jobs::JobState, approval: Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_past_its_deadline_is_given_up_on_and_work_within_it_returns() {
+        let quick = run_with_deadline("quick", std::time::Duration::from_secs(5), || 7);
+        assert_eq!(quick, Some(7));
+        let started = std::time::Instant::now();
+        let stuck = run_with_deadline("stuck", std::time::Duration::from_millis(100), || {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            7
+        });
+        assert_eq!(stuck, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "the caller does not wait for the stuck work");
+    }
 
     #[test]
     fn a_build_cancelled_before_its_card_was_raised_replies_without_an_approval_id() {

@@ -620,8 +620,8 @@ impl Render for TokenUsagePage {
                             .w_full()
                             .flex()
                             .gap(gpui::px(12.0))
-                            .when(behavior.secondary_columns, |el| el.items_start())
-                            .when(!behavior.secondary_columns, |el| el.flex_col())
+                            .when(behavior.side_column, |el| el.items_start())
+                            .when(!behavior.side_column, |el| el.flex_col())
                             .child(div().flex_1().min_w_0().w_full().child(ledger))
                             .child(side),
                     );

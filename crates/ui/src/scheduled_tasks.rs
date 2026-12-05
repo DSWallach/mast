@@ -67,6 +67,9 @@ pub struct ScheduledTasksPage {
     /// The task whose Pause or Enable is in flight; its reply keeps the
     /// open editor's unsaved edits.
     toggling: Option<String>,
+    /// The stored definition a Pause or Enable was sent from, so the reply
+    /// can tell the host's normalising apart from the user's edits.
+    toggled_from: Option<ScheduledTaskDraft>,
     /// Where a click or key wants to take a definition with unsaved edits,
     /// while the guard asks.
     leaving: Option<table::Leave>,
@@ -135,6 +138,7 @@ impl ScheduledTasksPage {
             show_all_runs: false,
             table_width: Default::default(),
             toggling: None,
+            toggled_from: None,
             leaving: None,
             _observe: observe,
         };
@@ -428,12 +432,19 @@ impl ScheduledTasksPage {
                             p.finish_task_load(saved_id.as_deref(), cx);
                         }
                     }
-                    Err(e) => p.error = Some(e),
+                    Err(e) => p.fail_call(e),
                 }
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+    /// A request failed. A Pause or Enable in flight is over, so the next
+    /// reply (a Save, say) is not read as its answer.
+    fn fail_call(&mut self, error: String) {
+        self.toggling = None;
+        self.toggled_from = None;
+        self.error = Some(error);
     }
     fn show_cleanup_result(&mut self, cleanup: ScheduledRunCleanup, attempted_apply: bool) {
         if cleanup.applied {
@@ -2682,6 +2693,81 @@ mod tests {
             cx.debug_bounds("task-enabled").is_none(),
             "and has no second toggle in the editor"
         );
+    }
+
+    #[gpui::test]
+    fn a_toggle_the_host_normalises_is_not_an_edit(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (page, cx) = cx.add_window_view(|_, cx| ScheduledTasksPage::new(state, cx));
+        page.update(cx, |p, cx| {
+            let before = saved_task("brief", "Briefing", 1, true);
+            p.snapshot.tasks = vec![before.clone()];
+            p.edit(Some(before.clone()), cx);
+            assert!(!p.editor_dirty(cx));
+            // Pause sent from the stored draft; the host stores it with a
+            // field filled in that the old draft left unset.
+            p.toggling = Some("brief".into());
+            p.toggled_from = Some(before.draft.clone());
+            let mut after = saved_task("brief", "Briefing", 2, false);
+            after.draft.write_to_notion = Some(false);
+            p.snapshot.tasks = vec![after];
+            p.finish_task_load(Some("brief"), cx);
+            assert!(!p.editor.as_ref().unwrap().draft.enabled);
+            assert!(!p.editor_dirty(cx), "the host's normalising is not an edit");
+        });
+    }
+
+    #[gpui::test]
+    fn a_toggle_keeps_a_changed_setting_as_an_edit(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (page, cx) = cx.add_window_view(|_, cx| ScheduledTasksPage::new(state, cx));
+        page.update(cx, |p, cx| {
+            let before = saved_task("brief", "Briefing", 1, true);
+            p.snapshot.tasks = vec![before.clone()];
+            p.edit(Some(before.clone()), cx);
+            p.editor.as_mut().unwrap().draft.config.auto_approve = true;
+            p.toggling = Some("brief".into());
+            p.toggled_from = Some(before.draft.clone());
+            p.snapshot.tasks = vec![saved_task("brief", "Briefing", 2, false)];
+            p.finish_task_load(Some("brief"), cx);
+            let e = p.editor.as_ref().unwrap();
+            assert!(!e.draft.enabled && e.draft.config.auto_approve);
+            assert!(p.editor_dirty(cx), "the user's setting is still unsaved");
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_toggle_is_over(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (page, cx) = cx.add_window_view(|_, cx| ScheduledTasksPage::new(state, cx));
+        page.update(cx, |p, _| {
+            p.toggling = Some("brief".into());
+            p.toggled_from = Some(saved_task("brief", "Briefing", 1, true).draft);
+            p.fail_call("revision conflict".into());
+            assert!(p.toggling.is_none() && p.toggled_from.is_none());
+            assert_eq!(p.error.as_deref(), Some("revision conflict"));
+            assert!(!p.finish_toggle("brief"), "a later reply is not the toggle's");
+        });
+    }
+
+    #[gpui::test]
+    fn trailing_spaces_in_a_stored_name_are_not_an_edit(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let state = cx.new(|_| AppState::new());
+        let (page, cx) = cx.add_window_view(|_, cx| ScheduledTasksPage::new(state, cx));
+        page.update(cx, |p, cx| {
+            let mut task = saved_task("brief", "Briefing  ", 1, true);
+            task.draft.cwd = "/tmp ".into();
+            p.snapshot.tasks = vec![task.clone()];
+            p.edit(Some(task), cx);
+            assert!(!p.editor_dirty(cx));
+            let e = p.editor.as_ref().unwrap();
+            e.name.update(cx, |i, cx| i.set_text("Briefing 2".to_owned(), cx));
+            assert!(p.editor_dirty(cx));
+        });
     }
 
     #[gpui::test]

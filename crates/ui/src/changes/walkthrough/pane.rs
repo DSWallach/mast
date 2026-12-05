@@ -62,6 +62,12 @@ pub(super) fn risk_count(steps: &[ReviewStep]) -> usize {
         .count()
 }
 
+/// The risk chip's colour: warning when a step is flagged, the muted chip
+/// at 0 risks.
+pub(super) fn risk_tone(count: usize, warning: gpui::Hsla) -> Option<gpui::Hsla> {
+    (count > 0).then_some(warning)
+}
+
 /// A section chip: `5 steps` with words (Guided), `5` otherwise.
 pub(super) fn count_label(count: usize, singular: &str, plural: &str, words: bool) -> String {
     if !words {
@@ -244,7 +250,9 @@ impl Walkthrough {
     }
 
     /// An invisible layer that records the page width while it paints and
-    /// repaints when it changes, so a narrow page can stack the pane.
+    /// repaints when it changes, so a narrow page can stack the pane. Every
+    /// layout draws it (closed, docked and with no diff too), so the width
+    /// stays current when the pane opens or undocks.
     fn page_width_probe(&self, cx: &mut Context<Self>) -> AnyElement {
         let measured = self.pane.page_width.clone();
         let view = cx.entity_id();
@@ -275,7 +283,12 @@ impl Walkthrough {
         let behavior = theme.ui_style.behavior;
         let Some(diff) = diff else {
             // No diff loaded: the pane is the page.
-            return div().size_full().child(pane).into_any_element();
+            return div()
+                .size_full()
+                .relative()
+                .child(self.page_width_probe(cx))
+                .child(pane)
+                .into_any_element();
         };
         if self.pane.closed {
             let reopen = div()
@@ -294,13 +307,24 @@ impl Walkthrough {
                 .on_click(cx.listener(|this, _, _, cx| this.open_pane(cx)));
             return div()
                 .size_full()
+                .relative()
                 .flex()
                 .flex_col()
+                .child(self.page_width_probe(cx))
                 .child(reopen)
                 .child(div().flex_1().min_h_0().child(diff))
                 .into_any_element();
         }
         let split = self.pane.dock.layout(behavior.pane_dock, true);
+        if !split.is_docked() && self.pane.page_width.get() <= 0.0 {
+            // Not measured yet (the first paint): only the probe, so a
+            // narrow page never flashes the side layout before it stacks.
+            return div()
+                .size_full()
+                .relative()
+                .child(self.page_width_probe(cx))
+                .into_any_element();
+        }
         if !split.is_docked() && stacks(self.pane.page_width.get()) {
             // Narrow (the right sidebar): the pane above the diff, so the
             // diff keeps the full width.
@@ -367,8 +391,10 @@ impl Walkthrough {
             .child(div().flex_1().min_h_0().child(diff));
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
+            .child(self.page_width_probe(cx))
             .when(!expanded, |el| {
                 el.child(
                     div()
@@ -429,6 +455,13 @@ mod tests {
             step(ReviewRisk::High),
         ];
         assert_eq!(risk_count(&steps), 2);
+    }
+
+    #[test]
+    fn the_risk_chip_is_muted_at_zero_risks() {
+        let warning = gpui::hsla(0.1, 0.8, 0.5, 1.0);
+        assert_eq!(risk_tone(0, warning), None);
+        assert_eq!(risk_tone(2, warning), Some(warning));
     }
 
     #[test]

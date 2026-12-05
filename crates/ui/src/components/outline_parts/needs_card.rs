@@ -100,6 +100,28 @@ pub fn needs_card_actions(capped: bool, theme: &Theme) -> Div {
         })
 }
 
+/// [`needs_card_actions`] for the body `handle` tracks. The rule reads the
+/// body as measured on the last frame, so the row carries a probe that
+/// checks again once this frame's body is laid out and redraws `view` when
+/// the answer changed: a card that grows past the cap (or shrinks under it)
+/// gets its rule on the next frame rather than at the next unrelated redraw.
+pub fn needs_card_actions_for(handle: &gpui::ScrollHandle, view: gpui::EntityId, theme: &Theme) -> Div {
+    let drawn = needs_card_is_capped(handle);
+    let probe_handle = handle.clone();
+    needs_card_actions(drawn, theme).child(
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, _, cx| {
+                if needs_card_is_capped(&probe_handle) != drawn {
+                    cx.notify(view);
+                }
+            },
+        )
+        .absolute()
+        .size_0(),
+    )
+}
+
 /// Whether a body tracked by `handle` scrolled past the cap on the last
 /// frame it drew.
 pub fn needs_card_is_capped(handle: &gpui::ScrollHandle) -> bool {

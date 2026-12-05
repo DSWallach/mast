@@ -870,3 +870,47 @@ fn the_capped_body_scrolls_to_the_last_row_and_accepts_it(cx: &mut TestAppContex
     click(vcx, &accept);
     assert_eq!(harness.reviewed_ids(0), [format!("p{}", last - 40)], "Accept reviews exactly that row");
 }
+
+/// A project's card state (and its lease on the store) goes when its card does.
+#[gpui::test]
+fn a_card_that_leaves_the_list_drops_its_state(cx: &mut TestAppContext) {
+    let (harness, vcx) = harness(cx, true, quiet());
+    assert!(harness.list.read_with(vcx, |list, _| list.has_directive_card(API)));
+    let mut without = snapshot();
+    without.user_action_requests.clear();
+    harness.list.update(vcx, |list, cx| {
+        list.set_data(
+            vec![SpaceSnapshot { space_id: "s1".into(), label: "alpha".into(), snapshot: Arc::new(without) }],
+            Arc::default(),
+        );
+        cx.notify();
+    });
+    draw(vcx);
+    assert!(!drawn(vcx, &card_selector()));
+    assert!(!harness.list.read_with(vcx, |list, _| list.has_directive_card(API)), "the entry is dropped");
+}
+
+/// Review later, then Review again: the body starts at the top, not where it was left.
+#[gpui::test]
+fn reopening_a_card_resets_its_body_scroll(cx: &mut TestAppContext) {
+    let (harness, vcx) = harness(cx, true, long_card());
+    vcx.update(|_, cx| cx.set_global(Theme::default().with_ui_style(crate::ui_style::UiStyle::MINIMAL)));
+    harness.list.update(vcx, |_, cx| cx.notify());
+    draw(vcx);
+    let body = vcx.debug_bounds(Box::leak(card_sel("body").into_boxed_str())).expect("the body is drawn");
+    vcx.simulate_event(gpui::ScrollWheelEvent {
+        position: body.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-10_000.0))),
+        ..Default::default()
+    });
+    vcx.run_until_parked();
+    draw(vcx);
+    let scrolled = harness.list.read_with(vcx, |list, _| list.directive_card_scroll_y(API)).unwrap();
+    assert!(scrolled < gpui::px(0.0), "the body scrolled");
+    harness.list.update(vcx, |list, cx| list.set_card_collapsed(API, true, cx));
+    draw(vcx);
+    harness.list.update(vcx, |list, cx| list.set_card_collapsed(API, false, cx));
+    draw(vcx);
+    let reopened = harness.list.read_with(vcx, |list, _| list.directive_card_scroll_y(API)).unwrap();
+    assert_eq!(reopened, gpui::px(0.0), "the reopened body starts at the top");
+}

@@ -794,7 +794,8 @@ fn press_in_gap_anchors_at_nearest_text(cx: &mut TestAppContext) {
 
     // The transcript falls back to the nearest text within reach. A press
     // below a paragraph lands at its end, as in a text editor.
-    assert!(begin_drag_near(gap));
+    let (key, offset) = drag_anchor_near(gap).expect("gap is within selection reach");
+    super::super::selection::begin(&key, offset);
     assert!(update_drag_at(point(
         second.right(),
         second.top() + px(9.0)
@@ -809,14 +810,10 @@ fn press_in_gap_anchors_at_nearest_text(cx: &mut TestAppContext) {
     }
 
     // Far from any text there is nothing to anchor.
-    assert!(!begin_drag_near(point(
-        px(2.0),
-        second.bottom() + px(200.0)
-    )));
-    assert!(!begin_drag_near(point(
-        second.right() + px(200.0),
-        second.center().y
-    )));
+    let far_below = point(px(2.0), second.bottom() + px(200.0));
+    let far_right = point(second.right() + px(200.0), second.center().y);
+    assert!(drag_anchor_near(far_below).is_none());
+    assert!(drag_anchor_near(far_right).is_none());
     assert!(!super::super::selection::is_dragging());
 }
 

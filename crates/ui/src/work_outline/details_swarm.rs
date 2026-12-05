@@ -79,12 +79,7 @@ pub(crate) fn lead_rows(
                     _ => (working, waiting),
                 });
             let state = role_state_label(role.state, digest);
-            let status = match state {
-                "blocked" => Status::Waiting,
-                "done" => Status::Done,
-                "unknown" => Status::Idle,
-                _ => lead_chat.map_or(Status::Idle, |chat| chat.status.into()),
-            };
+            let status = lead_status(role.state, digest, lead_chat);
             LeadRow {
                 item_title: snapshot
                     .item(&role.scope_item_id)
@@ -122,6 +117,24 @@ fn subtree_chats(snapshot: &WorkOutlineSnapshot, item_id: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The Lead row's status dot, from the same (state, digest status) pair the
+/// state word comes from. A Lead handing off follows its chat.
+fn lead_status(
+    state: StandingRoleState,
+    digest: Option<&LeadDigest>,
+    lead_chat: Option<&OutlineChat>,
+) -> Status {
+    match (state, digest.map(|d| d.status)) {
+        (StandingRoleState::HandingOff, _) => {
+            lead_chat.map_or(Status::Idle, |chat| chat.status.into())
+        }
+        (_, Some(LeadDigestStatus::Blocked)) => Status::Waiting,
+        (_, Some(LeadDigestStatus::Done)) => Status::Done,
+        (_, Some(LeadDigestStatus::Unknown)) => Status::Idle,
+        _ => lead_chat.map_or(Status::Idle, |chat| chat.status.into()),
+    }
 }
 
 /// A role's state as the Swarm section and the role tree word it.
@@ -262,15 +275,6 @@ pub(crate) struct DocFreshness {
     pub review: usize,
     /// Doc id and status of each non-fresh doc, drift first.
     pub attention: Vec<(String, DocDriftStatus)>,
-}
-
-pub(crate) fn doc_status_label(status: DocDriftStatus) -> &'static str {
-    match status {
-        DocDriftStatus::Fresh => "Fresh",
-        DocDriftStatus::OwedUpdate => "Owed update",
-        DocDriftStatus::DriftDetected => "Drift detected",
-        DocDriftStatus::PendingReview => "Pending review",
-    }
 }
 
 /// The short chip word for a doc status, as the matrix and the docs list show it.

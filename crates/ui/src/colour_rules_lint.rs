@@ -26,6 +26,7 @@ const ROLE_COLOUR_ALLOWED: &[(&str, usize, &str)] = &[
     ("settings/space_manager.rs", 2, "Space Manager settings badge"),
     ("shell/set_role_ui.rs", 4, "Set Role dialog role chips"),
     ("shell/spaces/sidebar_scheduled_section.rs", 2, "pinned schedule edge"),
+    ("snapshot.rs", 1, "role-stripes preview of the rail's stripes"),
     ("work_outline/details_project.rs", 1, "project role badge"),
     ("work_outline/details_project_tests.rs", 2, "tests of the project role badge"),
     ("work_outline/details_role_tree.rs", 1, "role tree in Details"),
@@ -57,6 +58,7 @@ const ROLE_STRIPE_ALLOWED: &[(&str, usize, &str)] = &[
         1,
         "chat and work-item rows in the Overview rail",
     ),
+    ("snapshot.rs", 1, "role-stripes preview of the rail's stripes"),
 ];
 
 /// Files that may paint the flush card edge, with their counts. The

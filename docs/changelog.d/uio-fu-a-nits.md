@@ -1,0 +1,12 @@
+- Changed the Appearance Layout cards to preview each layout's panels: Minimal and Guided show a tinted right pane, and Compact shows the page content docked at the bottom.
+- Changed the Mast light Worker colour to blue, so Worker rows no longer look like Coordinator rows when the Worker colour is on.
+- Changed menu shortcuts to read Ctrl instead of the Super key outside macOS.
+- Changed the project Living docs table to fade its edges when columns are scrolled out of view, and to drop the Since, Watch and Class columns, in that order, when the space is narrow.
+- Changed re-review (Changed and Removed since you reviewed, Since <commit>, Mark all reviewed) to work for branch reviews that have no PR yet.
+- Changed the walkthrough risk chip to stay muted when there are no risks.
+- Changed the Guided artifact contents rail so revision rows show their age and author. In a Markdown artifact, clicking a comment row scrolls to the quoted text.
+- Changed Needs you to count native approvals under Approvals instead of Asks. The status bar's Needs-you count now matches the Overview pill.
+- Fixed the review pane briefly showing side by side before stacking on a narrow page.
+- Fixed the "Move under…" pop-up reopening on hover after Esc or ←, and keeping keyboard focus while other rows are hovered.
+- Fixed the Scheduled editor leaving a failed toggle stuck, and counting trailing spaces or host-normalised fields as unsaved edits.
+- Fixed directive cards keeping a project's state after its card closes, and keeping their scroll position when reopened.

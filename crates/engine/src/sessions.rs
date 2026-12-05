@@ -407,6 +407,28 @@ pub(crate) fn confine_side_chat(harness: HarnessId, request: &mut RunRequest) {
     request.auto_approve = true;
 }
 
+/// Where a command in a permission question runs, for the git defaults
+/// config probe: the provider's per-command cwd (Codex sends it), relative to
+/// the run's directory, else the run's directory. Claude's Bash sends the
+/// run's, which holds only while [`run_knows_command_cwd`].
+fn command_rules_cwd(run_cwd: &std::path::Path, question: &UserInputQuestion) -> std::path::PathBuf {
+    match question.command_approval.as_ref().and_then(|approval| approval.cwd.as_deref()) {
+        Some(cwd) if !cwd.trim().is_empty() => run_cwd.join(cwd),
+        _ => run_cwd.to_path_buf(),
+    }
+}
+
+/// Whether a run's commands start where its questions say. Claude's Bash
+/// keeps `cd` between calls unless the run was spawned with
+/// `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` (Rules mode, or the user's own
+/// value). A Claude run started without it, such as one switched to Rules
+/// mid-run, gets no git defaults until it restarts. `user` is that variable
+/// in Mast's environment.
+fn run_knows_command_cwd(harness: HarnessId, request: &RunRequest, user: Option<&std::ffi::OsStr>) -> bool {
+    harness != HarnessId::ClaudeCode
+        || mast_harness::claude::bash_cwd_for_run(request.approval_rules && !request.auto_approve, user).pinned
+}
+
 /// Answers for a side chat's questions: "No" where that is an option (an
 /// approval), otherwise nothing.
 fn side_chat_declines(questions: &[UserInputQuestion]) -> Vec<UserInputAnswer> {
@@ -684,6 +706,12 @@ impl SessionsEngine {
             chat.parent_chat_id.is_some(),
             spec,
         );
+        // The user's own `mast mcp` servers duplicate this chat's injected
+        // server; they are left out unless the Space keeps them.
+        injection.keep_user_mast_servers = !space_id.is_empty()
+            && mast_doc::materialize_work_outline(&space_id, &workspace.work_outline_inputs(&space_id))
+                .space_settings
+                .user_mast_mcp_in_chats;
         Some((lease, injection))
     }
 
@@ -2053,6 +2081,15 @@ impl SessionsEngine {
             let inner = self.inner.clone();
             let chat_id = chat_id.to_owned();
             let input_run_id = run_id.clone();
+            // The git defaults read the config of the repository a command
+            // runs in: the provider's own cwd for it when given (Codex), else
+            // the run's directory.
+            let rules_cwd = std::path::PathBuf::from(&request.cwd);
+            let cwd_known = run_knows_command_cwd(
+                harness.id(),
+                &request,
+                std::env::var_os(mast_harness::claude::BASH_CWD_ENV).as_deref(),
+            );
             Box::new(move |mut questions: Vec<UserInputQuestion>| {
                 let (tx, rx) = oneshot::channel();
                 // Nobody answers a side chat: decline at once, never park.
@@ -2074,17 +2111,27 @@ impl SessionsEngine {
                 } else if rules_mode && questions.len() == 1 {
                     if let Some(permission) = questions[0].permission.clone() {
                         let rules = lock(&inner.permission_rules).clone();
-                        match rules.decide(&permission) {
+                        // A git default runs one `git config` here, on the harness's task.
+                        // With no known cwd the git defaults ask.
+                        let command_cwd = cwd_known.then(|| command_rules_cwd(&rules_cwd, &questions[0]));
+                        match rules.decide_in(&permission, command_cwd.as_deref()) {
                             crate::permission_rules::RuleDecision::Allow(matched) => {
                                 ruled_by = matched.join(", ");
-                                ruled = Some((true, format!("Allowed by rule {} in {}", ruled_by, rules.path().display())));
+                                // Built-in read-only allows aren't the user's rules:
+                                // no Permission audit report for every `ls`.
+                                if crate::permission_rules::only_default_rules(&matched) {
+                                    ruled_decider = mast_proto::LedgerDecider::Auto;
+                                    ruled = Some((true, format!("Allowed by Mast's default rule {ruled_by}")));
+                                } else {
+                                    ruled = Some((true, format!("Allowed by rule {} in {}", ruled_by, rules.path().display())));
+                                }
                             }
                             crate::permission_rules::RuleDecision::Deny(rule) => {
                                 ruled_by = rule.to_string();
                                 ruled = Some((false, format!("Denied by rule {rule} in {}", rules.path().display())));
                             }
                             crate::permission_rules::RuleDecision::Ask => {
-                                if let Some(rule) = crate::permission_rules::suggest_rule(&permission) {
+                                for rule in crate::permission_rules::suggest_rules(&permission) {
                                     questions[0].options.push(format!("{}{rule}", mast_proto::ALWAYS_ALLOW_PREFIX));
                                 }
                             }
@@ -6575,6 +6622,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn git_default_probe_uses_the_commands_own_cwd() {
+        let question = |command_approval: serde_json::Value| -> UserInputQuestion {
+            serde_json::from_value(serde_json::json!({
+                "id": "q", "header": "Approve command", "question": "Run?", "options": ["Yes", "No"],
+                "commandApproval": command_approval,
+            }))
+            .unwrap()
+        };
+        let run = std::path::Path::new("/work/repo");
+        // Codex's per-command cwd wins, absolute or relative to the run's.
+        assert_eq!(
+            command_rules_cwd(run, &question(serde_json::json!({"command": "git status", "cwd": "/work/repo/sub"}))),
+            std::path::PathBuf::from("/work/repo/sub")
+        );
+        assert_eq!(
+            command_rules_cwd(run, &question(serde_json::json!({"command": "git status", "cwd": "sub"}))),
+            std::path::PathBuf::from("/work/repo/sub")
+        );
+        // No cwd (Claude), a blank one, or no command details: the run's directory.
+        for details in [serde_json::json!({"command": "git status"}), serde_json::json!({"command": "git status", "cwd": " "}), serde_json::Value::Null] {
+            assert_eq!(command_rules_cwd(run, &question(details)), run);
+        }
+    }
+
+    #[test]
+    fn a_claude_run_started_without_a_pinned_cwd_gets_no_git_defaults() {
+        let request = |rules: bool, auto: bool| -> RunRequest {
+            serde_json::from_value(serde_json::json!({
+                "prompt": "p", "cwd": "/work/repo", "sandbox": "workspace-write",
+                "approvalRules": rules, "autoApprove": auto,
+            }))
+            .unwrap()
+        };
+        let on = Some(std::ffi::OsStr::new("1"));
+        let off = Some(std::ffi::OsStr::new("0"));
+        // Claude in Rules mode: Mast pins it, or the user's own `1` does.
+        assert!(run_knows_command_cwd(HarnessId::ClaudeCode, &request(true, false), None));
+        assert!(run_knows_command_cwd(HarnessId::ClaudeCode, &request(true, false), on));
+        // Started in Ask or Auto (then switched to Rules), or the user's `0`: unknown.
+        assert!(!run_knows_command_cwd(HarnessId::ClaudeCode, &request(false, false), None));
+        assert!(!run_knows_command_cwd(HarnessId::ClaudeCode, &request(true, true), None));
+        assert!(!run_knows_command_cwd(HarnessId::ClaudeCode, &request(true, false), off));
+        // Other harnesses report each command's cwd themselves.
+        assert!(run_knows_command_cwd(HarnessId::Codex, &request(false, false), None));
+    }
+
+    #[test]
     fn later_unqueued_user_is_not_revived_when_scheduled_run_is_uncertain() {
         // Equivalent boot state: a fresh streaming entry, a later user entry
         // that the queue does not own, and an unused automatic-revival budget.
@@ -7561,6 +7655,7 @@ mod worker_scrub_tests {
             claude_worker_setting_sources: None,
             tool_policy: None,
             autonomous_leaf: false,
+            keep_user_mast_servers: true,
             server_name: "mast-agent".into(),
             command: "/bin/true".into(),
             args: Vec::new(),

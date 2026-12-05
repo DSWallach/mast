@@ -102,6 +102,25 @@ fn a_blocked_digest_shows_blocked_with_its_blocker_count() {
 }
 
 #[test]
+fn a_lead_handing_off_follows_its_chat_even_with_a_blocked_digest() {
+    let mut snapshot = fixture_snapshot("s");
+    let mut role = lead(API, Some(CHAT_API));
+    role.state = StandingRoleState::HandingOff;
+    snapshot.standing_roles = vec![role];
+    let digest = LeadDigest {
+        lead_item_id: API.into(),
+        status: LeadDigestStatus::Blocked,
+        ..LeadDigest::default()
+    };
+    let chats = [chat(CHAT_API, ChatIndicator::Working, 0)];
+    let rows = lead_rows(&snapshot, LAUNCH, &[digest], &chats);
+    assert_eq!(
+        (rows[0].state, rows[0].status),
+        ("handing off", Status::Working)
+    );
+}
+
+#[test]
 fn doc_freshness_counts_each_status_and_lists_drift_first() {
     let row = |id: &str, status| LivingDocRow {
         doc_id: id.into(),

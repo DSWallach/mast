@@ -60,6 +60,9 @@ pub(super) struct WorkOutlineMenu {
     /// The "Move under…" pop-up beside the menu, when open. It takes the
     /// keyboard; the menu's cursor stays on its "Move under…" line.
     move_under: Option<MoveUnderState>,
+    /// Esc or ← closed the pop-up: hovering the "Move under…" line doesn't
+    /// reopen it until the pointer has been over another line.
+    move_under_hover_blocked: bool,
     /// The list scrolls when the menu is taller than the window; the
     /// keyboard cursor is kept in view.
     scroll: gpui::ScrollHandle,
@@ -135,6 +138,7 @@ impl Shell {
             restore_focus,
             outline,
             move_under: None,
+            move_under_hover_blocked: false,
             scroll: gpui::ScrollHandle::new(),
             scrolled_to: None,
         };
@@ -452,11 +456,7 @@ impl Shell {
         let Some(state) = self.work_outline_menu.open_mut() else {
             return;
         };
-        match popover::classify_key(
-            &keystroke.key,
-            keystroke.modifiers.platform,
-            keystroke.modifiers.control,
-        ) {
+        match popover::classify_keystroke(keystroke) {
             popover::MenuKey::Up => state.step(-1),
             popover::MenuKey::Down => state.step(1),
             popover::MenuKey::Escape => self.escape_work_outline_menu(window, cx),
@@ -542,18 +542,21 @@ impl Shell {
     /// Escape: the pop-up closes first (focus stays on the menu line), then
     /// the menu.
     pub(super) fn escape_work_outline_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_move_under(cx) {
+        if self.close_move_under(true, cx) {
             return;
         }
         self.dismiss_work_outline_menu(window, cx);
     }
 
-    fn close_move_under(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Close the pop-up. `from_key` (Esc or ←) keeps a resting pointer on
+    /// the "Move under…" line from reopening it straight away.
+    fn close_move_under(&mut self, from_key: bool, cx: &mut Context<Self>) -> bool {
         let Some(state) = self.work_outline_menu.open_mut() else {
             return false;
         };
         let was_open = state.move_under.take().is_some();
         if was_open {
+            state.move_under_hover_blocked |= from_key;
             cx.notify();
         }
         was_open
@@ -591,15 +594,11 @@ impl Shell {
         else {
             return;
         };
-        match popover::classify_key(
-            &keystroke.key,
-            keystroke.modifiers.platform,
-            keystroke.modifiers.control,
-        ) {
+        match popover::classify_keystroke(keystroke) {
             popover::MenuKey::Up => sub.model.step(-1),
             popover::MenuKey::Down => sub.model.step(1),
             popover::MenuKey::Escape => {
-                self.close_move_under(cx);
+                self.close_move_under(true, cx);
             }
             popover::MenuKey::Enter => {
                 self.activate_move_under_target(window, cx);
@@ -613,7 +612,7 @@ impl Shell {
                     && !keystroke.modifiers.alt;
                 match (keystroke.key.as_str(), keystroke.key_char.as_deref()) {
                     ("left", _) => {
-                        self.close_move_under(cx);
+                        self.close_move_under(true, cx);
                     }
                     ("right" | "tab" | "home" | "end", _) => {}
                     (_, Some(text)) if plain && !text.chars().any(char::is_control) => {
@@ -991,7 +990,10 @@ impl Shell {
         let Some(state) = self.work_outline_menu.open_mut() else {
             return;
         };
-        if state.move_under.is_some() || state.page != MenuPage::Root {
+        if state.move_under.is_some()
+            || state.move_under_hover_blocked
+            || state.page != MenuPage::Root
+        {
             return;
         }
         let Some(MenuAction::MoveUnder(chat_id)) =
@@ -1001,6 +1003,31 @@ impl Shell {
         };
         state.active = Some(ix);
         self.open_move_under(chat_id, cx);
+    }
+
+    /// The pointer over any other menu line: the pop-up closes, so the
+    /// keyboard goes back to the menu, and the cursor follows the pointer
+    /// onto an enabled line. It also lifts the Esc/← hover block.
+    fn hover_work_outline_menu_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(state) = self.work_outline_menu.open_mut() else {
+            return;
+        };
+        let enabled = state
+            .entries()
+            .get(ix)
+            .is_some_and(|entry| entry.disabled.is_none());
+        let changed = state.move_under.is_some()
+            || state.move_under_hover_blocked
+            || (enabled && state.active != Some(ix));
+        if !changed {
+            return;
+        }
+        state.move_under = None;
+        state.move_under_hover_blocked = false;
+        if enabled {
+            state.active = Some(ix);
+        }
+        cx.notify();
     }
 }
 
@@ -1018,7 +1045,7 @@ fn render_move_under(
     let filter = if model.filter().is_empty() {
         div()
             .text_color(theme.text_faint)
-            .child("Filter items and chats\u{2026}")
+            .child("Filter chats\u{2026}")
     } else {
         div().child(model.filter().to_owned())
     };
@@ -1232,11 +1259,17 @@ fn menu_row(
         )
         .child(div().flex_1().min_w_0().truncate().child(row.label))
         .children(keys)
+        // Hovering the "Move under…" line opens the pop-up beside the menu;
+        // hovering any other line closes it. A mouse move, not `on_hover`:
+        // `menu_row_nav` already owns that one.
         .when(opens_move_under, |el| {
-            // Hovering the line opens the pop-up beside the menu. A mouse
-            // move, not `on_hover`: `menu_row` already owns that one.
             el.relative().on_mouse_move(cx.listener(move |this, _: &gpui::MouseMoveEvent, _, cx| {
                 this.hover_move_under(ix, cx);
+            }))
+        })
+        .when(!opens_move_under, |el| {
+            el.on_mouse_move(cx.listener(move |this, _: &gpui::MouseMoveEvent, _, cx| {
+                this.hover_work_outline_menu_row(ix, cx);
             }))
         })
         .when(row.opens_page, |el| {
@@ -1958,6 +1991,76 @@ mod tests {
             .expect("the move is sent");
         assert_eq!(params["chatId"], CHAT_API);
         assert_eq!(params["parentChatId"], CHAT_AUTH);
+    }
+
+    /// Esc or ← closes the pop-up and a pointer resting on "Move under…"
+    /// doesn't reopen it; hovering another line closes the pop-up and hands
+    /// the keyboard back to the menu.
+    #[gpui::test]
+    fn move_under_hover_after_escape_and_over_other_lines(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fixture = crate::work_outline::instructions::fixture::snapshot("s1");
+        fixture.standing_roles.push(mast_proto::StandingRole {
+            id: mast_proto::standing_role_id(mast_proto::StandingRoleKind::Manager, API),
+            role: mast_proto::StandingRoleKind::Manager,
+            scope_item_id: API.into(),
+            current_chat_id: Some(CHAT_UI.into()),
+            chain: vec![CHAT_UI.into()],
+            fallback_chain: Vec::new(),
+            state: mast_proto::StandingRoleState::Idle,
+            worker_model: None,
+            read_only: None,
+            disabled_at_ms: None,
+        });
+        let (shell, _outline, _calls, cx) = menu_shell(cx, dir.path(), fixture);
+        let pop_up_open = |shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext| {
+            shell.read_with(cx, |shell, _| {
+                shell
+                    .work_outline_menu
+                    .get()
+                    .is_some_and(|state| state.move_under.is_some())
+            })
+        };
+        let hover = |cx: &mut gpui::VisualTestContext, id: &str| {
+            let bounds = cx
+                .debug_bounds(selector(format!("outline-menu-{id}")))
+                .unwrap_or_else(|| panic!("menu line {id} is drawn"));
+            cx.simulate_mouse_move(bounds.center(), None, gpui::Modifiers::default());
+            cx.run_until_parked();
+            redraw(cx);
+        };
+
+        right_click(cx, &row_key::chat(CHAT_API));
+        let other = rows(&shell, cx)
+            .into_iter()
+            .find(|row| row.id != "move-under" && row.disabled.is_none())
+            .expect("an enabled line besides Move under")
+            .id;
+        hover(cx, "move-under");
+        assert!(pop_up_open(&shell, cx), "hovering the line opens the pop-up");
+
+        press(cx, "escape");
+        assert!(!pop_up_open(&shell, cx) && menu_open(&shell, cx));
+        hover(cx, "move-under");
+        assert!(!pop_up_open(&shell, cx), "a resting pointer doesn't reopen it after Esc");
+
+        hover(cx, other);
+        hover(cx, "move-under");
+        assert!(pop_up_open(&shell, cx), "leaving the line and coming back reopens it");
+
+        press(cx, "left");
+        hover(cx, "move-under");
+        assert!(!pop_up_open(&shell, cx), "nor after ←");
+
+        hover(cx, other);
+        hover(cx, "move-under");
+        assert!(pop_up_open(&shell, cx));
+        hover(cx, other);
+        assert!(!pop_up_open(&shell, cx), "another line closes the pop-up");
+        assert_eq!(active(&shell, cx), Some(other), "and takes the cursor");
+        press(cx, "down");
+        assert!(menu_open(&shell, cx));
+        assert_ne!(active(&shell, cx), Some(other), "the keys move the menu's cursor again");
     }
 
     /// Chat rows, the Space root, and the Unassociated group get their own

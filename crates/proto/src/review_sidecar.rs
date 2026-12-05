@@ -19,6 +19,11 @@ pub fn review_hunk_identity<'a>(
     format!("{:x}", hash.finalize())
 }
 
+/// How far outside a diff hunk (in lines) a highlight or suggested-comment
+/// anchor may fall and still be moved onto it when a review is published: the
+/// diff's context width. Anchors further away are dropped with a warning.
+pub const REVIEW_REANCHOR_LINES: u32 = 3;
+
 /// The committed diff covered by a review. Branch targets do not require a
 /// checkout of the head: the checkout only supplies the repository objects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

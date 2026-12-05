@@ -200,7 +200,7 @@ impl Harness {
     }
 
     fn is_open(&self, vcx: &mut VisualTestContext) -> bool {
-        self.details.read_with(vcx, |details, _| details.section_is_open("directives"))
+        self.details.read_with(vcx, |details, cx| details.section_is_open("directives", cx))
     }
 }
 

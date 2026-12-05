@@ -1275,6 +1275,18 @@ impl MarkdownPreview {
         })
     }
 
+    /// The first top-level block whose text holds `quote` (a comment
+    /// anchor's text, whitespace collapsed; case-insensitive like find).
+    pub(crate) fn text_block(&self, quote: &str) -> Option<usize> {
+        let quote = quote.split_whitespace().collect::<Vec<_>>().join(" ");
+        if quote.is_empty() {
+            return None;
+        }
+        markdown_find::block_match_counts(&self.tree, &quote)
+            .iter()
+            .position(|&count| count > 0)
+    }
+
     /// Scroll block `ix` to the top of the preview.
     pub(crate) fn scroll_to_block(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.list.scroll_to(ListOffset {

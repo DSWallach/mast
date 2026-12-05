@@ -37,6 +37,10 @@ pub mod artifact_questions;
 pub mod artifacts;
 pub mod auth;
 pub mod briefing;
+pub mod briefing_feed;
+pub mod briefing_outcome;
+pub mod briefing_rollup;
+pub mod briefing_sync;
 mod call_nudge;
 pub mod change_requests;
 pub mod chat2_host;
@@ -61,6 +65,7 @@ pub mod git_gate;
 mod http_error;
 pub mod instance_lock;
 mod approval_proposals;
+mod failover_tier;
 mod handoff_role_file;
 mod handoff_roles;
 pub mod instruction_delivery;
@@ -1153,6 +1158,8 @@ impl EngineCore {
         }
         if !soak {
             scheduled_tasks.start();
+            // Daily Briefing: bindings, feeds, Space editions, retention.
+            briefing_sync::spawn(workspace.clone(), artifacts.clone(), scheduled_tasks.clone(), work_queue_cancel.clone());
         }
         {
             let scheduled_tasks = scheduled_tasks.clone();

@@ -68,6 +68,25 @@ pub(crate) struct NativeInputRow {
     input: mast_proto::AwaitingInput,
 }
 
+impl NativeInputRow {
+    /// A tool or command approval, as opposed to a question.
+    fn is_approval(&self) -> bool {
+        self.input.questions.iter().any(mast_proto::UserInputQuestion::is_approval)
+    }
+
+    /// Whether the Needs you kind filter shows this input: approvals under
+    /// Approvals, questions under Asks, both under All.
+    fn shows_under(&self, filter: required_actions::NeedsFilter) -> bool {
+        use required_actions::NeedsFilter;
+        match filter {
+            NeedsFilter::All => true,
+            NeedsFilter::Asks => !self.is_approval(),
+            NeedsFilter::Approvals => self.is_approval(),
+            _ => false,
+        }
+    }
+}
+
 fn handoff_pr_references(
     status: &mast_engine::pr_ticket_cache::ChatLinkStatus,
 ) -> Vec<mast_proto::PullRequestRef> {
@@ -437,6 +456,7 @@ pub(crate) struct RequiredActionsList {
     /// The directive cards drawn here, by project item id.
     directive_cards: HashMap<String, directive_card::CardState>,
     /// Cards open on first draw (the previews); folded otherwise.
+    #[cfg(feature = "snapshot")]
     pub(crate) directive_cards_open: bool,
     decision: Option<String>,
     /// Explicit detail visibility choices for open requests.
@@ -569,6 +589,7 @@ impl RequiredActionsList {
             handoff_chat_links_pending: HashSet::new(),
             resolving: None,
             directive_cards: HashMap::new(),
+            #[cfg(feature = "snapshot")]
             directive_cards_open: false,
             decision: None,
             info_visibility: HashMap::new(),
@@ -2235,7 +2256,6 @@ impl RequiredActionsList {
         });
         let body_selector = format!("required-actions-body-{id}");
         let body_scroll = self.card_scroll.entry(body_selector.clone()).or_default().clone();
-        let capped = crate::components::needs_card_is_capped(&body_scroll);
         let card = crate::components::needs_card_capped(
             crate::components::outline_required_action_row(SharedString::from(selector), theme),
             theme,
@@ -2313,7 +2333,7 @@ impl RequiredActionsList {
                 .when_some(resolve_input, |el, input| el.child(div().pl(px(12.0)).child(input)))
             )
             .child(
-                crate::components::needs_card_actions(capped, theme)
+                crate::components::needs_card_actions_for(&body_scroll, cx.entity_id(), theme)
                 .when_some(inline_reply, |el, reply| el.child(reply))
                 .when_some(actions, |el, actions| el.child(actions))
                 .when_some(resolve_form, |el, form| {
@@ -2519,15 +2539,15 @@ impl RequiredActionsList {
 
     /// The list body: open rows and proposals, then the collapsed history.
     /// The kind filter chips with their counts (R13). Compact offers the
-    /// kinds that block a worker; native inputs count as Asks.
-    fn render_filter_strip(&self, open: &[RequiredActionRow], native: usize, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
-        use required_actions::NeedsFilter;
+    /// kinds that block a worker; native approvals count as Approvals and
+    /// native questions as Asks.
+    fn render_filter_strip(&self, open: &[RequiredActionRow], native: &[NativeInputRow], theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let kinds: Vec<_> = open.iter().map(|row| row.kind).collect();
         let filters = Self::offered_filters(theme);
         let current = self.effective_filter(theme);
         let chips = filters.iter().map(|filter| {
             let filter = *filter;
-            let native = if matches!(filter, NeedsFilter::All | NeedsFilter::Asks) { native } else { 0 };
+            let native = native.iter().filter(|input| input.shows_under(filter)).count();
             let selector = format!("needs-you-filter-{}", filter.label().replace(' ', "-").to_lowercase());
             crate::components::needs_filter_chip(selector, filter.label(), filter.count(&kinds) + native, current == filter, theme)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2654,10 +2674,10 @@ impl RequiredActionsList {
         let anything_open = !(rows.open.is_empty() && pending.is_empty() && proposal_count == 0);
         if self.global && (rows.open.len() + pending.len()) > 0 {
             body = body
-                .child(self.render_filter_strip(&rows.open, pending.len(), theme, cx))
+                .child(self.render_filter_strip(&rows.open, &pending, theme, cx))
                 .children(crate::components::explainer(&crate::guided_help::NEEDS_CARD_CAP, theme, cx));
         }
-        let pending: Vec<NativeInputRow> = if matches!(filter, required_actions::NeedsFilter::All | required_actions::NeedsFilter::Asks) { pending } else { Vec::new() };
+        let pending: Vec<NativeInputRow> = pending.into_iter().filter(|input| input.shows_under(filter)).collect();
         let pending_shown = pending.len();
         let proposal_count = if filter == required_actions::NeedsFilter::All { proposal_count } else { 0 };
         if self.global && !pending.is_empty() {
@@ -2683,7 +2703,6 @@ impl RequiredActionsList {
             // the answer buttons at the bottom, and the command scrolls between.
             let body_selector = format!("approval-body-{id}");
             let body_scroll = self.card_scroll.entry(body_selector.clone()).or_default().clone();
-            let capped = crate::components::needs_card_is_capped(&body_scroll);
             let head = crate::components::needs_card_head(theme)
                 .child(div().text_color(theme.text).child(crate::markdown::render::plain_text(worker, theme)))
                 .child(div().text_color(theme.text).child(crate::markdown::render::plain_text(question.header.clone(), theme)));
@@ -2728,7 +2747,7 @@ impl RequiredActionsList {
                     .when(expanded, |card| card.child(
                         crate::components::needs_command_block(raw_id, details.original_command().into_owned(), true, theme)));
             }
-            let mut actions = crate::components::needs_card_actions(capped, theme);
+            let mut actions = crate::components::needs_card_actions_for(&body_scroll, cx.entity_id(), theme);
             let mut buttons_row = div().flex().flex_wrap().gap(px(4.0));
             let supported = native_answer_supported(self.state.read(cx), &row.chat_id);
             let busy = self.in_flight.contains(request_id);
@@ -3035,6 +3054,7 @@ impl Render for RequiredActionsList {
         let theme = Theme::of(cx).clone();
         self.watch_directive_focus(window, cx);
         let rows = self.rows();
+        self.prune_directive_cards(&rows.open);
         let pending =
             pending_native_inputs(self.state.read(cx), &self.spaces, &self.chats, &self.scope);
         if !self.global {
@@ -3107,5 +3127,49 @@ mod proposal_source_tests {
         // A lookalike is refused outright, whatever device shows it.
         let lookalike = proposal_source("rule", true, Some("Desktop"));
         assert!(lookalike.contains("cannot be accepted") && !lookalike.contains("Desktop"), "{lookalike}");
+    }
+}
+
+#[cfg(test)]
+mod native_filter_tests {
+    use super::*;
+    use required_actions::NeedsFilter;
+
+    fn native(approval: bool) -> NativeInputRow {
+        NativeInputRow {
+            space_id: "s1".into(),
+            chat_id: "c1".into(),
+            title: "Chat".into(),
+            item: None,
+            input: mast_proto::AwaitingInput {
+                request_id: "r".into(),
+                questions: vec![mast_proto::UserInputQuestion {
+                    id: "q".into(),
+                    header: "Header".into(),
+                    question: "Question?".into(),
+                    options: vec!["Yes".into(), "No".into()],
+                    multi_select: false,
+                    allow_custom: false,
+                    approval_scope: approval.then_some(mast_proto::ApprovalScope::Visible),
+                    command_approval: None,
+                    permission: None,
+                }],
+            },
+        }
+    }
+
+    #[test]
+    fn native_approvals_count_under_approvals_and_questions_under_asks() {
+        let (approval, question) = (native(true), native(false));
+        for filter in NeedsFilter::ALL {
+            let expect = |approval: bool| match filter {
+                NeedsFilter::All => true,
+                NeedsFilter::Asks => !approval,
+                NeedsFilter::Approvals => approval,
+                _ => false,
+            };
+            assert_eq!(approval.shows_under(filter), expect(true), "approval under {filter:?}");
+            assert_eq!(question.shows_under(filter), expect(false), "question under {filter:?}");
+        }
     }
 }

@@ -4,14 +4,14 @@ use super::runs::{attempt_id, capture_task_run_with_build, gate_outcome_id};
 use super::stats::{AcceptanceReceipt, LandingReceipt, RetryEvidence, TerminalMetering};
 use super::store::{record_in_with_build, sql_count, tier_from};
 use super::{
-    AttemptEnd, Attribution, FailureKind, ModelFitLedger, ModelKey, ModelTier, Outcome, TaskResult,
+    AttemptEnd, Attribution, FailureKind, ModelFitLedger, ModelKey, Outcome, TaskResult, known_tier,
 };
 use crate::artifacts::ArtifactsService;
 use crate::merge_queue::terminal::{SavedTerminal, SavedVerdict, TerminalOutcome};
 use crate::merge_queue::{LandRequest, MergeQueue};
 use crate::token_usage::TokenUsage;
 use crate::{EngineError, WorkspaceHost};
-use mast_proto::{HarnessId, ReviewSidecar, TaskClass, TaskRole};
+use mast_proto::{ReviewSidecar, TaskClass, TaskRole};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub(super) const SCHEMA: &str = "
@@ -282,30 +282,6 @@ fn scored_result(outcome: TerminalOutcome) -> Option<TaskResult> {
             Some(TaskResult::Failed(FailureKind::SubstantiveReviewReject))
         }
         TerminalOutcome::GateFailed => Some(TaskResult::Failed(FailureKind::GateCompileOrTestFail)),
-        _ => None,
-    }
-}
-
-// Only infer tiers from model ids on an established provider ladder. An
-// unknown id is still visible in statistics without teaching a tier floor.
-fn known_tier(harness: HarnessId, model: &str) -> Option<ModelTier> {
-    match harness {
-        HarnessId::ClaudeCode => {
-            if model.starts_with("claude-haiku-") {
-                Some(ModelTier::Small)
-            } else if model.starts_with("claude-sonnet-") {
-                Some(ModelTier::Medium)
-            } else if model.starts_with("claude-opus-") || model.starts_with("claude-fable-") {
-                Some(ModelTier::Large)
-            } else {
-                None
-            }
-        }
-        HarnessId::Codex if model.ends_with("-luna") => Some(ModelTier::Small),
-        HarnessId::Codex if model.ends_with("-sol") || model.ends_with("-terra") => {
-            Some(ModelTier::Medium)
-        }
-        HarnessId::Codex if model.ends_with("-astra") => Some(ModelTier::Large),
         _ => None,
     }
 }

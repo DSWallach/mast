@@ -836,10 +836,9 @@ impl AppearancePage {
         // commit, and dismiss bubble out to us.
         let availability = typography::availability(cx);
         let choices = self.visible_choices(kind, &availability, cx);
-        let modifiers = event.keystroke.modifiers;
         let next = match (
             key,
-            popover::classify_key(key, modifiers.platform, modifiers.control),
+            popover::classify_keystroke(&event.keystroke),
         ) {
             (_, popover::MenuKey::Up) => {
                 step_font(self.selected_font(kind), -1, &choices, kind, &availability)
@@ -2239,11 +2238,7 @@ impl AppearancePage {
             .overflow_hidden()
             .track_focus(&focus)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                match popover::classify_key(
-                    event.keystroke.key.as_str(),
-                    event.keystroke.modifiers.platform,
-                    event.keystroke.modifiers.control,
-                ) {
+                match popover::classify_keystroke(&event.keystroke) {
                     popover::MenuKey::Escape => {
                         this.import_dialog = None;
                         cx.notify();
