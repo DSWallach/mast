@@ -697,8 +697,8 @@ pub(super) fn artifact_catalog() -> Vec<ToolDef> {
                 "properties": {
                     "artifactId": { "type": "string", "description": "Id or mast-artifact: link." },
                     "revision": { "type": "integer", "minimum": 1, "description": "Kept revision; default current." },
-                    "metadataOnly": { "type": "boolean", "default": false },
-                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "nextOffset of the previous page." },
+                    "metadataOnly": { "type": "boolean" },
+                    "offset": { "type": "integer", "minimum": 0, "description": "nextOffset of the previous page." },
                     "maxBytes": { "type": "integer", "minimum": 1, "maximum": 49152, "description": "Page size." }
                 },
                 "required": ["artifactId"],
@@ -1157,7 +1157,7 @@ impl ToolCatalogProfile {
                 tool.description = "Read your work item, status, effective instructions and open user action requests. Returns null if unassigned.";
             }
             agent_tool_names::READ_SUBTREE => {
-                tool.description = "Your item (or workItemId) and descendants with chats and open requests. includeCompleted: completed subtrees; includeEffectiveInstructions: instructions, model defaults.";
+                tool.description = "Your item (or workItemId) and descendants, chats, open requests. includeCompleted: completed subtrees; includeEffectiveInstructions: instructions, model defaults.";
             }
             agent_tool_names::HEALTH => {
                 tool.description = "Read-only cleanup checks for your work item or a descendant using cached Linear and PR facts.";
@@ -1263,10 +1263,10 @@ impl ToolCatalogProfile {
                 tool.description = "Read sent decisions for a decision sheet (artifactId): row IDs, outcomes, notes and revisions.";
             }
             agent_tool_names::ARTIFACT_READ => {
-                tool.description = "An artifact of your Space by artifactId: metadata, paged text (offset=nextOffset). metadataOnly skips text.";
+                tool.description = "Artifact of your Space by artifactId: metadata, paged text (offset=nextOffset); metadataOnly: no text.";
             }
             agent_tool_names::QUOTA_STATUS => {
-                tool.description = "Cached quota windows and your token totals. Manager/Lead/Coordinator: full view; others: usage with opaque accountRef.";
+                tool.description = "Quota windows, your token totals. Manager/Lead/Coordinator: full view; others: usage, opaque accountRef.";
             }
             agent_tool_names::BRIEFING_READ => {
                 tool.description = "Scheduled-task briefings, needYou count; kind=manager-status|edition. task: one; index:true: run times.";
