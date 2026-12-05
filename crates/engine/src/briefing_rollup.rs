@@ -61,8 +61,60 @@ pub struct SpaceStatus {
     pub asks: Vec<EditionAsk>,
 }
 
-/// The summary when the Space Manager is on but has no readable status yet.
+/// The summary when the Space Manager is on but has published no status yet.
 pub const NO_STATUS_YET: &str = "Space Manager on; no Space status yet";
+/// The summary when the newest trusted status exists but fails to read or
+/// to validate. The pin still links it, so it can be opened and fixed.
+pub const STATUS_UNREADABLE: &str = "Space Manager on; its latest Space status can't be read";
+
+/// What the section is built from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StatusRecord<'a> {
+    /// No trusted revision exists.
+    Missing,
+    /// A trusted revision exists but fails to read or to validate.
+    Unreadable,
+    Read(&'a mast_proto::SpaceStatus),
+}
+
+/// Which open Required Actions an ask may link: those raised by a chat that
+/// holds or held the Space Manager role. `items` (the Space's outline) places
+/// each request's item under a project (one the record lists, or an item
+/// marked as a project), so an ask naming one project never links a request
+/// inside another. A request outside every project still matches.
+#[derive(Debug, Clone, Copy)]
+pub struct AskScope<'a> {
+    pub role: &'a StandingRole,
+    pub items: &'a [mast_proto::WorkItemView],
+    pub requests: &'a [UserActionRequestView],
+}
+
+impl AskScope<'_> {
+    fn by_space_manager(&self, request: &UserActionRequestView) -> bool {
+        let chat = request.chat_id.as_str();
+        let holder = self.role.current_chat_id.as_deref() == Some(chat) || self.role.chain.iter().any(|c| c == chat);
+        !chat.is_empty() && holder
+    }
+}
+
+/// The listed project whose subtree holds `item` (the nearest), if any.
+fn project_of<'a>(
+    item: &str,
+    parents: &HashMap<&'a str, Option<&'a str>>,
+    projects: &HashSet<&'a str>,
+) -> Option<&'a str> {
+    let mut seen = HashSet::new();
+    let mut current = parents.get_key_value(item).map(|(k, _)| *k);
+    while let Some(id) = current
+        && seen.insert(id)
+    {
+        if projects.contains(id) {
+            return Some(id);
+        }
+        current = parents.get(id).copied().flatten();
+    }
+    None
+}
 
 fn when(ms: i64, tz: Tz) -> String {
     Utc.timestamp_millis_opt(ms)
@@ -104,21 +156,24 @@ fn project_line(project: &SpaceProjectStatus, tz: Tz) -> String {
     one_line(&line, MAX_PROJECT_LINE_CHARS)
 }
 
-/// Build the section from the Space Manager's status record (`None`: on,
-/// but nothing readable yet). Each ask is kept only while a Required Action
-/// with its `dedupeKey` is open in the Space, so the section never lists one
-/// already answered; it links that action's card. Pure.
-pub fn space_status(
-    record: Option<&mast_proto::SpaceStatus>,
-    pin: Option<ArtifactPin>,
-    requests: &[UserActionRequestView],
-    tz: Tz,
-) -> SpaceStatus {
-    let Some(record) = record else {
-        return SpaceStatus {
-            section: SpaceStatusSection { artifact: None, summary: NO_STATUS_YET.into(), project_lines: vec![] },
-            asks: vec![],
-        };
+/// Build the section from the Space Manager's status record. Each ask is
+/// kept only while a Required Action with its `dedupeKey`, raised by the
+/// Space Manager and not inside another project than the ask names, is open,
+/// so the section never lists one already answered; it links that action's
+/// card (the oldest when several match). Pure.
+pub fn space_status(record: StatusRecord<'_>, pin: Option<ArtifactPin>, scope: &AskScope<'_>, tz: Tz) -> SpaceStatus {
+    let record = match record {
+        StatusRecord::Read(record) => record,
+        StatusRecord::Missing | StatusRecord::Unreadable => {
+            let (summary, artifact) = match record {
+                StatusRecord::Unreadable => (STATUS_UNREADABLE, pin),
+                _ => (NO_STATUS_YET, None),
+            };
+            return SpaceStatus {
+                section: SpaceStatusSection { artifact, summary: summary.into(), project_lines: vec![] },
+                asks: vec![],
+            };
+        }
     };
     let summary = match one_line(&record.summary, MAX_SUMMARY_CHARS) {
         s if s.is_empty() => {
@@ -133,7 +188,16 @@ pub fn space_status(
         project_lines.push(format!("+{} more", record.projects.len() - MAX_PROJECT_LINES));
     }
 
-    let mut open: Vec<&UserActionRequestView> = requests.iter().filter(|r| r.is_unresolved()).collect();
+    let parents: HashMap<&str, Option<&str>> =
+        scope.items.iter().map(|i| (i.id.as_str(), i.parent_work_item_id.as_deref())).collect();
+    let projects: HashSet<&str> = record
+        .projects
+        .iter()
+        .map(|p| p.item_id.as_str())
+        .chain(scope.items.iter().filter(|i| i.is_project).map(|i| i.id.as_str()))
+        .collect();
+    let mut open: Vec<&UserActionRequestView> =
+        scope.requests.iter().filter(|r| r.is_unresolved() && scope.by_space_manager(r)).collect();
     open.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
     let mut keys = HashSet::new();
     let asks = record
@@ -141,7 +205,11 @@ pub fn space_status(
         .iter()
         .filter_map(|ask| {
             let key = ask.dedupe_key.trim();
-            let request = open.iter().find(|r| r.dedupe_key.as_deref().unwrap_or(r.id.as_str()) == key)?;
+            let named = ask.project.as_deref().map(str::trim).filter(|p| !p.is_empty());
+            let request = open.iter().find(|r| {
+                r.dedupe_key.as_deref().unwrap_or(r.id.as_str()) == key
+                    && named.is_none_or(|p| project_of(&r.work_item_id, &parents, &projects).is_none_or(|q| q == p))
+            })?;
             keys.insert(key.to_owned()).then(|| {
                 let title = if ask.title.trim().is_empty() { &request.text } else { &ask.title };
                 let detail = Some(ask.detail.as_str())
@@ -217,23 +285,22 @@ pub fn read_space_status(
 ) -> Option<SpaceStatus> {
     let role = workspace.space_manager(space_id).filter(StandingRole::is_enabled_space_manager)?;
     let artifacts = workspace.artifacts_of_space(space_id);
-    let (record, pin) = match newest_space_status(&role, &artifacts) {
-        Some((artifact, revision)) => match read(&artifact.id, revision.id) {
-            Some(record) => (
-                Some(record),
-                Some(ArtifactPin {
-                    artifact_id: artifact.id.clone(),
-                    revision: revision.id,
-                    device_id: artifact.device_id.clone(),
-                    run_at: revision.at,
-                }),
-            ),
-            None => (None, None),
-        },
-        None => (None, None),
+    let newest = newest_space_status(&role, &artifacts);
+    let pin = newest.as_ref().map(|(artifact, revision)| ArtifactPin {
+        artifact_id: artifact.id.clone(),
+        revision: revision.id,
+        device_id: artifact.device_id.clone(),
+        run_at: revision.at,
+    });
+    let parsed = newest.as_ref().map(|(artifact, revision)| read(&artifact.id, revision.id));
+    let record = match &parsed {
+        None => StatusRecord::Missing,
+        Some(None) => StatusRecord::Unreadable,
+        Some(Some(record)) => StatusRecord::Read(record),
     };
     let snapshot = mast_doc::materialize_work_outline(space_id, &workspace.work_outline_inputs(space_id));
-    Some(space_status(record.as_ref(), pin, &snapshot.user_action_requests, tz))
+    let scope = AskScope { role: &role, items: &snapshot.items, requests: &snapshot.user_action_requests };
+    Some(space_status(record, pin, &scope, tz))
 }
 
 /// Add the Space status to an assembled edition: the section, then its

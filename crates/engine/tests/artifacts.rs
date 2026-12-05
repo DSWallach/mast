@@ -1552,6 +1552,91 @@ const PLAN_V1: &str = "# Plan\n\n\
 > [!question] Q-2 · Which timezone?\n> status: open\n\n\
 > [!question] Q-3 · Reel labels?\n";
 
+/// Run with MAST_ARTIFACT_SYNC_BENCH=1 and --ignored --nocapture. The loop
+/// emits one line per pass including changed row kinds and elapsed time.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "artifact reconciliation load measurement"]
+async fn artifact_sync_load_bench() {
+    mast_engine::artifact_questions::BENCH_DIAGNOSTICS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let rig = rig().await;
+    let id = publish_plan(&rig, PLAN_V1, "bench-seed").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(mast_rpc::serve_ws_listener(listener, rig.core.rpc_service()));
+    let seed = artifact(&rig, &id);
+    for index in 0..300 {
+        let mut row = seed.clone();
+        row.id = format!("bench-artifact-{index}");
+        row.title = format!("Bench plan {index}");
+        row.pinned_as_plan = false;
+        row.comments = (0..10).map(|n| mast_proto::artifacts::ArtifactComment {
+            id: format!("C-{n}"), text: format!("Comment {n}"), ..Default::default()
+        }).collect();
+        rig.core.workspace.put_artifact(&row).unwrap();
+    }
+    eprintln!("artifact-sync-bench PHASE=settle");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    eprintln!("artifact-sync-bench PHASE=idle");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let cpu_ticks = || {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let fields: Vec<_> = stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
+        fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+    };
+    use mast_engine::artifact_questions::{BENCH_BROAD_TRIGGER, BENCH_CHAT_KIND_TRIGGER, BENCH_PASS_COUNT};
+    // broad = the original outline-kinds trigger; chat_kind = ae0fd4a69
+    // (whole chats kind); fingerprint = the chat fingerprint trigger.
+    for (mode, offset) in [("broad", 0), ("chat_kind", 30), ("fingerprint", 60)] {
+      let broad = mode == "broad";
+      BENCH_BROAD_TRIGGER.store(broad, std::sync::atomic::Ordering::Relaxed);
+      BENCH_CHAT_KIND_TRIGGER.store(mode == "chat_kind", std::sync::atomic::Ordering::Relaxed);
+      eprintln!("artifact-sync-bench PHASE=friction+messages mode={mode}");
+      let passes_before = BENCH_PASS_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+      let cpu_before = cpu_ticks();
+      let friction_started = std::time::Instant::now();
+      let mut list_ms = Vec::new();
+      let mut watch_ms = Vec::new();
+      for n in offset..offset + 30 {
+        let report: mast_proto::FrictionReport = serde_json::from_value(json!({
+            "id": format!("bench-friction-{n}"), "kind": "bug", "summary": "benchmark",
+            "whatHappened": "synthetic friction", "workaround": null, "suggestion": null,
+            "approval": null, "severity": null, "links": [],
+            "provenance": {"chatId": CHAT, "harness": "mock", "model": null,
+                "spaceId": SPACE, "workItemId": null, "branch": null,
+                "createdAt": n, "source": "agent"},
+            "fingerprint": format!("bench-{n}"), "occurrences": 1,
+            "lastSeen": n, "status": "open"
+        })).unwrap();
+        rig.core.workspace.record_friction(report).unwrap();
+        if n - offset < 20 {
+            let mast = Arc::new(mast_mcp::Mast::new(url.clone(), Some(rig.token.clone())));
+            let tools = mast_mcp::Tools::new(mast.clone());
+            let started = std::time::Instant::now();
+            let reply = tokio::time::timeout(Duration::from_secs(15), mast_mcp::benchmark_handle_request(&tools, json!(1), "tools/list", json!({}))).await.unwrap();
+            assert!(reply.get("result").is_some(), "tools/list: {reply}");
+            list_ms.push(started.elapsed().as_millis());
+            let started = std::time::Instant::now();
+            tokio::time::timeout(Duration::from_secs(15), mast.chats()).await.unwrap().unwrap();
+            watch_ms.push(started.elapsed().as_millis());
+        }
+        // Two persisted agent messages (preview + seen marker) per second.
+        for half in 0..2i64 {
+            rig.core.workspace.note_message(CHAT, &format!("bench agent message {n}.{half}"));
+            rig.core.workspace
+                .mark_chat_seen(CHAT, chrono::Utc::now() + chrono::Duration::milliseconds(n * 2 + half))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+      }
+      list_ms.sort_unstable();
+      watch_ms.sort_unstable();
+      eprintln!("artifact-sync-bench mcp_in_process mode={mode} samples={} list_median_ms={} list_p95_ms={} watch_median_ms={} watch_p95_ms={}", list_ms.len(), list_ms[10], list_ms[18], watch_ms[10], watch_ms[18]);
+      eprintln!("artifact-sync-bench PHASE=done mode={mode} passes={} cpu_ticks={} wall_ms={}", BENCH_PASS_COUNT.load(std::sync::atomic::Ordering::Relaxed) - passes_before, cpu_ticks() - cpu_before, friction_started.elapsed().as_millis());
+      tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    server.abort();
+}
+
 async fn publish_plan(rig: &Rig, body: &str, key: &str) -> String {
     std::fs::write(rig.worktree.join("plan.md"), body).unwrap();
     let reply = publish(
@@ -2406,6 +2491,10 @@ async fn publishing_and_resolving_trigger_the_background_sync_without_a_tick() {
         open_texts(&rig, &id),
         ["3 open questions in Receiving plan"]
     );
+    let narrow = rig.core.workspace.artifact_question_requests(SPACE);
+    let full = mast_engine::work_outline::WorkOutlineService::new(rig.core.workspace.clone())
+        .snapshot(SPACE).user_action_requests;
+    assert_eq!(narrow, full, "narrow request read must match full snapshot");
     // Dropping every question resolves the requests on the next event.
     publish_plan(&rig, "# Plan\n\nAll settled.\n", "v2").await;
     let started = std::time::Instant::now();
@@ -2414,6 +2503,113 @@ async fn publishing_and_resolving_trigger_the_background_sync_without_a_tick() {
             started.elapsed() < Duration::from_secs(5),
             "no event-driven resolve"
         );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_sync_ignores_unrelated_friction_writes() {
+    use std::sync::atomic::Ordering;
+    mast_engine::artifact_questions::BENCH_DIAGNOSTICS.store(true, Ordering::Relaxed);
+    let rig = rig().await;
+    let id = publish_plan(&rig, PLAN_V1, "friction-test").await;
+    let started = std::time::Instant::now();
+    while open_texts(&rig, &id).is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = mast_engine::artifact_questions::BENCH_PASS_COUNT.load(Ordering::Relaxed);
+    let report: mast_proto::FrictionReport = serde_json::from_value(json!({
+        "id":"friction-test", "kind":"bug", "summary":"test", "whatHappened":"test",
+        "workaround":null, "suggestion":null, "approval":null, "severity":null, "links":[],
+        "provenance":{"chatId":CHAT,"harness":"mock","model":null,"spaceId":SPACE,
+          "workItemId":null,"branch":null,"createdAt":1,"source":"agent"},
+        "fingerprint":"friction-test", "occurrences":1,"lastSeen":1,"status":"open"
+    })).unwrap();
+    rig.core.workspace.record_friction(report).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(mast_engine::artifact_questions::BENCH_PASS_COUNT.load(Ordering::Relaxed), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_sync_ignores_chat_message_and_seen_writes() {
+    use std::sync::atomic::Ordering;
+    mast_engine::artifact_questions::BENCH_DIAGNOSTICS.store(true, Ordering::Relaxed);
+    let rig = rig().await;
+    let id = publish_plan(&rig, PLAN_V1, "chat-churn-test").await;
+    let started = std::time::Instant::now();
+    while open_texts(&rig, &id).is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = mast_engine::artifact_questions::BENCH_PASS_COUNT.load(Ordering::Relaxed);
+    for n in 0..5 {
+        rig.core.workspace.note_message(CHAT, &format!("agent message {n}"));
+        rig.core.workspace
+            .mark_chat_seen(CHAT, chrono::Utc::now() + chrono::Duration::seconds(n))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        mast_engine::artifact_questions::BENCH_PASS_COUNT.load(Ordering::Relaxed),
+        before,
+        "chat previews and seen markers must not trigger artifact question passes"
+    );
+    // A Space move and an archive change what the pass reads: each runs one.
+    let wait_for_pass = |before: u64, what: &'static str| async move {
+        let started = std::time::Instant::now();
+        while mast_engine::artifact_questions::BENCH_PASS_COUNT.load(Ordering::Relaxed) == before {
+            assert!(started.elapsed() < Duration::from_secs(5), "{what} ran no pass");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        mast_engine::artifact_questions::BENCH_PASS_COUNT.load(Ordering::Relaxed)
+    };
+    assert!(rig.core.workspace.set_chat_space_for_test(CHAT, "space-elsewhere").unwrap());
+    let before = wait_for_pass(before, "moving the chat to another Space").await;
+    assert!(rig.core.workspace.set_chat_space_for_test(CHAT, SPACE).unwrap());
+    let before = wait_for_pass(before, "moving the chat back").await;
+    rig.core.workspace.set_chat_archived(CHAT, true).unwrap();
+    wait_for_pass(before, "archiving the chat").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_sync_rechecks_changes_during_a_pass() {
+    use std::sync::atomic::Ordering;
+    use mast_engine::artifact_questions::{BENCH_DIAGNOSTICS, BENCH_PASS_COUNT, BENCH_PAUSE_PASS, BENCH_PASS_PAUSED};
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) { BENCH_PAUSE_PASS.store(false, Ordering::Release); }
+    }
+    BENCH_DIAGNOSTICS.store(true, Ordering::Relaxed);
+    let rig = rig().await;
+    let id = publish_plan(&rig, PLAN_V1, "mid-pass").await;
+    let started = std::time::Instant::now();
+    while open_texts(&rig, &id).is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _release = Release;
+    BENCH_PAUSE_PASS.store(true, Ordering::Release);
+    let mut row = artifact(&rig, &id);
+    row.title = "First update".into();
+    rig.core.workspace.put_artifact(&row).unwrap();
+    let started = std::time::Instant::now();
+    while !BENCH_PASS_PAUSED.load(Ordering::Acquire) {
+        assert!(started.elapsed() < Duration::from_secs(5), "pass did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let before = BENCH_PASS_COUNT.load(Ordering::Relaxed);
+    row.title = "Second update".into();
+    rig.core.workspace.put_artifact(&row).unwrap();
+    BENCH_PAUSE_PASS.store(false, Ordering::Release);
+    let started = std::time::Instant::now();
+    while BENCH_PASS_COUNT.load(Ordering::Relaxed) == before {
+        assert!(started.elapsed() < Duration::from_secs(5), "mid-pass change was lost");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }

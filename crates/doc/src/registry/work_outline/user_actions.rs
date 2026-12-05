@@ -456,6 +456,31 @@ pub(crate) fn materialize_user_actions(
 }
 
 impl RegistryDoc {
+    /// The request portion of a Work Outline snapshot, without materializing
+    /// unrelated outline rows. Keep ordering, deduplication and the resolved
+    /// history limit identical to `materialize_user_actions`.
+    pub fn artifact_question_requests(&self, space_id: &str) -> Vec<UserActionRequestView> {
+        if self.row_state(KIND_SPACES, space_id) != RowState::Live {
+            return Vec::new();
+        }
+        let available: BTreeSet<String> = self.read_chats().unwrap_or_default().into_iter()
+            .filter(|chat| !chat.archived).map(|chat| chat.id).collect();
+        let mut decoded: Vec<_> = self.overlay_rows(KIND_USER_ACTION_REQUESTS).iter()
+            .filter_map(|row| decode_request(row).ok())
+            .filter(|request| request.view.space_id == space_id).collect();
+        finish_requests(&mut decoded, |chat| available.contains(chat));
+        let (mut open, mut resolved): (Vec<_>, Vec<_>) = decoded.into_iter()
+            .map(|request| request.view).partition(UserActionRequestView::is_open);
+        resolved.sort_by(|a, b| {
+            let at = |r: &UserActionRequestView| r.resolution.as_ref().map_or(0, |res| res.at);
+            at(b).cmp(&at(a)).then_with(|| a.id.cmp(&b.id))
+        });
+        resolved.truncate(user_action_limits::MAX_RECENT_RESOLVED_REQUESTS);
+        open.extend(resolved);
+        open.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        open
+    }
+
     // ── reads ───────────────────────────────────────────────────────────────
 
     /// Request and proposal rows of one Space (materializer inputs).
@@ -464,10 +489,11 @@ impl RegistryDoc {
         space_id: &str,
     ) -> (Vec<RegistryRow>, Vec<RegistryRow>) {
         let of_space = |kind: &str| {
-            self.overlay_rows(kind)
-                .into_iter()
-                .filter(|row| row.fields.get("spaceId").and_then(Value::as_str) == Some(space_id))
-                .collect::<Vec<_>>()
+            let mut rows = Vec::new();
+            self.visit_filtered_rows(kind, |row| {
+                row.fields.get("spaceId").and_then(Value::as_str) == Some(space_id)
+            }, |row| rows.push(row.clone()));
+            rows
         };
         (
             of_space(KIND_USER_ACTION_REQUESTS),
