@@ -42,6 +42,53 @@ pub(super) fn checkout_layout_from_fs(path: &Path) -> Option<(PathBuf, PathBuf)>
     None
 }
 
+/// The shared ("common") git dir of `git_dir`: itself, or what its
+/// `commondir` file names (linked worktrees).
+pub(super) fn common_git_dir(git_dir: &Path) -> PathBuf {
+    match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(text) if !text.trim().is_empty() => {
+            let common = Path::new(text.trim());
+            let common = if common.is_absolute() { common.to_path_buf() } else { git_dir.join(common) };
+            std::fs::canonicalize(&common).unwrap_or(common)
+        }
+        _ => git_dir.to_path_buf(),
+    }
+}
+
+fn is_object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The commit `HEAD` names, read from the ref files without spawning git:
+/// a detached object id, or a branch's loose ref, or its packed-refs line.
+/// `None` means "ask git" (reftable, symbolic refs other than a branch, a
+/// missing ref such as an unborn branch, anything unexpected).
+pub(super) fn head_sha_from_fs(path: &Path) -> Option<String> {
+    let (_, git_dir) = checkout_layout_from_fs(path)?;
+    let common = common_git_dir(&git_dir);
+    if common.join("reftable").exists() {
+        return None;
+    }
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    if is_object_id(head) {
+        return Some(head.to_ascii_lowercase());
+    }
+    let reference = head.strip_prefix("ref:")?.trim();
+    if !reference.starts_with("refs/heads/") || reference.contains("..") {
+        return None;
+    }
+    if let Ok(loose) = std::fs::read_to_string(common.join(reference)) {
+        let loose = loose.trim();
+        return is_object_id(loose).then(|| loose.to_ascii_lowercase());
+    }
+    let packed = std::fs::read_to_string(common.join("packed-refs")).ok()?;
+    packed.lines().find_map(|line| {
+        let (sha, name) = line.split_once(' ')?;
+        (name.trim() == reference && is_object_id(sha)).then(|| sha.to_ascii_lowercase())
+    })
+}
+
 /// [`checkout_layout_from_fs`] on the blocking pool, so a wedged mount cannot
 /// stall a runtime worker.
 pub(super) async fn checkout_layout(path: &Path) -> Option<(PathBuf, PathBuf)> {

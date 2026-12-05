@@ -225,7 +225,7 @@ impl Transcript {
     /// Advance the prompt glide or hand a filled reservation to tail-follow.
     /// Reservation sizing happens in the list layout, never in this callback.
     pub(super) fn step_own_turn(&mut self, cx: &mut Context<Self>) {
-        if self.route_exit_pending(cx) {
+        if self.route_exit_pending(cx) || self.selection_holds_viewport() {
             return;
         }
         self.own_turn_kick = false;
@@ -262,11 +262,7 @@ impl Transcript {
             let held = self.own_turn.take().is_some_and(|a| a.held);
             self.own_turn_last_tick = None;
             self.list.set_tail_reservation(None);
-            if held
-                || self.pinned
-                || (self.selection_drag_position.is_none()
-                    && self.distance_from_bottom() <= AT_BOTTOM_PX)
-            {
+            if held || self.pinned || self.distance_from_bottom() <= AT_BOTTOM_PX {
                 self.engage_pin(cx);
             } else {
                 cx.notify();

@@ -2469,17 +2469,20 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.set_friction_status(space_id, fingerprint, status, item_id, promoted_at))?)
     }
 
-    pub fn dismiss_friction(&self, space_id: &str, fingerprint: &str, reason: &str) -> Result<mast_proto::FrictionReport, EngineError> {
-        Ok(self.mutate(|doc| -> Result<_, mast_doc::DocError> {
-            let report = doc.set_friction_status(space_id, fingerprint, mast_proto::FrictionStatus::Dismissed, None, None)?;
-            let hlc = doc.mint_hlc();
-            doc.write_ops(vec![mast_doc::registry::RowOp {
-                kind: mast_doc::registry::friction::KIND_FRICTION_REPORTS.into(),
-                id: report.id.clone(), op: mast_doc::registry::OpKind::Update,
-                set: Some(BTreeMap::from([("dismissalReason".into(), serde_json::json!(reason))])), hlc, clocks: None,
-            }])?;
-            Ok(report)
-        })?)
+    /// Dismiss report `id` of `space_id`: one row lookup and one single-op
+    /// batch under the registry lock (no scan of the Space's reports).
+    pub fn dismiss_friction(&self, space_id: &str, id: &str, reason: &str) -> Result<mast_proto::FrictionReport, EngineError> {
+        Ok(self.mutate(|doc| doc.dismiss_friction(space_id, id, reason))?)
+    }
+
+    /// Ids of a Space's live friction reports, without decoding them.
+    pub fn friction_report_ids(&self, space_id: &str) -> Vec<String> {
+        self.read(|doc| doc.friction_report_ids(space_id))
+    }
+
+    /// Whether a chat of `space_id` has `parent` as its parent (no chat decode).
+    pub fn has_child_chat_in_space(&self, parent: &str, space_id: &str) -> bool {
+        self.read(|doc| doc.has_child_chat_in_space(parent, space_id))
     }
 
     pub fn record_friction(&self, report: mast_proto::FrictionReport) -> Result<mast_proto::FrictionReport, EngineError> {
@@ -2639,6 +2642,53 @@ impl WorkspaceHost {
     /// planning artifacts): unchanged ⇒ nothing plan-question sync reads changed.
     pub fn work_outline_kinds_generation(&self) -> u64 {
         self.read(|doc| doc.work_outline_kinds_generation())
+    }
+
+    /// Inputs used by artifact question reconciliation: artifact content and
+    /// answers, action requests, items, and the Space gate (by generation),
+    /// plus a fingerprint of the chat fields it reads (id, Space, archived),
+    /// so message previews and seen markers on chat rows cost no pass.
+    pub fn artifact_question_generation(&self) -> (u64, u64) {
+        self.read(|doc| (
+            doc.kinds_generation(&[
+                mast_proto::artifacts::KIND_ARTIFACTS,
+                "userActionRequests",
+                "workItems",
+                mast_doc::registry::KIND_SPACES,
+            ]),
+            doc.artifact_question_chat_fingerprint(),
+        ))
+    }
+
+    /// The earlier trigger that watched the whole chats kind generation
+    /// (every message preview moved it); only the load bench compares it.
+    #[doc(hidden)]
+    pub fn artifact_question_generation_by_chat_kind(&self) -> u64 {
+        self.read(|doc| doc.kinds_generation(&[
+            mast_proto::artifacts::KIND_ARTIFACTS,
+            "userActionRequests",
+            "workItems",
+            mast_doc::registry::KIND_CHATS,
+            mast_doc::registry::KIND_SPACES,
+        ]))
+    }
+
+    /// Test seam: re-home a chat into another Space (the Space-repair write).
+    #[doc(hidden)]
+    pub fn set_chat_space_for_test(&self, chat_id: &str, space_id: &str) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.set_chat_space(chat_id, space_id))?)
+    }
+
+    pub fn artifact_question_requests(&self, space_id: &str) -> Vec<mast_proto::UserActionRequestView> {
+        self.read(|doc| doc.artifact_question_requests(space_id))
+    }
+
+    /// Per-kind markers for opt-in reconciliation diagnostics.
+    pub fn outline_kind_generations(&self) -> Vec<(&'static str, u64)> {
+        self.read(|doc| mast_doc::registry::work_outline::WORK_OUTLINE_KINDS.iter().copied()
+            .chain(std::iter::once(mast_doc::registry::KIND_STANDING_ROLES))
+            .map(|kind| (kind, doc.kinds_generation(&[kind])))
+            .collect())
     }
 
     /// Change marker of the rows a role-less coordinator judgement reads:
