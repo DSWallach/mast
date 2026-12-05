@@ -712,9 +712,7 @@ impl SessionsEngine {
         // The user's own `mast mcp` servers duplicate this chat's injected
         // server; they are left out unless the Space keeps them.
         injection.keep_user_mast_servers = !space_id.is_empty()
-            && mast_doc::materialize_work_outline(&space_id, &workspace.work_outline_inputs(&space_id))
-                .space_settings
-                .user_mast_mcp_in_chats;
+            && workspace.keep_user_mast_servers(&space_id);
         Some((lease, injection))
     }
 

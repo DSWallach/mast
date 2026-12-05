@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.33]
+
+- Work Outline subscriptions reuse the last unchanged snapshot for the same Space. Cold reads avoid copying unrelated instruction and configuration rows. Chat launch reads the Space’s MCP setting directly.
+
 ## [0.3.32]
 
 - Friction: `dismiss_friction` is fast again. Each call used to decode every chat, build the whole work outline and decode every friction report twice (once while holding the registry lock), then write two batches; on a large registry calls took minutes. Now a dismissal looks the report up by id and writes one small change (status, cleared promotion, reason) in one batch.

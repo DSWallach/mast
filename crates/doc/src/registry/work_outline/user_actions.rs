@@ -489,10 +489,11 @@ impl RegistryDoc {
         space_id: &str,
     ) -> (Vec<RegistryRow>, Vec<RegistryRow>) {
         let of_space = |kind: &str| {
-            self.overlay_rows(kind)
-                .into_iter()
-                .filter(|row| row.fields.get("spaceId").and_then(Value::as_str) == Some(space_id))
-                .collect::<Vec<_>>()
+            let mut rows = Vec::new();
+            self.visit_filtered_rows(kind, |row| {
+                row.fields.get("spaceId").and_then(Value::as_str) == Some(space_id)
+            }, |row| rows.push(row.clone()));
+            rows
         };
         (
             of_space(KIND_USER_ACTION_REQUESTS),
