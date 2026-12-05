@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.35]
+
+- Engine: agent tool calls no longer read the whole registry to find the calling chat's role. The role of every chat comes from one index, rebuilt only when a role changes, and each call reads it once.
+- Engine: when a worker's turn ends, the engine reads only that worker's chat and its parent instead of every chat, and a chat-list change touching a few chats reads only those.
+- Engine: reading a chat's diff targets no longer rewrites the registry or checks every chat's paths. Only a chat whose worktree is gone is pruned.
+- Agent tools: naming a chat by its full id reads only that chat (and the caller's own) instead of the full chat list, and one-off chat and session reads end their stream after the first snapshot, so they no longer leave a subscriber that serializes every later change.
+
 ## [0.3.34]
 
 - Engine: an idle engine no longer burns CPU. Each Space's outline pass cleared the "final status sent" marker of item roles in other Spaces, and the next Space's pass set it again: several registry writes a second with no activity, each one rebuilding every Work Outline and the chat lists, and each synced to other devices. On a copy of a large real registry (1,370 chats), idle engine CPU drops from 120% to 7%.
