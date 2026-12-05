@@ -45,6 +45,13 @@ pub(crate) fn checkout_branch_from_fs(path: &Path) -> Option<String> {
     head.trim().strip_prefix("ref: refs/heads/")
         .filter(|branch| !branch.is_empty()).map(str::to_owned)
 }
+/// A checkout's canonical common git dir without spawning git; `None` means
+/// "ask git" (same doubts as [`checkout_layout::checkout_layout_from_fs`]).
+pub(crate) fn common_git_dir_from_fs(path: &Path) -> Option<PathBuf> {
+    let (_, git_dir) = checkout_layout::checkout_layout_from_fs(path)?;
+    let common = checkout_layout::common_git_dir(&git_dir);
+    common.join("objects").is_dir().then_some(common)
+}
 pub use workspace_access_policy::is_automatic_access_blocked;
 pub(crate) use workspace_access_policy::{home_dir, is_broad_workspace_root, is_broad_workspace_root_resolved};
 
@@ -285,6 +292,14 @@ impl Repos {
     /// Commit checked out at `path`, or `None` for a repository without an
     /// initial commit.
     pub async fn head_sha(&self, path: &Path) -> Result<Option<String>, EngineError> {
+        // Fast path: HEAD and the branch ref read from disk. This runs on
+        // every poll of every chat's checkout, so it must not spawn git.
+        let probe = path.to_path_buf();
+        if let Ok(Some(sha)) =
+            tokio::task::spawn_blocking(move || checkout_layout::head_sha_from_fs(&probe)).await
+        {
+            return Ok(Some(sha));
+        }
         match self
             .git(&["rev-parse", "--verify", "HEAD^{commit}"], Some(path))
             .await

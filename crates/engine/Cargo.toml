@@ -66,6 +66,7 @@ nucleo-matcher.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+mast-mcp.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 ctor = "1"
 zip.workspace = true

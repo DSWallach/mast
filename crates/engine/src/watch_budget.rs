@@ -48,6 +48,10 @@ impl Watcher {
         })
     }
 
+    pub(crate) fn unwatch(&mut self, path: &std::path::Path) -> notify::Result<()> {
+        notify::Watcher::unwatch(&mut self.watcher, path)
+    }
+
     pub(crate) fn watch(
         &mut self,
         path: &std::path::Path,
@@ -55,6 +59,62 @@ impl Watcher {
     ) -> notify::Result<()> {
         notify::Watcher::watch(&mut self.watcher, path, mode)
     }
+}
+
+/// Engine-local inotify consumption. Other processes also consume the user's
+/// quota; kernel registration errors remain the final guard.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+struct InotifyUsage {
+    instances: usize,
+    watches: usize,
+    max_instances: usize,
+    max_watches: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl InotifyUsage {
+    fn near_limit(self) -> bool {
+        self.instances.saturating_mul(10) >= self.max_instances.saturating_mul(9)
+            || self.watches.saturating_mul(10) >= self.max_watches.saturating_mul(9)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sample_inotify_usage() -> Option<InotifyUsage> {
+    let read_limit = |name: &str| -> Option<usize> {
+        std::fs::read_to_string(format!("/proc/sys/fs/inotify/{name}")).ok()?.trim().parse().ok()
+    };
+    let mut usage = InotifyUsage {
+        instances: 0, watches: 0,
+        max_instances: read_limit("max_user_instances")?,
+        max_watches: read_limit("max_user_watches")?,
+    };
+    for fd in std::fs::read_dir("/proc/self/fd").ok()?.flatten() {
+        if std::fs::read_link(fd.path()).ok().is_none_or(|p| p != std::path::Path::new("anon_inode:inotify")) { continue; }
+        usage.instances += 1;
+        if let Ok(info) = std::fs::read_to_string(std::path::Path::new("/proc/self/fdinfo").join(fd.file_name())) {
+            usage.watches += info.lines().filter(|line| line.starts_with("inotify wd:")).count();
+        }
+    }
+    Some(usage)
+}
+
+pub(crate) fn inotify_near_limit() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        type CachedUsage = Option<(Instant, Option<InotifyUsage>)>;
+        static CACHE: OnceLock<Mutex<CachedUsage>> = OnceLock::new();
+        let mut cache = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
+        if cache.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(5)) {
+            *cache = Some((Instant::now(), sample_inotify_usage()));
+        }
+        cache.as_ref().and_then(|(_, usage)| *usage).is_some_and(InotifyUsage::near_limit)
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 fn watcher_limit() -> usize {
@@ -79,6 +139,18 @@ fn watcher_limit() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn injected_inotify_limits_trigger_fallback() {
+        let mut usage = InotifyUsage { instances: 8, watches: 89, max_instances: 10, max_watches: 100 };
+        assert!(!usage.near_limit());
+        usage.watches = 90;
+        assert!(usage.near_limit());
+        usage.watches = 1;
+        usage.instances = 9;
+        assert!(usage.near_limit());
+    }
+
     #[test]
     fn permits_are_bounded_and_released() {
         static BUDGET: Budget = Budget {

@@ -2833,24 +2833,40 @@ impl AgentToolsService {
         if id.is_empty() || reason.is_empty() || reason.chars().count() > 1000 {
             return Err(AgentToolError::invalid("id and reason (at most 1000 characters) are required"));
         }
-        let direct_children = self.workspace.read_chats().map_err(|error| AgentToolError::invalid(error.to_string()))?.iter().any(|chat| chat.space_id.as_deref() == Some(&context.grant.space_id) && chat.parent_chat_id.as_deref() == Some(&context.grant.chat_id));
-        let snapshot = self.work_outline.snapshot(&context.grant.space_id);
-        let project_workers = context.current_item_id().and_then(|item| snapshot.worker_destination_for(&item)).is_some_and(|destination| {
-            snapshot.assignments.iter().any(|assignment| assignment.chat_id != context.grant.chat_id && assignment.work_item_id.as_deref().is_some_and(|item| snapshot.is_within(destination, item)))
-        });
-        let orchestrator = direct_children || project_workers;
-        if context.admin_space.as_deref() != Some(&context.grant.space_id) && !orchestrator {
-            return Err(WorkOutlineError::unauthorized("Only orchestrator or admin chats may dismiss friction").into());
-        }
-        if self.workspace.registry_row(mast_doc::registry::friction::KIND_FRICTION_REPORTS, id)
-            .and_then(|row| row.fields.get("provenance").and_then(|value| value.get("spaceId")).and_then(Value::as_str).map(str::to_owned))
+        // Cheap refusals first, from single rows and stored fields: another
+        // Space's id, an unknown id and a repeat dismissal never reach the
+        // chat and outline reads below. Each call used to decode every chat,
+        // build the whole outline and decode every report twice, once under
+        // the registry write lock.
+        const KIND: &str = mast_doc::registry::friction::KIND_FRICTION_REPORTS;
+        let space_of = |row: &mast_doc::RegistryRow| row.fields.get("provenance").and_then(|value| value.get("spaceId")).and_then(Value::as_str).map(str::to_owned);
+        if self.workspace.registry_row(KIND, id).filter(|row| !row.deleted).and_then(|row| space_of(&row))
             .is_some_and(|space_id| space_id != context.grant.space_id) {
             return Err(WorkOutlineError::unauthorized("Reports from another Space cannot be dismissed").into());
         }
-        let reports = self.workspace.friction_reports(&context.grant.space_id);
-        let id = resolve_id(id, reports.iter().map(|report| report.id.as_str()), "friction report")?;
-        let report = reports.iter().find(|report| report.id == id).expect("resolved report");
-        let report = self.workspace.dismiss_friction(&context.grant.space_id, &report.fingerprint, reason).map_err(|error| AgentToolError::invalid(error.to_string()))?;
+        let ids = self.workspace.friction_report_ids(&context.grant.space_id);
+        let id = resolve_id(id, ids.iter().map(String::as_str), "friction report")?;
+        let row = self.workspace.registry_row(KIND, &id).ok_or_else(|| AgentToolError::invalid("friction report not found"))?;
+        if row.fields.get("status").and_then(Value::as_str) == Some("dismissed") {
+            let previous = row.fields.get("dismissalReason").and_then(Value::as_str).unwrap_or("none recorded");
+            return Err(AgentToolError::invalid(format!("friction report {id} is already dismissed (reason: {previous})")));
+        }
+        // Authorization: an admin, a chat with a child chat in this Space,
+        // or a project orchestrator with workers. The outline is built only
+        // when the cheaper checks have not already decided.
+        let admin = context.admin_space.as_deref() == Some(&context.grant.space_id);
+        let orchestrator = admin
+            || self.workspace.has_child_chat_in_space(&context.grant.chat_id, &context.grant.space_id)
+            || context.current_item_id().is_some_and(|item| {
+                let snapshot = self.work_outline.snapshot(&context.grant.space_id);
+                snapshot.worker_destination_for(&item).is_some_and(|destination| {
+                    snapshot.assignments.iter().any(|assignment| assignment.chat_id != context.grant.chat_id && assignment.work_item_id.as_deref().is_some_and(|item| snapshot.is_within(destination, item)))
+                })
+            });
+        if !orchestrator {
+            return Err(WorkOutlineError::unauthorized("Only orchestrator or admin chats may dismiss friction").into());
+        }
+        let report = self.workspace.dismiss_friction(&context.grant.space_id, &id, reason).map_err(|error| AgentToolError::invalid(error.to_string()))?;
         Ok(json!({"report": report, "dismissalReason": reason}))
     }
 
