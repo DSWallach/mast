@@ -277,6 +277,36 @@ async fn a_move_whose_save_fails_after_rotation_still_tells_the_target_and_a_ret
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_move_whose_notice_is_not_saved_fails_and_a_retry_sends_the_saved_summary() {
+    let (rig, _tmp) = host().await;
+    chat(&rig, "target");
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(|event: &str, chat: &str| {
+        event == "chat_persist_failure" && chat == "target"
+    })));
+    let error = move_role(&rig, json!({"targetChat":"target","summary":"Notice not saved.","idempotencyKey":"move-notice"}))
+        .await
+        .unwrap_err();
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
+    assert!(error.contains("notice could not be queued or saved") && error.contains("same idempotencyKey"), "{error}");
+    // The role moved; the intent, with the summary, stays for the retry.
+    assert_eq!(rig.core.workspace.standing_role_of_chat("target").map(|role| role.role), Some(StandingRoleKind::Manager));
+    let intent = rig.core.workspace.role_move_intent("manager").expect("the intent stays until the notice is saved");
+    assert_eq!(intent.summary.as_deref(), Some("Notice not saved."));
+
+    // A retry with the same key and no summary sends the saved one, once.
+    let again = move_role(&rig, json!({"targetChat":"target","idempotencyKey":"move-notice"})).await.expect("the retry finishes");
+    assert_eq!(again["replayed"], true);
+    assert_eq!(rig.core.workspace.role_move_intent("manager"), None, "the saved notice dropped the intent");
+    until("the target gets its notice with the saved summary", || {
+        rig.runs.lock().unwrap().iter().any(|prompt| prompt.contains("moved its") && prompt.contains("Notice not saved."))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let notices = rig.runs.lock().unwrap().iter().filter(|prompt| prompt.contains("Notice not saved.")).count();
+    assert_eq!(notices, 1, "the notice is delivered once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_move_a_restart_stopped_before_its_rotation_is_finished_at_startup() {
     let (rig, _tmp) = host().await;
     chat(&rig, "lead");

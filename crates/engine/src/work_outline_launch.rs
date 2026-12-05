@@ -1549,6 +1549,9 @@ impl WorkItemLaunchService {
                 // repeats.
                 let role = self.workspace.standing_role_of_chat(target);
                 let workers = self.workspace.hand_off_workers(source, target).unwrap_or_default();
+                // The summary saved with the move, which a retry may not repeat.
+                let saved_summary = self.workspace.role_move_intent(source).and_then(|intent| intent.summary);
+                let summary = saved_summary.as_deref().or(summary);
                 if let Some(role) = &role {
                     let space = self.workspace.chat(target).ok().flatten().and_then(|chat| chat.space_id).unwrap_or_default();
                     let item = self.workspace.chat_assigned_work_item(target, &space).unwrap_or_else(|| role.scope_item_id.clone());
@@ -1781,15 +1784,22 @@ impl WorkItemLaunchService {
             .queue_message_with_id(target, &derive_id(operation_id, "role-move-notice"), &notice, Vec::new(), true)
             .await
             .and_then(|_| self.doc_host.persist_chat_now(target));
-        match (&saved, noticed) {
+        let noticed = match (&saved, noticed) {
             (Ok(()), Ok(())) => {
                 if let Err(err) = self.workspace.clear_role_move_intent(source) {
                     tracing::warn!(%source, %target, error = %err, "could not drop the intent of a finished role move");
                 }
+                Ok(())
             }
-            (_, Err(err)) => tracing::warn!(%target, error = %err, "role move notice not queued or not saved; kept for a retry"),
-            (Err(_), Ok(())) => {}
-        }
+            (_, Err(err)) => {
+                tracing::warn!(%target, error = %err, "role move notice not queued or not saved; kept for a retry");
+                Err(conflict(format!(
+                    "The role moved to chat {target}, but its notice could not be queued or saved ({err}). \
+                     Retry with the same idempotencyKey to send it; the saved summary is used."
+                )))
+            }
+            (Err(_), Ok(())) => Ok(()),
+        };
         let host = self.doc_host.clone();
         let wakes = wakes.clone();
         let (from_id, to_id) = (source.to_owned(), target.to_owned());
@@ -1800,7 +1810,9 @@ impl WorkItemLaunchService {
             wakes.evaluate(&to_id, false).await;
             host.kick_drains();
         });
-        saved
+        // A failed save is retried the same way; either error leaves the
+        // intent, which holds the summary, for the retry or the next start.
+        saved.and(noticed)
     }
 
     async fn create_orchestrator_successor_locked(
