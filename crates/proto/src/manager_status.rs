@@ -636,7 +636,7 @@ mod tests {
     fn manager_status_missing_reordered_or_extra_sections_are_refused() {
         let missing = document().replace("## What is next\nNone\n", "");
         assert!(validate_manager_status(&missing).unwrap_err().contains("Found:"));
-        let inserted = document().replace("## Decisions\n", "## Notes\nx\n## Decisions\n");
+        let inserted = document().replace("## What is next\n", "## Notes\nx\n## What is next\n");
         assert!(validate_manager_status(&inserted).is_err());
         let mut swapped = MANAGER_STATUS_SECTIONS;
         swapped.swap(0, 1);

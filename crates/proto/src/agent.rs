@@ -1773,6 +1773,7 @@ pub mod agent_tools {
         tools::DIRECTIVE_RECORD_COPY,
         tools::LIVING_DOC_REGISTER,
         tools::SWAP_WORKER,
+        tools::IMPORT_PROPOSE,
         "create_chat",
         "send_message",
     ];
@@ -2248,10 +2249,9 @@ pub mod agent_tools {
                 p("contentHash", "the clause's contentHash, as listed"),
                 p("target", "mastGlobal, spaceInstruction, directive, userSkill or userHook, as listed"),
                 p("text", "the clause condensed to a short standing policy"),
-                KEY_CREATE,
             ],
-            optional: &[p("directiveKind", "directive only: focus, task or decision (default)")],
-            example: r#"{"path": "/home/u/.claude/CLAUDE.md", "startLine": 3, "endLine": 4, "contentHash": "<hex>", "target": "mastGlobal", "text": "Never push to the fedora remote.", "idempotencyKey": "import-1"}"#,
+            optional: &[p("directiveKind", "directive only: focus, task or decision (default)"), KEY_TURN],
+            example: r#"{"path": "/home/u/.claude/CLAUDE.md", "startLine": 3, "endLine": 4, "contentHash": "<hex>", "target": "mastGlobal", "text": "Never push to the fedora remote."}"#,
         },
         ToolUsage {
             tool: tools::LIVING_DOC_REGISTER,
@@ -2908,6 +2908,24 @@ pub mod agent_tools {
                 assert_eq!(fill_turn_idempotency_key(tool, "c", "r", &mut args), None, "{tool}");
                 assert_eq!(args, json!({}));
             }
+        }
+
+        #[test]
+        fn import_propose_derives_its_key_per_turn() {
+            let call = || json!({ "path": "/home/u/.claude/CLAUDE.md", "startLine": 3, "endLine": 4, "contentHash": "h", "target": "mastGlobal", "text": "x" });
+            let key = |run: &str| {
+                let mut args = call();
+                fill_turn_idempotency_key(tools::IMPORT_PROPOSE, "c", run, &mut args).expect("derived");
+                args["idempotencyKey"].clone()
+            };
+            // A retry in the same turn replays; a later turn is a new call.
+            assert_eq!(key("r1"), key("r1"));
+            assert_ne!(key("r1"), key("r2"));
+            // An explicit key wins.
+            let mut args = call();
+            args["idempotencyKey"] = json!("mine");
+            fill_turn_idempotency_key(tools::IMPORT_PROPOSE, "c", "r1", &mut args);
+            assert_eq!(args["idempotencyKey"], json!("mine"));
         }
 
         #[test]

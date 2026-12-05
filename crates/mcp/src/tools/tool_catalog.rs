@@ -1005,7 +1005,7 @@ pub(super) fn agents_import_catalog() -> Vec<ToolDef> {
             "directiveKind":{"type":"string","enum":["focus","task","decision"]},
             "text":{"type":"string"},
             "idempotencyKey":{"type":"string"}
-        },"required":["path","startLine","endLine","contentHash","target","text","idempotencyKey"]}),
+        },"required":["path","startLine","endLine","contentHash","target","text"]}),
     }]
 }
 

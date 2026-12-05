@@ -2676,10 +2676,11 @@ mod tests {
         tools.keep_user_mast_servers = true;
         let mut kept = thread_start_params(&request, false);
         without_user_mast_servers(&mut kept, Some(&tools), Some(dir.path()));
-        assert!(!kept.contains_key("config"));
+        // Only the native floor every thread carries (D-90); no server overrides.
+        assert_eq!(kept["config"], NATIVE_FLOOR());
         let mut no_tools = thread_start_params(&request, false);
         without_user_mast_servers(&mut no_tools, None, Some(dir.path()));
-        assert!(!no_tools.contains_key("config"));
+        assert_eq!(no_tools["config"], NATIVE_FLOOR());
     }
 
     #[test]
