@@ -609,6 +609,19 @@ impl RegistryDoc {
             .max(self.kinds_generation(&[KIND_SPACES, KIND_STANDING_ROLES]))
     }
 
+    /// [`Self::work_outline_structure_generation`] without friction reports.
+    /// They feed only the approval rules' hit counts in the snapshot, so a
+    /// reader that ignores those skips the rebuild a friction write causes.
+    pub fn work_outline_structure_generation_except_friction(&self) -> u64 {
+        let kinds: Vec<&str> = WORK_OUTLINE_KINDS
+            .iter()
+            .copied()
+            .filter(|kind| *kind != crate::registry::friction::KIND_FRICTION_REPORTS)
+            .chain([KIND_SPACES, KIND_STANDING_ROLES])
+            .collect();
+        self.kinds_generation(&kinds)
+    }
+
     /// Hash of exactly the Chat and session fields [`Self::work_outline_inputs`]
     /// reads for `space_id`: the Space's Chats' `(id, spaceId, archived)` and
     /// every reported `executionSession`. Heartbeats, transcript appends,

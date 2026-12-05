@@ -20,6 +20,8 @@
 //! live Chat the request is system-origin. Serialized passes prevent duplicate
 //! creates, while a resolved request can be created again.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,6 +47,13 @@ pub const SAFETY_SWEEP: Duration = Duration::from_secs(300);
 /// tests all call `reconcile`, and two concurrent passes would both create a
 /// request for the same question.
 static PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What one [`ArtifactQuestionSync::reconcile_all`] pass reads once: the
+/// chats, and each Space's requests (dropped when the pass writes to it).
+struct Pass {
+    chats: Option<std::collections::HashMap<String, mast_proto::Chat>>,
+    requests: RefCell<std::collections::HashMap<String, Rc<Vec<UserActionRequestView>>>>,
+}
 // Test and bench hooks. They exist only in test builds (the `test-hooks`
 // feature, which this crate's own tests enable), never in a release binary.
 /// Enable pass diagnostics for the ignored load benchmark.
@@ -180,14 +189,23 @@ impl ArtifactQuestionSync {
     /// Required Action writes (create or resolve) plus recorded answers.
     pub fn reconcile_all(&self) -> usize {
         let ws = self.artifacts.workspace();
-        let chats: Option<std::collections::HashMap<_, _>> = ws.read_chats().ok()
-            .map(|rows| rows.into_iter().map(|chat| (chat.id.clone(), chat)).collect());
+        let pass = Pass {
+            chats: ws.read_chats().ok()
+                .map(|rows| rows.into_iter().map(|chat| (chat.id.clone(), chat)).collect()),
+            requests: Default::default(),
+        };
         let mut changes = 0;
         for artifact in ws.all_artifacts() {
             if artifact.device_id != self.artifacts.device_id() {
                 continue;
             }
-            changes += self.reconcile_with_chats(&artifact.id, chats.as_ref());
+            let written = self.reconcile_in(&artifact.id, Some(&pass));
+            if written > 0 {
+                // This artifact wrote requests: later artifacts of its Space
+                // read them afresh.
+                pass.requests.borrow_mut().remove(&artifact.space_id);
+            }
+            changes += written;
         }
         changes
     }
@@ -299,10 +317,11 @@ impl ArtifactQuestionSync {
 
     /// Reconcile one artifact; see the module docs.
     pub fn reconcile(&self, artifact_id: &str) -> usize {
-        self.reconcile_with_chats(artifact_id, None)
+        self.reconcile_in(artifact_id, None)
     }
 
-    fn reconcile_with_chats(&self, artifact_id: &str, chats: Option<&std::collections::HashMap<String, mast_proto::Chat>>) -> usize {
+    fn reconcile_in(&self, artifact_id: &str, pass: Option<&Pass>) -> usize {
+        let chats = pass.and_then(|pass| pass.chats.as_ref());
         let _pass = PASS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -317,14 +336,14 @@ impl ArtifactQuestionSync {
             return 0;
         }
         if artifact.kind == mast_proto::ArtifactKind::DecisionSheet {
-            return self.reconcile_sheet(&artifact, &item, chats);
+            return self.reconcile_sheet(&artifact, &item, pass);
         }
         if !(artifact.pinned_as_plan || artifact.role.as_deref() == Some("plan")) {
             return 0;
         }
         let questions = self.artifacts.plan_questions(&artifact);
         let sheet_revision = self.artifacts.plan_sheet_revision(&artifact);
-        let requests_in_space = self.question_requests(&artifact.space_id);
+        let requests_in_space = self.question_requests_in(&artifact.space_id, pass);
         let origin = self.origin_for(&artifact, chats);
         let approval_key = approval_key(&artifact.id);
         let mut changes = 0;
@@ -493,14 +512,15 @@ impl ArtifactQuestionSync {
     }
 
     /// Keep one Required Action for all unanswered rows in a sheet.
-    fn reconcile_sheet(&self, artifact: &ArtifactView, item: &str, chats: Option<&std::collections::HashMap<String, mast_proto::Chat>>) -> usize {
+    fn reconcile_sheet(&self, artifact: &ArtifactView, item: &str, pass: Option<&Pass>) -> usize {
+        let chats = pass.and_then(|pass| pass.chats.as_ref());
         let Ok(bytes) = self.artifacts.current_bytes(artifact) else { return 0; };
         let Ok(source) = std::str::from_utf8(&bytes) else { return 0; };
         let Ok(sheet) = mast_proto::decision_sheet::DecisionSheet::parse(source) else { return 0; };
         let open: Vec<_> = sheet.decision_rows().into_iter()
             .filter(|row| row.status.state == "open" && !artifact.decisions.iter().any(|decision| decision.row_id == row.id && decision.revision == artifact.current_revision)).collect();
         let key = format!("artsheet:{}", artifact.id);
-        let requests_in_space = self.question_requests(&artifact.space_id);
+        let requests_in_space = self.question_requests_in(&artifact.space_id, pass);
         let requests: Vec<_> = requests_in_space.iter()
             .filter(|request| request.work_item_id == item && request.dedupe_key.as_deref() == Some(key.as_str()))
             .collect();
@@ -592,6 +612,17 @@ impl ArtifactQuestionSync {
             message_id: None,
             tool_call_id: None,
         }
+    }
+
+    /// A Space's requests, read once per [`Pass`] (until the pass writes).
+    fn question_requests_in(&self, space: &str, pass: Option<&Pass>) -> Rc<Vec<UserActionRequestView>> {
+        let Some(pass) = pass else { return Rc::new(self.question_requests(space)) };
+        if let Some(requests) = pass.requests.borrow().get(space) {
+            return requests.clone();
+        }
+        let requests = Rc::new(self.question_requests(space));
+        pass.requests.borrow_mut().insert(space.to_owned(), requests.clone());
+        requests
     }
 
     fn question_requests(&self, space: &str) -> Vec<UserActionRequestView> {

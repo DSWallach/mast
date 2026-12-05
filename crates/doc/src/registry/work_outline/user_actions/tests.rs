@@ -2145,3 +2145,29 @@ fn the_rule_proposal_key_is_raised_only_by_an_agent_approve_request() {
     assert!(apply_as(&mut doc, &agent("c1"), retag).is_err());
     assert_eq!(snap(&doc).user_action_request(&plain).unwrap().dedupe_key.as_deref(), Some("plain-key"));
 }
+
+#[test]
+fn the_narrow_request_read_matches_the_snapshot_across_spaces_and_archived_chats() {
+    let mut doc = doc_with_spaces("dev-a");
+    let mine = item(&mut doc, "eq-item", None);
+    let theirs = item_in(&mut doc, OTHER_SPACE, "eq-other-item", None);
+    for n in 0..user_action_limits::MAX_RECENT_RESOLVED_REQUESTS + 3 {
+        let id = request(&mut doc, &format!("eq-resolved-{n}"), &mine, None);
+        apply(&mut doc, resolve_params(&format!("eq-resolve-{n}"), &id, None)).unwrap();
+    }
+    request(&mut doc, "eq-open", &mine, Some("same"));
+    request(&mut doc, "eq-dupe", &mine, Some("same"));
+    apply(&mut doc, request_params("eq-from-c2", &mine, "c2", Some("c2-key"))).unwrap();
+    apply(&mut doc, request_params("eq-from-c2-dupe", &mine, "c2", Some("c2-key"))).unwrap();
+    apply(&mut doc, request_params("eq-other", &theirs, "other", None)).unwrap();
+    // An archived origin Chat changes which duplicate counts as current.
+    doc.set_chat_archived("c2", true).unwrap();
+
+    for space in [SPACE, OTHER_SPACE, "sp-missing"] {
+        let narrow = doc.artifact_question_requests(space);
+        let full = doc.work_outline_snapshot(space, true).user_action_requests;
+        assert_eq!(narrow, full, "Space {space}");
+    }
+    assert!(doc.artifact_question_requests(SPACE).iter().all(|request| request.space_id == SPACE));
+    assert_eq!(doc.artifact_question_requests(OTHER_SPACE).len(), 1);
+}

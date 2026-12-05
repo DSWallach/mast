@@ -478,6 +478,22 @@ mod tests {
     }
 
     #[test]
+    fn a_friction_write_moves_only_the_friction_aware_outline_marker() {
+        let mut doc = RegistryDoc::new("device");
+        let (full, blind) = (doc.work_outline_structure_generation(), doc.work_outline_structure_generation_except_friction());
+        doc.record_friction(report("space", "chat", "failure", 1)).unwrap();
+        assert!(doc.work_outline_structure_generation() > full);
+        assert_eq!(doc.work_outline_structure_generation_except_friction(), blind);
+
+        let mut fields = BTreeMap::new();
+        fields.insert("title".to_owned(), Value::String("Item".into()));
+        fields.insert("spaceId".to_owned(), Value::String("space".into()));
+        let hlc = doc.next_hlc();
+        doc.write_ops(vec![RowOp { kind: crate::registry::work_outline::KIND_WORK_ITEMS.into(), id: "item".into(), op: OpKind::Upsert, set: Some(fields), hlc, clocks: None }]).unwrap();
+        assert!(doc.work_outline_structure_generation_except_friction() > blind, "outline rows still count");
+    }
+
+    #[test]
     fn friction_history_keeps_the_latest_fifty_occurrences() {
         let mut doc = RegistryDoc::new("device");
         for at in 0..55 {

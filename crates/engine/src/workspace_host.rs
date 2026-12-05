@@ -364,6 +364,9 @@ struct WorkspaceHostInner {
     briefing_writes: std::sync::atomic::AtomicBool,
     /// Test hook: `reparent_chat_children` fails while set.
     fail_reparent: std::sync::atomic::AtomicBool,
+    /// `(chats generation, fingerprint)` of the last artifact question
+    /// chat fingerprint: rehashed only when the chats kind moved.
+    artifact_chat_fingerprint: Mutex<Option<(u64, u64)>>,
 }
 
 /// The refusal for any briefing row write while this build does not
@@ -673,6 +676,7 @@ impl WorkspaceHost {
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
                 briefing_writes: std::sync::atomic::AtomicBool::new(mast_proto::capabilities::briefing_enabled()),
                 fail_reparent: std::sync::atomic::AtomicBool::new(false),
+                artifact_chat_fingerprint: Mutex::new(None),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -2064,6 +2068,36 @@ impl WorkspaceHost {
         )
     }
 
+    fn outline_marker_except_friction(doc: &mast_doc::RegistryDoc, space_id: &str, synced: bool) -> (u64, u64, bool) {
+        (
+            doc.work_outline_structure_generation_except_friction(),
+            doc.work_outline_chat_session_fingerprint(space_id),
+            synced,
+        )
+    }
+
+    /// [`Self::work_outline_inputs_marker`] blind to friction reports, for
+    /// readers that never look at approval-rule hit counts (the work queue):
+    /// a friction write then costs them no rebuild.
+    pub fn work_outline_inputs_marker_except_friction(&self, space_id: &str) -> (u64, u64, bool) {
+        let synced = self.registry_synced();
+        self.read(|doc| Self::outline_marker_except_friction(doc, space_id, synced))
+    }
+
+    /// [`Self::work_outline_inputs_marked`] with the friction-blind marker.
+    pub fn work_outline_inputs_marked_except_friction(
+        &self,
+        space_id: &str,
+    ) -> ((u64, u64, bool), mast_doc::WorkOutlineInputs) {
+        let synced = self.registry_synced();
+        self.read(|doc| {
+            (
+                Self::outline_marker_except_friction(doc, space_id, synced),
+                doc.work_outline_inputs(space_id, synced),
+            )
+        })
+    }
+
     /// [`Self::work_outline_inputs`] with the marker read under the same
     /// registry lock (so the marker never claims a newer state than the
     /// inputs hold).
@@ -2657,15 +2691,27 @@ impl WorkspaceHost {
     /// plus a fingerprint of the chat fields it reads (id, Space, archived),
     /// so message previews and seen markers on chat rows cost no pass.
     pub fn artifact_question_generation(&self) -> (u64, u64) {
-        self.read(|doc| (
-            doc.kinds_generation(&[
+        self.read(|doc| {
+            let others = doc.kinds_generation(&[
                 mast_proto::artifacts::KIND_ARTIFACTS,
                 "userActionRequests",
                 "workItems",
                 mast_doc::registry::KIND_SPACES,
-            ]),
-            doc.artifact_question_chat_fingerprint(),
-        ))
+            ]);
+            // Hashing every chat (and cloning the overlay while a write is
+            // pending) only when the chats kind moved since the last read.
+            let chats = doc.kinds_generation(&[mast_doc::registry::KIND_CHATS]);
+            let mut cached = self.inner.artifact_chat_fingerprint.lock().unwrap_or_else(|e| e.into_inner());
+            let fingerprint = match *cached {
+                Some((at, fingerprint)) if at == chats => fingerprint,
+                _ => {
+                    let fingerprint = doc.artifact_question_chat_fingerprint();
+                    *cached = Some((chats, fingerprint));
+                    fingerprint
+                }
+            };
+            (others, fingerprint)
+        })
     }
 
     /// The earlier trigger that watched the whole chats kind generation
