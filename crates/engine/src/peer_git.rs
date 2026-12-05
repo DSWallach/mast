@@ -503,11 +503,11 @@ impl PeerWorktreePolicy {
 
 /// Whether any process on this device has its working directory inside
 /// `dir` (a chat, a build or a command still using the worktree). Read from
-/// `/proc` on Linux; elsewhere nothing is detected and only the recent-use
-/// grace protects a worktree.
+/// `/proc` on Linux. Where `/proc` cannot be read (macOS, say) use cannot be
+/// ruled out, so every worktree counts as in use and none is pruned.
 fn process_runs_in(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return true };
     let Ok(dir) = std::fs::canonicalize(dir) else { return false };
-    let Ok(entries) = std::fs::read_dir("/proc") else { return false };
     entries.flatten().any(|entry| {
         entry.file_name().to_str().is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
             && std::fs::read_link(entry.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(&dir))
