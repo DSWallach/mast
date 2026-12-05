@@ -1131,7 +1131,7 @@ impl SessionsEngine {
         }
         let recovered = self.inner.journal.find_rev(chat_id, |_, event| match event {
             AgentEvent::Error { code: Some(code), resets_at: Some(at), .. }
-                if is_reset_code(code) => Some(Some(at)),
+                if is_reset_code(&code) => Some(Some(at)),
             AgentEvent::SessionStarted { .. } => Some(None),
             _ => None,
         }).ok().flatten().flatten().map(Self::cap_usage_limit_reset);
