@@ -2386,8 +2386,20 @@ async fn stop_cancels_a_held_turn_so_headroom_does_not_start_it() {
         .doc_host
         .queue_command(&held.chat_id, mast_doc::SessionCommandPayload::Interrupt {})
         .unwrap();
-    let commands = fixture.drain(&held.chat_id).await;
-    let run = commands.iter().find(|c| c.id == held.command_id).unwrap();
+    // Queueing the Stop kicks its own drain, which may be the one that runs
+    // it; drain until the held command is settled.
+    let run = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let commands = fixture.drain(&held.chat_id).await;
+            let run = commands.iter().find(|c| c.id == held.command_id).unwrap().clone();
+            if run.status != SessionCommandStatus::Pending {
+                return run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Stop settles the held command");
     assert_eq!(run.status, SessionCommandStatus::Rejected);
     assert_eq!(run.resolution.as_deref(), Some("Stopped while held for quota"));
     assert!(!held_attempts(&fixture));

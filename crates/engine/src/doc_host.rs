@@ -1286,6 +1286,8 @@ mod unreadable_claim_report_tests {
 
 /// Resolution of a command held for quota when the user pressed Stop.
 const STOPPED_WHILE_HELD: &str = "Stopped while held for quota";
+const STOP_HOLD_RETRIES: usize = 40;
+const STOP_HOLD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 
 impl DocHost {
     pub(crate) fn quota_store(&self) -> Arc<DocsStore> {
@@ -1356,6 +1358,25 @@ impl DocHost {
             }
         }
         (!busy).then_some(cancelled)
+    }
+
+    /// Stop's half of C15: cancel the chat's held turns. Another drain may be
+    /// re-claiming one right now; wait for that claim to settle (it is
+    /// brief), and if it was admitted after all, interrupt the turn it
+    /// started, so a Stop never leaves a held turn to run later.
+    async fn stop_quota_holds(&self, sessions: &SessionsEngine, handle: &Arc<ChatDocHandle>) {
+        for _ in 0..STOP_HOLD_RETRIES {
+            if self.cancel_quota_holds(handle, STOPPED_WHILE_HELD).is_some() {
+                return;
+            }
+            tokio::time::sleep(STOP_HOLD_RETRY_DELAY).await;
+            if sessions.turn_in_flight(&handle.chat_id)
+                && let Err(error) = self.interrupt_and_pause_queue(sessions, handle).await
+            {
+                tracing::warn!(chat = %handle.chat_id, %error, "could not stop a held turn that started");
+            }
+        }
+        tracing::warn!(chat = %handle.chat_id, "a held turn was still being claimed when Stop gave up");
     }
 
     /// Record a gated command that is about to be delivered without a quota
@@ -8118,7 +8139,7 @@ impl DocHost {
             }
             SessionCommandPayload::Interrupt {} => {
                 self.interrupt_and_pause_queue(sessions, handle).await?;
-                self.cancel_quota_holds(handle, STOPPED_WHILE_HELD);
+                self.stop_quota_holds(sessions, handle).await;
                 Ok((SessionCommandStatus::Applied, None))
             }
             SessionCommandPayload::ConfirmInstructionContextReset {
