@@ -4139,6 +4139,9 @@ impl DocHost {
     }
 
     fn persist_open_chat_now(&self, handle: &ChatDocHandle) -> Result<(), EngineError> {
+        if self.test_hook("chat_persist_failure", &handle.chat_id) {
+            return Err(EngineError::Other("injected chat persist failure".into()));
+        }
         if let Some(persistence) = &handle.persistence {
             let generation = persistence.generation();
             persistence.flush_sync();

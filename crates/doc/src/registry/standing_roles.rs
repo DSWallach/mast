@@ -26,12 +26,14 @@ const HANDED_OFF_TO: &str = "handedOffTo";
 /// role, so a retry can be bound to that call.
 const ROLE_MOVE_OPERATION: &str = "roleMoveOperationId";
 /// Field on a role chat's row: a `move_standing_role` that started and has
-/// not rotated the role yet (see [`RoleMoveIntent`]).
+/// not saved the target's notice yet (see [`RoleMoveIntent`]).
 const ROLE_MOVE_INTENT: &str = "roleMoveIntent";
 
 /// A role move written down before it changes anything, so a restart in the
 /// middle (target re-parented or assigned, workers moved, role not rotated)
-/// can finish it. The rotation clears it in the same batch.
+/// can finish it. It outlives the rotation and is cleared only once the
+/// target's notice (which carries the summary) is saved, so a restart after
+/// the rotation still has the summary to send.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoleMoveIntent {
@@ -1014,9 +1016,6 @@ impl RegistryDoc {
         self.check_rotation_destination(&source, to, None)?;
         let mut rows = self.standing_role_rotation_rows(&mut record, from, to, true);
         rows.extend(self.sidebar_pin_transfer_rows(from, to));
-        if move_operation.is_some() {
-            rows.push((KIND_CHATS, from.to_owned(), OpKind::Update, fields([(ROLE_MOVE_INTENT, Value::Null)])));
-        }
         rows.push((
             KIND_CHATS,
             to.to_owned(),

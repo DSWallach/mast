@@ -367,6 +367,9 @@ struct WorkspaceHostInner {
     fail_role_rotation: std::sync::atomic::AtomicBool,
     /// Test hook: a role move stops before its rotation as if the process died.
     halt_role_move: std::sync::atomic::AtomicBool,
+    /// Test hook: a role move stops after its rotation is saved, before the
+    /// target's notice, as if the process died.
+    halt_role_move_after_rotation: std::sync::atomic::AtomicBool,
     fail_registry_save: std::sync::atomic::AtomicBool,
 }
 
@@ -679,6 +682,7 @@ impl WorkspaceHost {
                 fail_reparent: std::sync::atomic::AtomicBool::new(false),
                 fail_role_rotation: std::sync::atomic::AtomicBool::new(false),
                 halt_role_move: std::sync::atomic::AtomicBool::new(false),
+                halt_role_move_after_rotation: std::sync::atomic::AtomicBool::new(false),
                 fail_registry_save: std::sync::atomic::AtomicBool::new(false),
             }),
         };
@@ -1146,6 +1150,17 @@ impl WorkspaceHost {
 
     pub(crate) fn role_move_halts_before_rotation(&self) -> bool {
         self.inner.halt_role_move.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Make `move_standing_role` stop right after its rotation is saved,
+    /// before the target's notice is queued. For restart tests.
+    #[doc(hidden)]
+    pub fn set_halt_role_move_after_rotation(&self, halt: bool) {
+        self.inner.halt_role_move_after_rotation.store(halt, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn role_move_halts_after_rotation(&self) -> bool {
+        self.inner.halt_role_move_after_rotation.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Point `chat_id` at `new_parent` (`None` detaches it); see

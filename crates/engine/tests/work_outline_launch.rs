@@ -7931,6 +7931,44 @@ async fn an_unsent_review_round_is_retried_and_a_new_reviewer_replaces_an_archiv
     rig.core.shutdown().await;
 }
 
+// A round becomes Started only once its message is saved with the reviewer's
+// chat: when that save fails the round stays Sending, and the retry sends the
+// same message once and then records Started.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_round_is_started_only_once_its_message_is_saved() {
+    use mast_proto::{DispatchKind, DispatchState, dispatch_operation_id};
+    let rig = rig().await;
+    let (_manager, item, worker) = manager_with_worker(&rig, "unsaved-round").await;
+    let reviewer = derive_id(&dispatch_operation_id(DispatchKind::Review, &item, "abcdef1"), roles::CHAT);
+    let state = |sha: &str| {
+        rig.core.review_dispatch.records_for_item(&item).into_iter()
+            .find(|record| record.commit_sha == sha).unwrap().state
+    };
+    let dispatch = |reply: serde_json::Value| reply["reviewDispatch"].as_str().unwrap().to_owned();
+    report_completion(&rig, &worker, "abcdef1").await;
+    wait_for_first_role_turn(&rig, &reviewer).await;
+
+    let failing = reviewer.clone();
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(Some(Arc::new(move |event: &str, chat: &str| {
+        event == "chat_persist_failure" && chat == failing
+    })));
+    let line = dispatch(report_completion(&rig, &worker, "abcdef2").await);
+    assert!(line.contains("not sent yet") && line.contains("could not be saved"), "{line}");
+    assert_eq!(state("abcdef2"), DispatchState::Sending { chat_id: reviewer.clone() });
+
+    rig.core.sessions.agent_tokens().manager_status().set_test_hook(None);
+    let line = dispatch(report_completion(&rig, &worker, "abcdef2").await);
+    assert!(line.contains("existing reviewer chat") && line.contains(&reviewer), "{line}");
+    assert_eq!(state("abcdef2"), DispatchState::Started { chat_id: reviewer.clone() });
+    wait_for(|| has_message(&rig, &reviewer, "Review commit abcdef2"), "the round's message").await;
+    let message = derive_id(&dispatch_operation_id(DispatchKind::Review, &item, "abcdef2"), "review-round");
+    let doc = rig.core.doc_host.open(&reviewer).unwrap();
+    let copies = doc.doc().read_queue().unwrap().iter().filter(|queued| queued.id == message).count()
+        + doc.doc().read_entries().unwrap().iter().filter(|entry| entry.id == message).count();
+    assert_eq!(copies, 1, "the retry sends the same message once");
+    rig.core.shutdown().await;
+}
+
 // An unsent round whose Manager handed off since is taken over by the new
 // Manager with the same message, instead of staying blocked.
 #[tokio::test(flavor = "multi_thread")]

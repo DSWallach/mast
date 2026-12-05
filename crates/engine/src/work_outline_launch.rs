@@ -1496,8 +1496,14 @@ impl WorkItemLaunchService {
             // review still writing its verdict.
             .queue_message_with_id(chat_id, message_id, text, Vec::new(), true)
             .await
-            .map(drop)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        // The round becomes Started only once its message is on disk: a
+        // crash after Started with the message still in memory would lose
+        // the round, and a Started replay sends nothing. Unsaved, the round
+        // stays Sending and its retry queues it again by id.
+        self.doc_host
+            .persist_chat_now(chat_id)
+            .map_err(|error| format!("the reviewer chat could not be saved: {error}"))
     }
 
     /// `move_standing_role`: give `source`'s Manager, Lead or Coordinator
@@ -1547,6 +1553,9 @@ impl WorkItemLaunchService {
                     let space = self.workspace.chat(target).ok().flatten().and_then(|chat| chat.space_id).unwrap_or_default();
                     let item = self.workspace.chat_assigned_work_item(target, &space).unwrap_or_else(|| role.scope_item_id.clone());
                     self.finish_role_move(wakes, source, target, role.role.as_str(), &item, &workers, summary, operation_id).await?;
+                } else if let Err(err) = self.workspace.clear_role_move_intent(source) {
+                    // The target passed the role on since: nothing is left to send.
+                    tracing::warn!(%source, %target, error = %err, "could not drop the intent of a finished role move");
                 }
                 return Ok(reply(role, workers, true));
             }
@@ -1721,10 +1730,13 @@ impl WorkItemLaunchService {
             abandon();
             invalid(detail)
         })?;
-        // The rotation cleared the intent in its own batch (this covers a
-        // source that held no role by then).
-        abandon();
+        // The intent stays until the target's notice is saved (see
+        // `finish_role_move`), so a restart from here still sends it.
         let workers = done.workers;
+        if self.workspace.role_move_halts_after_rotation() {
+            self.workspace.persist_registry_now().map_err(engine_error)?;
+            return Err(conflict("test hook: the role move stopped after its rotation"));
+        }
         self.finish_role_move(wakes, source, target, role.role.as_str(), &item, &workers, summary, operation_id).await?;
         Ok(reply(rotated.or(Some(role)), workers, false))
     }
@@ -1734,6 +1746,9 @@ impl WorkItemLaunchService {
     /// wakes. The notice and the wake release happen even when a save fails,
     /// so the target is never left without them; the save error is returned
     /// and a retry (which replays this) saves again. Each step is idempotent.
+    /// The move's intent, which holds the summary, is dropped only once the
+    /// registry and the target's notice are both on disk; until then startup
+    /// recovery replays this.
     #[allow(clippy::too_many_arguments)]
     async fn finish_role_move(
         &self,
@@ -1761,12 +1776,19 @@ impl WorkItemLaunchService {
         if let Some(summary) = summary.map(str::trim).filter(|s| !s.is_empty()) {
             notice.push_str(&format!("\n\nSummary from chat {source}:\n{summary}"));
         }
-        if let Err(err) = self
+        let noticed = self
             .doc_host
             .queue_message_with_id(target, &derive_id(operation_id, "role-move-notice"), &notice, Vec::new(), true)
             .await
-        {
-            tracing::warn!(%target, error = %err, "role move notice not queued");
+            .and_then(|_| self.doc_host.persist_chat_now(target));
+        match (&saved, noticed) {
+            (Ok(()), Ok(())) => {
+                if let Err(err) = self.workspace.clear_role_move_intent(source) {
+                    tracing::warn!(%source, %target, error = %err, "could not drop the intent of a finished role move");
+                }
+            }
+            (_, Err(err)) => tracing::warn!(%target, error = %err, "role move notice not queued or not saved; kept for a retry"),
+            (Err(_), Ok(())) => {}
         }
         let host = self.doc_host.clone();
         let wakes = wakes.clone();
@@ -2295,7 +2317,7 @@ impl WorkItemLaunchService {
     }
 
     /// Startup recovery of role moves a restart stopped between their first
-    /// change and the rotation. Each runs again under its own key, which
+    /// change and the target's saved notice. Each runs again under its own key, which
     /// finishes it: every step is idempotent and the target gets its notice
     /// once. A move refused now (its target was archived meanwhile, say) is
     /// undone as far as the registry recorded it, and the source is told.
@@ -2311,6 +2333,12 @@ impl WorkItemLaunchService {
                 tracing::info!(%source, %target, %operation, "finished a role move a restart interrupted");
                 continue;
             };
+            // A move that rotated stands: its notice or a save failed again,
+            // and the intent stays for the next retry or start. Nothing is undone.
+            if self.workspace.superseded_by(&source).as_deref() == Some(target) {
+                tracing::warn!(%source, %target, %operation, error = %refused.message, "a rotated role move is still unfinished; kept for a retry");
+                continue;
+            }
             // A refusal after the move's own checks undid its writes and
             // dropped the intent; one before them left both.
             if self.workspace.role_move_intent(&source).is_some() {

@@ -579,6 +579,16 @@ fn last_used(worktree: &Path) -> SystemTime {
     latest
 }
 
+/// Whether `worktree remove` would lose nothing: no changes, untracked or
+/// ignored files. `worktree remove` deletes ignored files even without
+/// --force, so local-only files such as `.env` keep a worktree too. The
+/// flags are explicit so repository config such as
+/// status.showUntrackedFiles=no cannot hide those files.
+fn clean_for_removal(worktree: &Path) -> bool {
+    git(worktree, &["status", "--porcelain", "--ignored=traditional", "--untracked-files=all", "--ignore-submodules=none"])
+        .is_ok_and(|s| s.is_empty())
+}
+
 fn survey_peer_worktrees(
     repo: &Path,
     owned: &[(PathBuf, String)],
@@ -603,11 +613,7 @@ fn survey_peer_worktrees(
                 Some("used in the last hour")
             } else if merged.is_none() && age < policy.idle_age {
                 Some("not merged and used recently")
-            } else if !git(path, &["status", "--porcelain", "--ignored=traditional", "--untracked-files=all", "--ignore-submodules=none"]).is_ok_and(|s| s.is_empty()) {
-                // `worktree remove` deletes ignored files even without
-                // --force, so local-only files such as `.env` keep it too.
-                // The flags are explicit so repository config such as
-                // status.showUntrackedFiles=no cannot hide those files.
+            } else if !clean_for_removal(path) {
                 Some("uncommitted changes or ignored files")
             } else if busy(path) {
                 Some("a live chat, a waiting or running build job, or a process uses it")
@@ -625,12 +631,17 @@ fn survey_peer_worktrees(
 /// branch goes with its worktree; an unmerged one stays, so sending it again
 /// brings its worktree back. `busy` is asked again for each one right before
 /// it goes, under the gate [`claim_worktree_use`] also takes, so a chat or
-/// build that claimed it since the survey keeps it. Returns the worktrees removed.
+/// build that claimed it since the survey keeps it. Its cleanliness, ignored
+/// files included, is read again there too, so a file written since the
+/// survey keeps it. Returns the worktrees removed.
 fn prune_peer_worktrees(repo: &Path, candidates: &[PeerWorktree], busy: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
     let _gate = PRUNE_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut removed = Vec::new();
     for w in candidates.iter().filter(|w| w.keep.is_none()) {
         if busy(&w.path) {
+            continue;
+        }
+        if w.path.exists() && !clean_for_removal(&w.path) {
             continue;
         }
         let path = w.path.to_string_lossy();
@@ -1319,6 +1330,36 @@ mod tests {
         let candidates = survey_peer_worktrees(&repo, &owned[..1], &policy, later, &|_: &Path| false);
         let removed = prune_peer_worktrees(&repo, &candidates, &|d: &Path| claimed_since(d, read_later));
         assert_eq!(removed, vec![bound.clone()]);
+    }
+
+    #[test]
+    fn a_file_written_after_the_survey_keeps_its_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        repo_with_commit(&repo);
+        std::fs::write(repo.join(".git/info/exclude"), "secret.env\n").unwrap();
+        let (ignored, untracked, free) = (dir.path().join("ignored"), dir.path().join("untracked"), dir.path().join("free"));
+        for (path, name) in [(&ignored, "ignored"), (&untracked, "untracked"), (&free, "free")] {
+            run(&repo, &["worktree", "add", "-q", "-b", &format!("peer/peerone/{name}"), path.to_str().unwrap()]);
+            std::fs::create_dir_all(path.join("deep")).unwrap();
+        }
+        let owned: Vec<(PathBuf, String)> = [(&ignored, "ignored"), (&untracked, "untracked"), (&free, "free")]
+            .into_iter()
+            .map(|(path, name)| (path.clone(), format!("refs/heads/peer/peerone/{name}")))
+            .collect();
+        let policy = PeerWorktreePolicy { limit: 3, idle_age: Duration::from_secs(60) };
+        let later = SystemTime::now() + Duration::from_secs(2 * 60 * 60);
+        let candidates = survey_peer_worktrees(&repo, &owned, &policy, later, &|_: &Path| false);
+        assert!(candidates.iter().all(|w| w.keep.is_none()), "all three were clean at the survey");
+        // Between the survey and the removal, an ignored file and an untracked
+        // file appear in subfolders (the top folder's time does not change).
+        std::fs::write(ignored.join("deep/secret.env"), "TOKEN=1").unwrap();
+        std::fs::write(untracked.join("deep/notes.txt"), "draft").unwrap();
+        let removed = prune_peer_worktrees(&repo, &candidates, &|_: &Path| false);
+        assert_eq!(removed, vec![free.clone()], "only the worktree that stayed clean goes");
+        assert_eq!(std::fs::read_to_string(ignored.join("deep/secret.env")).unwrap(), "TOKEN=1");
+        assert!(untracked.join("deep/notes.txt").exists() && !free.exists());
     }
 
     #[cfg(unix)]
