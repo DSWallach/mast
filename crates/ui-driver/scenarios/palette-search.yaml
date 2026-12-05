@@ -1,6 +1,6 @@
 # The command palette (R19): search groups results into Actions and Chats
 # (Items & artifacts when an item or artifact matches); ⌘↩ opens the chosen
-# chat in the right pane.
+# chat beside the open one (D-70), in the right pane outside Compact.
 name: palette-search
 world: { preset: small, seed: 1 }
 screenshot: on-fail
@@ -30,7 +30,19 @@ steps:
     caption: Press ⌘↩.
   - expect:
       not_visible: "#command-group-Chats"
+      visible: "#side-chat-header"
+      timeout_ms: 8000
+    criterion: palette-mod-enter-opens-beside
+    caption: The palette closes and Design review opens in the right pane, beside the chat that was open.
+  - expect: { text: "Design review", within: "#side-chat-header" }
+    caption: The pane is titled with the chat's own name, not "Side chat".
+  - expect: { text: "Walk me through the design.", within: "#side-chat-pane" }
+    caption: The pane shows that chat's transcript.
+  - click: "#peer-chat-open"
+    caption: Open it as the main chat from the pane's header.
+  - expect:
+      not_visible: "#side-chat-header"
       text: "Walk me through the design."
       timeout_ms: 8000
-    criterion: palette-mod-enter-opens-chat
-    caption: The palette closes and Design review opens. The Overview lives in the sidebar, so a chat has no right-pane panel and ⌘↩ opens it like ↩.
+    criterion: palette-peer-opens-as-main
+    caption: The pane closes and Design review is now the main chat.

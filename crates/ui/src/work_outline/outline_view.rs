@@ -25,6 +25,7 @@ use super::action_log;
 use super::actions::new_operation_id;
 use super::chips::{self, TextTooltip};
 pub(crate) mod group;
+mod hover_actions;
 mod move_toast;
 mod quiet_tree;
 mod role_accent;
@@ -504,6 +505,9 @@ pub(crate) struct OutlineView {
     /// Chat shown in the Overview's chat panel (row highlight).
     panel_chat: Option<String>,
     pinned_chats: HashSet<String>,
+    /// The sidebar row under the pointer, which shows its hover actions
+    /// (open, pin, archive) in Minimal and Guided.
+    hovered_row: Option<String>,
     pinned_always_visible: bool,
     /// Owner of the drift confirmation and the revision comparison.
     shell: Option<WeakEntity<Shell>>,
@@ -628,6 +632,7 @@ impl OutlineView {
             details_key: None,
             panel_chat: None,
             pinned_chats: HashSet::new(),
+            hovered_row: None,
             pinned_always_visible: crate::settings::current(cx).pinned_always_visible,
             shell: None,
             attempt: None,
@@ -3416,6 +3421,9 @@ impl OutlineView {
                         .size_full(),
                 )
             });
+        let hover_actions = self.hover_actions(row, &key, pinned, renaming, theme, cx);
+        let hover_key = key.clone();
+        let hover_enabled = self.sidebar && theme.ui_style.behavior.secondary_surfaces;
         crate::components::outline_row(
             SharedString::from(format!("outline-row-{key}")),
             self.rendered_row_height(compact, theme.ui_style.tokens, cx),
@@ -3519,6 +3527,11 @@ impl OutlineView {
                 },
             ))
         })
+        .when(hover_enabled, |el| {
+            el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_hovered_row(&hover_key, *hovered, cx);
+            }))
+        })
         .on_mouse_down(
             gpui::MouseButton::Right,
             context_menu::row_listener(key.clone(), cx),
@@ -3549,6 +3562,16 @@ impl OutlineView {
                     return;
                 }
                 let modifiers = event.modifiers();
+                // ⌘-click on a sidebar chat row opens it beside the chat
+                // already open (D-70) instead of in its place.
+                if this.sidebar
+                    && event.click_count() < 2
+                    && modifiers.secondary()
+                    && let Some(chat) = open_row.chat().filter(|chat| !chat.dangling)
+                {
+                    this.open_chat_in_pane(chat.chat.id.clone(), cx);
+                    return;
+                }
                 if event.click_count() < 2 && open_row.item().is_some() {
                     if modifiers.secondary() {
                         this.toggle_multi(&click_key, cx);
@@ -3608,6 +3631,7 @@ impl OutlineView {
         )
         .children(pin_mark)
         .child(body)
+        .children(hover_actions)
         .children(start_chat)
         .children(drop_line)
         .children(drop_label)

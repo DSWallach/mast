@@ -61,6 +61,60 @@ pub fn outline_role_stripe(
         .bg(colour)
 }
 
+/// One hover action on an Overview rail row (02-outline: "hover: open · pin
+/// · archive"): a small icon-only ghost button with the label as its tooltip
+/// and accessible name. Selector `outline-hover-{action}-{key}`.
+pub fn outline_hover_action(
+    key: &str,
+    action: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    active: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let tokens = theme.ui_style.tokens;
+    let selector = format!("outline-hover-{action}-{key}");
+    let tip = SharedString::from(label);
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(tokens.control_size - 6.0))
+        .rounded(px(tokens.control_radius.unwrap_or(3.0)))
+        .cursor_pointer()
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .hover(|el| el.bg(theme.element_hover))
+        .tooltip(move |_, cx| {
+            cx.new(|_| crate::work_outline::chips::TextTooltip(tip.clone()))
+                .into()
+        })
+        .child(
+            crate::icons::icon(icon)
+                .size(px(tokens.control_icon_size - 2.0))
+                .text_color(if active {
+                    theme.pinned_icon()
+                } else {
+                    theme.text_muted
+                }),
+        )
+}
+
+/// The cluster of hover actions at a rail row's trailing edge. It takes the
+/// place of the row's trailing metadata while the pointer is over the row.
+pub fn outline_hover_actions(key: &str, theme: &Theme) -> Div {
+    let selector = format!("outline-hover-actions-{key}");
+    div()
+        .debug_selector(move || selector.clone())
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(2.0 * crate::components::layout_spacing(theme)))
+}
+
 /// Row chrome; selection, drag handling and content remain with the caller.
 pub fn outline_row(id: SharedString, height: f32, indent: f32, theme: &Theme) -> Stateful<Div> {
     let selector = id.to_string();

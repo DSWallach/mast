@@ -2201,6 +2201,12 @@ impl Overview {
 
 
     #[cfg(feature = "snapshot")]
+    pub(crate) fn show_snapshot_hovered_row(&mut self, key: String, cx: &mut Context<Self>) {
+        self.outline
+            .update(cx, |outline, cx| outline.show_snapshot_hovered_row(key, cx));
+    }
+
+    #[cfg(feature = "snapshot")]
     pub(crate) fn show_snapshot_attention_empty(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| {
             state.apply_work_outline_frame(

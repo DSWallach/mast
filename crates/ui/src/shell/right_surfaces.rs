@@ -71,7 +71,7 @@ impl Shell {
                     .map(|title| (*surface, title, false, None)),
                 RightSurface::SideChat(id) => self
                     .side_chat_pane(*id)
-                    .map(|_| (*surface, "Side chat".into(), false, None)),
+                    .map(|pane| (*surface, pane.read(cx).title(cx), false, None)),
                 RightSurface::Browser(id) => self.browsers.get(id).map(|browser| {
                     let browser = browser.read(cx);
                     (

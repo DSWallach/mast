@@ -1027,3 +1027,108 @@ fn the_single_space_manager_entry_is_selected_while_its_chat_is_open(cx: &mut gp
     draw(vcx);
     assert!(row_bounds(vcx, "outline-space-manager-row-selected".to_owned()).is_none(), "cleared when another chat opens");
 }
+
+fn layout_named(label: &str) -> crate::ui_style::UiLayout {
+    *crate::ui_style::UiLayout::ALL
+        .iter()
+        .find(|layout| layout.label().eq_ignore_ascii_case(label))
+        .expect("layout")
+}
+
+/// T6b: hovering a rail row shows open · pin · archive in Minimal and
+/// Guided, never in Compact; the actions act without opening the row, and
+/// the D-68 stripe stays where it was.
+#[gpui::test]
+fn sidebar_rows_show_hover_actions_outside_compact(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_overview, outline, _calls, events, vcx) = compact_overview(
+        cx,
+        dir.path(),
+        crate::work_outline::instructions::fixture::snapshot("s1"),
+    );
+    outline.update(vcx, |outline, cx| {
+        outline.set_sidebar(true, cx);
+        cx.notify();
+    });
+    draw(vcx);
+    let chat = row_key::chat(CHAT_AUTH);
+    let item = item_key(API_AUTH);
+    for label in ["minimal", "guided", "compact"] {
+        vcx.update(|window, cx| {
+            crate::ui_style::set_layout_in_memory(layout_named(label), cx);
+            window.refresh();
+        });
+        draw(vcx);
+        let stripe_before = row_bounds(vcx, format!("outline-role-stripe-{chat}"));
+        let row = row_bounds(vcx, format!("outline-row-{chat}")).unwrap();
+        vcx.simulate_mouse_move(row.center(), None, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        draw(vcx);
+        let shows = label != "compact";
+        for action in ["open", "pin", "archive"] {
+            assert_eq!(
+                row_bounds(vcx, format!("outline-hover-{action}-{chat}")).is_some(),
+                shows,
+                "{label}: chat row hover {action}"
+            );
+        }
+        assert_eq!(
+            row_bounds(vcx, format!("outline-role-stripe-{chat}")),
+            stripe_before,
+            "{label}: hovering leaves the role stripe as it was"
+        );
+        if !shows {
+            continue;
+        }
+        // The item row's Open opens its page; the click does not reach the
+        // row (no chat opens).
+        let item_row = row_bounds(vcx, format!("outline-row-{item}")).unwrap();
+        vcx.simulate_mouse_move(item_row.center(), None, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        draw(vcx);
+        assert!(row_bounds(vcx, format!("outline-hover-open-{chat}")).is_none());
+        events.lock().unwrap().clear();
+        let open = row_bounds(vcx, format!("outline-hover-open-{item}")).unwrap();
+        vcx.simulate_mouse_move(open.center(), None, gpui::Modifiers::default());
+        vcx.simulate_click(open.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(details_events(&events), [API_AUTH], "{label}");
+        assert!(!events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            OutlineEvent::OpenChat(_) | OutlineEvent::OpenChatFromClick(_)
+        )));
+    }
+}
+
+/// T6b: ⌘-click on a rail chat row does not open it in place (it goes to
+/// the right pane through the Shell); a plain click still does.
+#[gpui::test]
+fn sidebar_secondary_click_on_a_chat_row_does_not_open_it_in_place(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_overview, outline, _calls, events, vcx) = compact_overview(
+        cx,
+        dir.path(),
+        crate::work_outline::instructions::fixture::snapshot("s1"),
+    );
+    outline.update(vcx, |outline, cx| {
+        outline.set_sidebar(true, cx);
+        cx.notify();
+    });
+    draw(vcx);
+    let title = row_bounds(vcx, format!("outline-title-{}", row_key::chat(CHAT_AUTH))).unwrap();
+    events.lock().unwrap().clear();
+    vcx.simulate_click(title.center(), gpui::Modifiers::secondary_key());
+    vcx.run_until_parked();
+    assert!(!events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        OutlineEvent::OpenChat(_) | OutlineEvent::OpenChatFromClick(_)
+    )));
+    vcx.simulate_click(title.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    assert!(events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        OutlineEvent::OpenChatFromClick(id) if id == CHAT_AUTH
+    )));
+}

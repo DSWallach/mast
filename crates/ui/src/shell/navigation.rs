@@ -285,10 +285,16 @@ impl Shell {
         }
     }
 
-    /// Open the Overview with `chat_id` in its right-hand chat panel. The
-    /// panel opens deferred: `open_chat_panel` updates the Shell, which is
-    /// still being updated while this runs.
+    /// ⌘↩ / ⌘-click on a chat: open it beside the main chat (D-70; see
+    /// `open_chat_beside`). With no other chat open it opens the Overview
+    /// with `chat_id` in its chat panel, as ↩ does. The panel opens
+    /// deferred: `open_chat_panel` updates the Shell, which is still being
+    /// updated while this runs.
     pub(crate) fn open_chat_in_overview_pane(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        if self.open_chat_beside(chat_id.clone(), cx) {
+            self.command_palette = None;
+            return;
+        }
         let page = self.ensure_overview_page(cx);
         self.open_overview(cx);
         cx.defer(move |cx| {

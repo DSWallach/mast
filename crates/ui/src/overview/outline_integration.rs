@@ -1331,7 +1331,8 @@ impl Overview {
         }
     }
     pub(crate) fn close_required_actions(&mut self, cx: &mut Context<Self>) {
-        if self.required_actions_panel.take().is_some() {
+        if let Some(list) = self.required_actions_panel.take() {
+            list.update(cx, |list, cx| list.release_origin_tail(cx));
             self._required_actions_events = None;
             self.return_from_sidebar_workspace(cx);
             cx.notify();

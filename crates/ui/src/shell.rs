@@ -3169,7 +3169,7 @@ impl Shell {
         }));
     }
 
-    fn archive_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn archive_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {
         self.set_chat_archived(chat_id, true, cx);
     }
 
@@ -3458,7 +3458,12 @@ impl Shell {
         true
     }
 
-    fn set_chat_pinned(&mut self, chat_id: String, pinned: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_chat_pinned(
+        &mut self,
+        chat_id: String,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) {
         // A native scheduled run pins its task, so every menu and shortcut that
         // pins a chat keeps those runs out of Pinned.
         if let Some(task) = self.scheduled_task_of_chat(&chat_id, cx) {
@@ -5252,6 +5257,13 @@ impl Shell {
         if std::env::var_os("MAST_PREVIEW_ATTENTION_EMPTY").is_some() {
             self.ensure_overview_page(cx)
                 .update(cx, |page, cx| page.show_snapshot_attention_empty(cx));
+        }
+        if let Ok(key) = std::env::var("MAST_PREVIEW_HOVER_ROW") {
+            self.ensure_overview_page(cx)
+                .update(cx, |page, cx| page.show_snapshot_hovered_row(key, cx));
+        }
+        if std::env::var_os("MAST_PREVIEW_VIEW_MENU").is_some() {
+            self.show_snapshot_sidebar_view_menu(cx);
         }
         if let Ok(manager) = std::env::var("MAST_PREVIEW_MANAGER")
             && matches!(manager.as_str(), "placeholder" | "chat" | "pinned")

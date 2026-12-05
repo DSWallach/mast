@@ -54,6 +54,8 @@ use crate::theme::Theme;
 
 #[path = "directive_card.rs"]
 mod directive_card;
+#[path = "origin_tail.rs"]
+pub(crate) mod origin_tail;
 
 /// Re-reads of a reply Turn the host still lists as queued before it counts
 /// as accepted (a remote or offline host drains it later).
@@ -492,6 +494,8 @@ pub(crate) struct RequiredActionsList {
     /// host held for a context-reset confirmation.
     error_chat: Option<String>,
     focus: FocusHandle,
+    /// The origin column's held chat watch and per-request turns.
+    pub(crate) origin_tail: origin_tail::OriginTail,
     /// Opens a system request's PR per the web-link preference (set by the
     /// host; the browser without it).
     pub(crate) shell: Option<gpui::WeakEntity<crate::shell::Shell>>,
@@ -570,6 +574,11 @@ impl RequiredActionsList {
                 ComposerInputEvent::Edited => cx.notify(),
                 _ => {}
             }),
+            // Drop the origin column's chat watch with the list.
+            cx.on_release(|this: &mut Self, cx| {
+                let state = this.state.clone();
+                this.origin_tail.release(&state, cx);
+            }),
         ];
         Self {
             state,
@@ -609,6 +618,7 @@ impl RequiredActionsList {
             error: None,
             error_chat: None,
             focus: cx.focus_handle(),
+            origin_tail: origin_tail::OriginTail::default(),
             shell: None,
             _subscriptions: subscriptions,
         }
@@ -623,6 +633,13 @@ impl RequiredActionsList {
     pub(crate) fn set_data(&mut self, spaces: Vec<SpaceSnapshot>, chats: Arc<Vec<OutlineChat>>) {
         self.spaces = spaces;
         self.chats = chats;
+    }
+
+    /// Drop the origin column's chat watch now. Closing the panel calls this
+    /// so the watch doesn't wait for the last handle to the list to go.
+    pub(crate) fn release_origin_tail(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        self.origin_tail.release(&state, cx);
     }
 
     pub(crate) fn focus_handle(&self) -> &FocusHandle {
@@ -2579,9 +2596,10 @@ impl RequiredActionsList {
     /// the selected (or first) request, its item, model and branch, with
     /// Open chat and Open item. Only in a layout with a side column and when
     /// the surface is wide enough.
-    fn render_origin_column(&self, open: &[RequiredActionRow], theme: &Theme, cx: &mut Context<Self>) -> Option<Vec<AnyElement>> {
+    fn render_origin_column(&mut self, open: &[RequiredActionRow], theme: &Theme, cx: &mut Context<Self>) -> Option<Vec<AnyElement>> {
         use crate::components::{glance_row, glance_value, side_card, side_card_note};
         if !(self.global && theme.ui_style.behavior.side_column && self.panel_width >= 760.0) {
+            self.origin_tail.release(&self.state, cx);
             return None;
         }
         let filter = self.effective_filter(theme);
@@ -2590,7 +2608,13 @@ impl RequiredActionsList {
             .selected_request
             .as_ref()
             .and_then(|id| shown.iter().find(|row| &row.request_id == id))
-            .or_else(|| shown.first())?;
+            .or_else(|| shown.first())
+            .copied();
+        self.origin_tail.retain(|request| open.iter().any(|row| row.request_id == request));
+        let Some(row) = row else {
+            self.origin_tail.release(&self.state, cx);
+            return None;
+        };
         let chat = self.chats.iter().find(|chat| chat.id == row.chat_id);
         let guided = theme.ui_style.behavior.labels == crate::ui_style::LabelMode::All;
         let age = required_actions::age_label(row.created_at, chrono::Utc::now());
@@ -2601,19 +2625,38 @@ impl RequiredActionsList {
             .child(glance_row("Item", theme).child(glance_value(row.path.clone(), false, theme)))
             .child(glance_row("Model", theme).child(glance_value(chat.and_then(|chat| chat.harness.clone()).unwrap_or_else(|| "—".into()), false, theme)))
             .child(glance_row("Branch", theme).child(glance_value(chat.and_then(|chat| chat.branch.clone()).unwrap_or_else(|| "—".into()), true, theme)));
-        // The origin chat's last message, from the chat list the app
-        // already holds. A multi-turn tail needs a transcript fetch.
-        let tail = self.state.read(cx).chats.iter().find(|chat| chat.id == row.chat_id)
-            .and_then(|chat| chat.last_message_preview.clone())
-            .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty());
-        if let Some(text) = tail {
+        // The origin chat's last turns, from a watch on its doc held while
+        // this request is selected. Until the watch replays (and for a chat
+        // with no turns yet) the chat list's last-message preview stands in.
+        let state = self.state.clone();
+        let mut turns = if row.chat_available {
+            self.origin_tail.turns(&state, &row.request_id, &row.chat_id, cx)
+        } else {
+            self.origin_tail.release(&state, cx);
+            Vec::new()
+        };
+        if turns.is_empty() {
+            turns.extend(
+                self.state.read(cx).chats.iter().find(|chat| chat.id == row.chat_id)
+                    .and_then(|chat| chat.last_message_preview.clone())
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty())
+                    .map(|text| origin_tail::TailTurn { from_user: false, text }),
+            );
+        }
+        if turns.is_empty() {
             if guided {
-                card = card.child(side_card_note("Last message", theme));
+                card = card.child(side_card_note("The chat has no messages yet.", theme));
             }
-            card = card.child(crate::components::origin_tail(text, theme));
-        } else if guided {
-            card = card.child(side_card_note("The chat has no messages yet.", theme));
+        } else {
+            if guided {
+                card = card.child(side_card_note(if turns.len() > 1 { "Last turns" } else { "Last message" }, theme));
+            }
+            let speaker = |from_user: bool| if from_user { "You" } else { "Agent" };
+            card = card.child(crate::components::origin_tail(
+                turns.into_iter().map(|turn| (speaker(turn.from_user), turn.text)).collect(),
+                theme,
+            ));
         }
         card = card.child(
             div()

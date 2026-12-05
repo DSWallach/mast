@@ -340,6 +340,8 @@ fn chat_fixture_with(
         }
         shell.fixture_snapshot_expand_tool_group(cx);
         if std::env::var_os("MAST_PREVIEW_CODE_REF").is_some() { shell.fixture_changed_code_ref(cx); }
+        // A second chat opened beside the main one (⌘↩ on a chat).
+        if let Ok(chat_id) = std::env::var("MAST_PREVIEW_PEER_CHAT") { shell.open_chat_beside(chat_id, cx); }
         if std::env::var("MAST_OPEN_DIALOG").is_ok_and(|value| value == "model") {
             shell.fixture_snapshot_model_catalog(cx);
         }
@@ -2319,6 +2321,30 @@ pub fn needs_you_fixture(cx: &mut App) -> Entity<impl Render + use<>> {
                 }),
             }] }),
         }];
+    });
+    // The origin card's tail: the last turns of each request's chat.
+    state.update(cx, |state, _| {
+        use mast_doc::{MessagePart, MessageRole, SessionMessageEntry};
+        let entry = |id: &str, role, text: &str| SessionMessageEntry {
+            id: id.into(),
+            role,
+            parts: vec![MessagePart::Text { id: format!("{id}-t"), text: text.into() }],
+            created_at: 0,
+            device_id: "local".into(),
+            status: None,
+            continuation_of: None,
+        };
+        for chat in [CHAT_UI, CHAT_API, CHAT_AUTH] {
+            state.set_subagent_snapshot(
+                chat.into(),
+                vec![
+                    entry("1", MessageRole::User, "Check the release script against the staging target before tagging."),
+                    entry("2", MessageRole::Assistant, "The script writes its build output to /mnt, outside the workspace, so it needs approval."),
+                    entry("3", MessageRole::User, "Go ahead once it's approved."),
+                    entry("4", MessageRole::Assistant, "Waiting for your approval to run the release check."),
+                ],
+            );
+        }
     });
     let list = cx.new(|cx| RequiredActionsList::new(state, RequestScope::Global, true, cx));
     list.update(cx, |list, _| {

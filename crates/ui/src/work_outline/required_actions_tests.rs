@@ -2185,6 +2185,131 @@ fn a_filter_compact_does_not_offer_falls_back_to_all(cx: &mut gpui::TestAppConte
     assert!(vcx.debug_bounds("needs-you-filter-reviews").is_none(), "Compact offers no Reviews chip");
 }
 
+#[gpui::test]
+fn the_origin_card_shows_the_origin_chats_last_turns(cx: &mut gpui::TestAppContext) {
+    use crate::ui_style::UiStyle;
+    use crate::work_outline::store::fixture_ids::CHAT_UI;
+    use mast_doc::{MessagePart, MessageRole, SessionMessageEntry};
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, _calls, vcx) = m4_overview(cx, dir.path(), m4::snapshot("s1"), reply_ok);
+    vcx.update(|_, cx| cx.set_global(Theme::default().with_ui_style(UiStyle::GUIDED)));
+    vcx.simulate_resize(gpui::size(px(1800.0), px(1000.0)));
+    overview.update(vcx, |o, _| o.details_width.width = 1100.0);
+    let list = open_global(&overview, vcx);
+    list.update(vcx, |list, cx| list.select_request(m4::R_UI.into(), cx));
+    draw(vcx);
+    assert!(vcx.debug_bounds("needs-you-origin").is_some(), "Guided at 1100 px has the origin column");
+    let state = overview.read_with(vcx, |o, _| o.state.clone());
+    assert_eq!(
+        list.read_with(vcx, |list, _| list.origin_tail.held_chat().map(str::to_owned)),
+        Some(CHAT_UI.to_owned()),
+        "the selected request's origin chat is watched"
+    );
+    let entry = |id: &str, role, text: &str| SessionMessageEntry {
+        id: id.into(),
+        role,
+        parts: vec![MessagePart::Text { id: format!("{id}-t"), text: text.into() }],
+        created_at: 0,
+        device_id: "d".into(),
+        status: None,
+        continuation_of: None,
+    };
+    state.update(vcx, |state, _| {
+        state.set_subagent_snapshot(
+            CHAT_UI.into(),
+            vec![
+                entry("1", MessageRole::User, "Pick a palette for the dashboard."),
+                entry("2", MessageRole::Assistant, "Two options drafted."),
+                entry("3", MessageRole::User, "Show both side by side."),
+                entry("4", MessageRole::Assistant, "Waiting on your choice of palette."),
+            ],
+        )
+    });
+    draw(vcx);
+    let tail = vcx.debug_bounds("needs-you-origin-tail").expect("the tail renders");
+    for ix in 0..3 {
+        let turn = row_bounds(vcx, format!("needs-you-origin-turn-{ix}"))
+            .unwrap_or_else(|| panic!("turn {ix} renders"));
+        assert!(tail.contains(&turn.origin), "turn {ix} sits in the tail");
+    }
+    assert!(vcx.debug_bounds("needs-you-origin-turn-3").is_none(), "only the last three turns show");
+
+    // The watch is the list's own: it does not follow the selected chat,
+    // and it is released when the origin column goes away.
+    select_chat(&overview, vcx, "some-other-chat");
+    draw(vcx);
+    assert!(vcx.debug_bounds("needs-you-origin-turn-2").is_some());
+    overview.update(vcx, |o, _| o.details_width.width = 500.0);
+    draw(vcx);
+    assert!(vcx.debug_bounds("needs-you-origin").is_none());
+    assert!(list.read_with(vcx, |list, _| list.origin_tail.held_chat().is_none()));
+}
+
+/// A chat the origin tail watches can also be the main chat: opening it from
+/// the card must keep the main view's prepared rows and replay baseline. The
+/// sub-watch writes and the deferred unwatch on close touch only its own maps.
+#[gpui::test]
+fn opening_the_origin_chat_keeps_its_main_transcript_cache(cx: &mut gpui::TestAppContext) {
+    use crate::ui_style::UiStyle;
+    use crate::work_outline::required_actions_view::RequiredActionsEvent;
+    use crate::work_outline::store::fixture_ids::CHAT_UI;
+    use mast_doc::{MessagePart, MessageRole, SessionMessageEntry};
+    let dir = tempfile::tempdir().unwrap();
+    let (overview, _calls, vcx) = m4_overview(cx, dir.path(), m4::snapshot("s1"), reply_ok);
+    vcx.update(|_, cx| cx.set_global(Theme::default().with_ui_style(UiStyle::GUIDED)));
+    vcx.simulate_resize(gpui::size(px(1800.0), px(1000.0)));
+    overview.update(vcx, |o, _| o.details_width.width = 1100.0);
+    let list = open_global(&overview, vcx);
+    list.update(vcx, |list, cx| list.select_request(m4::R_UI.into(), cx));
+    draw(vcx);
+    vcx.run_until_parked();
+    assert_eq!(
+        list.read_with(vcx, |list, _| list.origin_tail.held_chat().map(str::to_owned)),
+        Some(CHAT_UI.to_owned())
+    );
+    let state = overview.read_with(vcx, |o, _| o.state.clone());
+    let entries = vec![SessionMessageEntry {
+        id: "m1".into(),
+        role: MessageRole::User,
+        parts: vec![MessagePart::Text { id: "m1-t".into(), text: "Pick a palette.".into() }],
+        created_at: 0,
+        device_id: "d".into(),
+        status: None,
+        continuation_of: None,
+    }];
+    let update = mast_doc::TranscriptUpdate {
+        frame: mast_doc::TranscriptFrame::reset(&entries),
+        context_usage: None,
+        replay_baseline: Some(mast_doc::TranscriptBaseline::capture(&entries)),
+    };
+    let prepared = crate::transcript::TranscriptPreparation::default().prepare(&update).unwrap();
+    // The main view shows the same chat, with its own rows and baseline.
+    let baseline = state.update(vcx, |state, cx| {
+        state.selected_chat = Some(CHAT_UI.into());
+        state.receive_transcript_update(update, cx).unwrap();
+        state.prepared_transcripts.insert(CHAT_UI.into(), prepared.clone());
+        state.transcript_baseline(CHAT_UI).cloned().unwrap()
+    });
+    let main_cache_intact = |state: &crate::state::AppState| {
+        state.prepared_transcripts.get(CHAT_UI).is_some_and(|p| std::sync::Arc::ptr_eq(p, &prepared))
+            && state.transcript_baseline(CHAT_UI).is_some_and(|b| std::sync::Arc::ptr_eq(b, &baseline))
+    };
+    // A sub-watch frame for the same doc leaves the main maps alone.
+    state.update(vcx, |state, _| state.set_subagent_snapshot(CHAT_UI.into(), entries.clone()));
+    assert!(state.read_with(vcx, |state, _| main_cache_intact(state)), "a sub frame overwrote the main cache");
+
+    // Open chat from the card: the list closes and its deferred unwatch runs.
+    list.update(vcx, |_, cx| cx.emit(RequiredActionsEvent::OpenChat(CHAT_UI.into())));
+    drop(list);
+    vcx.run_until_parked();
+    assert!(overview.read_with(vcx, |o, _| o.required_actions_panel().is_none()));
+    state.read_with(vcx, |state, _| {
+        assert!(state.sub_transcript(CHAT_UI).is_empty(), "the origin tail's watch is released");
+        assert_eq!(state.selected_chat.as_deref(), Some(CHAT_UI));
+        assert!(main_cache_intact(state), "the unwatch dropped the main chat's rows or baseline");
+    });
+}
+
 /// R13: a choice with many options stops at the layout's cap (232 px in
 /// Compact) and its body scrolls instead of the card growing.
 #[gpui::test]

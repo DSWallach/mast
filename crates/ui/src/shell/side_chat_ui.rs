@@ -1,5 +1,8 @@
 //! "Ask on the side": a side chat in the main chat's right pane, with its
-//! own composer and an "Absorb into main chat" action.
+//! own composer and an "Absorb into main chat" action. The same pane shows
+//! any other chat beside the main one (⌘↩ / ⌘-click, D-70): a *peer* pane
+//! with its own composer, an Open action, and no absorb; closing it never
+//! archives the chat.
 use super::*;
 use crate::components::side_chat_parts as parts;
 
@@ -14,6 +17,8 @@ pub(super) struct SideChatTabs {
 pub(crate) enum SideChatPaneEvent {
     Close,
     Absorbed(String),
+    /// A peer pane's Open: make its chat the main chat.
+    Open(String),
 }
 
 /// Whether "Absorb into main chat" can run, and why not.
@@ -43,6 +48,8 @@ pub(crate) fn absorb_availability(
 pub(crate) struct SideChatPane {
     state: Entity<AppState>,
     pub(crate) chat_id: String,
+    /// An existing chat opened beside the main one, not a side chat of it.
+    pub(crate) peer: bool,
     transcript: Entity<Transcript>,
     input: Entity<ComposerInput>,
     focus_pending: bool,
@@ -57,11 +64,23 @@ pub(crate) struct SideChatPane {
 impl gpui::EventEmitter<SideChatPaneEvent> for SideChatPane {}
 
 impl SideChatPane {
-    fn new(state: Entity<AppState>, chat_id: String, cx: &mut Context<Self>) -> Self {
+    fn new(state: Entity<AppState>, chat_id: String, peer: bool, cx: &mut Context<Self>) -> Self {
         let transcript = cx.new(|cx| Transcript::for_doc(state.clone(), chat_id.clone(), true, cx));
-        state.update(cx, |s, cx| s.watch_subagent_doc(chat_id.clone(), cx));
+        // Count as a holder, so the Needs-you origin card or another pane
+        // watching the same chat keeps its feed when this one closes.
+        state.update(cx, |s, cx| {
+            s.acquire_subagent_doc(&chat_id);
+            s.watch_subagent_doc(chat_id.clone(), cx)
+        });
         let input = cx.new(|cx| {
-            ComposerInput::new("Ask about this chat…", cx)
+            ComposerInput::new(
+                if peer {
+                    "Message this chat…"
+                } else {
+                    "Ask about this chat…"
+                },
+                cx,
+            )
                 .with_text_metrics(13.0, 19.0)
                 .with_auto_grow()
         });
@@ -74,9 +93,11 @@ impl SideChatPane {
         Self {
             state,
             chat_id,
+            peer,
             transcript,
             input,
-            focus_pending: true,
+            // A peer opens beside the chat being worked in: keep focus there.
+            focus_pending: !peer,
             sending: false,
             absorbing: false,
             notice: None,
@@ -84,6 +105,21 @@ impl SideChatPane {
             _input_events: input_events,
             _state: state_events,
         }
+    }
+
+    /// The tab and header title: "Side chat", or a peer chat's own title.
+    pub(crate) fn title(&self, cx: &App) -> SharedString {
+        if !self.peer {
+            return "Side chat".into();
+        }
+        self.state
+            .read(cx)
+            .chats
+            .iter()
+            .find(|chat| chat.id == self.chat_id)
+            .and_then(|chat| chat.title.clone())
+            .unwrap_or_else(|| "New session".to_owned())
+            .into()
     }
 
     fn busy(&self, cx: &App) -> bool {
@@ -208,6 +244,9 @@ fn absorbed_notice(reply: &mast_proto::AbsorbSideChatReply) -> String {
 impl SideChatPane {
     /// Warning for harnesses (Antigravity) that can't run read-only.
     fn not_read_only_banner(&self, theme: &Theme, cx: &App) -> Option<gpui::Div> {
+        if self.peer {
+            return None;
+        }
         let harness = self
             .state
             .read(cx)
@@ -243,7 +282,13 @@ impl Render for SideChatPane {
         let busy = absorb == Absorb::Busy;
         let empty = self.state.read(cx).sub_transcript(&self.chat_id).is_empty() && !self.sending;
         let pane = cx.entity().downgrade();
+        let open_pane = pane.clone();
+        let peer = self.peer;
+        let title = self.title(cx);
         let header = crate::surface_chrome::toolbar(&theme)
+            .id("side-chat-header")
+            .role(gpui::Role::Toolbar)
+            .aria_label("Chat beside")
             .debug_selector(|| "side-chat-header".into())
             .child(
                 icon(icons::CHAT_ROUND_LINE)
@@ -252,12 +297,33 @@ impl Render for SideChatPane {
             )
             .child(
                 div()
+                    .id("side-chat-title")
+                    .role(gpui::Role::Heading)
+                    .aria_label(title.clone())
+                    .debug_selector(|| "side-chat-title".into())
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child(SharedString::from("Side chat")),
+                    .child(title),
             )
-            .child(
+            .when(peer, |el| {
+                el.child(crate::components::shell_parts::header_icon_button(
+                    "peer-chat-open",
+                    icons::WINDOW_MAXIMIZE,
+                    "Open as the main chat",
+                    false,
+                    &theme,
+                    move |_, _, cx| {
+                        open_pane
+                            .update(cx, |pane, cx| {
+                                cx.emit(SideChatPaneEvent::Open(pane.chat_id.clone()))
+                            })
+                            .ok();
+                    },
+                )
+                .debug_selector(|| "peer-chat-open".into()))
+            })
+            .when(!peer, |el| el.child(
                 parts::side_chat_absorb_button(
                     &theme,
                     if self.absorbing {
@@ -268,7 +334,7 @@ impl Render for SideChatPane {
                     matches!(absorb, Absorb::Ready(_)) && !self.absorbing,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.absorb(cx))),
-            )
+            ))
             .child(crate::components::shell_parts::header_icon_button(
                 "side-chat-close",
                 icons::CLOSE,
@@ -281,7 +347,7 @@ impl Render for SideChatPane {
                 },
             ));
         let status: Option<SharedString> = if busy {
-            Some("Answering…".into())
+            Some(if peer { "Working…" } else { "Answering…" }.into())
         } else if self.sending {
             Some("Sending…".into())
         } else {
@@ -291,6 +357,9 @@ impl Render for SideChatPane {
             .debug_selector(|| "side-chat-send".into())
             .on_click(cx.listener(|this, _, _, cx| this.send(cx)));
         div()
+            .id("side-chat-pane")
+            .role(gpui::Role::Group)
+            .aria_label("Chat beside")
             .size_full()
             .flex()
             .flex_col()
@@ -298,12 +367,16 @@ impl Render for SideChatPane {
             .child(header)
             .children(self.not_read_only_banner(&theme, cx))
             .child(if empty {
-                parts::side_chat_empty(
-                    &theme,
-                    "Ask on the side",
-                    "This chat knows everything the main chat does. Nothing here enters the main \
-                     chat until you absorb it.",
-                )
+                let (heading, body) = if peer {
+                    ("No messages yet", "Send this chat a message without leaving the main one.")
+                } else {
+                    (
+                        "Ask on the side",
+                        "This chat knows everything the main chat does. Nothing here enters the \
+                         main chat until you absorb it.",
+                    )
+                };
+                parts::side_chat_empty(&theme, heading, body)
                 .flex_1()
                 .min_h_0()
                 .into_any_element()
@@ -385,16 +458,70 @@ impl Shell {
         side_id: String,
         cx: &mut Context<Self>,
     ) -> Entity<SideChatPane> {
+        self.add_chat_pane(side_id, false, cx)
+    }
+
+    /// ⌘↩ / ⌘-click on a chat (palette, running popover, rail): open it
+    /// beside the main chat, in the right pane (Minimal, Guided) or as the
+    /// main window over the dock (Compact, T5). `false` when there is no
+    /// other chat to sit beside, so the caller opens it as usual. A chat
+    /// already open beside the main one is brought forward.
+    pub(crate) fn open_chat_beside(&mut self, chat_id: String, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.route, Route::Chat)
+            || self.active_chat.is_empty()
+            || self.active_chat == chat_id
+        {
+            return false;
+        }
+        let key = self.panel_key(cx);
+        let open = self.right_tabs.get(&key).and_then(|tabs| {
+            tabs.iter().find_map(|surface| match surface {
+                RightSurface::SideChat(id)
+                    if self
+                        .side_chats
+                        .tabs
+                        .get(id)
+                        .is_some_and(|pane| pane.read(cx).peer && pane.read(cx).chat_id == chat_id) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+        });
+        match open {
+            Some(id) => {
+                self.set_surfaces_open(true, cx);
+                self.set_right_active(RightSurface::SideChat(id), cx);
+            }
+            None => {
+                self.add_chat_pane(chat_id, true, cx);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    fn add_chat_pane(
+        &mut self,
+        chat_id: String,
+        peer: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<SideChatPane> {
         self.set_surfaces_open(true, cx);
         self.side_chats.seq += 1;
         let id = self.side_chats.seq;
         let state = self.state.clone();
-        let pane = cx.new(|cx| SideChatPane::new(state, side_id, cx));
+        let pane = cx.new(|cx| SideChatPane::new(state, chat_id, peer, cx));
         let sub = cx.subscribe(&pane, move |this, _, event, cx| match event {
             SideChatPaneEvent::Close => this.close_side_chat(id, cx),
             SideChatPaneEvent::Absorbed(notice) => {
                 this.close_side_chat(id, cx);
                 this.sidebar_notice = Some(notice.clone().into());
+            }
+            SideChatPaneEvent::Open(chat_id) => {
+                let chat_id = chat_id.clone();
+                this.close_side_chat(id, cx);
+                this.open_chat(chat_id, cx);
             }
         });
         self.side_chats.tabs.insert(id, pane.clone());
@@ -412,7 +539,8 @@ impl Shell {
         self.side_chats.tabs.get(&id)
     }
 
-    /// Closing a side chat archives it: it lives only in this pane.
+    /// Closing a side chat archives it: it lives only in this pane. A peer
+    /// pane just closes.
     pub(super) fn close_side_chat(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(tabs) = self
             .right_tabs
@@ -432,14 +560,20 @@ impl Shell {
         cx.notify();
     }
 
-    /// Tear down a side chat tab's pane and archive its chat.
+    /// Tear down a side chat tab's pane and archive its chat (a side chat
+    /// only; a peer chat stays as it was).
     pub(super) fn drop_side_chat(&mut self, id: u64, cx: &mut Context<Self>) {
         self.side_chats.subs.remove(&id);
         if let Some(pane) = self.side_chats.tabs.remove(&id) {
-            let chat_id = pane.read(cx).chat_id.clone();
+            let (chat_id, peer) = {
+                let pane = pane.read(cx);
+                (pane.chat_id.clone(), pane.peer)
+            };
             self.state
                 .update(cx, |s, _| s.unwatch_subagent_doc(&chat_id));
-            self.archive_chat(chat_id, cx);
+            if !peer {
+                self.archive_chat(chat_id, cx);
+            }
         }
     }
 
@@ -463,7 +597,8 @@ impl Shell {
 
     /// A side pane whose tab is gone, whose main chat is archived or gone, or
     /// whose side chat was archived elsewhere is closed (and archived): it
-    /// could never be reached again.
+    /// could never be reached again. A peer pane closes the same way, but
+    /// its chat is never archived for it.
     pub(super) fn reconcile_side_chats(&mut self, cx: &mut Context<Self>) {
         if self.side_chats.tabs.is_empty() {
             return;
@@ -742,6 +877,123 @@ mod tests {
             assert!(shell.side_chat_pane(1).is_none());
             assert!(shell.mutations.iter().any(|m| m["op"] == "setChatArchived"
                 && m["chatId"] == CHAT_UI));
+        });
+    }
+
+    /// T6b / D-70: ⌘↩ on another chat opens it beside the main chat as a
+    /// peer pane titled with its own name; closing the pane never archives
+    /// it, its Open makes it the main chat, and ⌘↩ on the main chat itself
+    /// opens it as usual.
+    #[gpui::test]
+    fn secondary_open_shows_another_chat_beside_the_main_one(cx: &mut gpui::TestAppContext) {
+        use crate::work_outline::store::fixture_ids::{CHAT_API, CHAT_UI};
+        let (shell, cx) = super::super::chat_item_tests::mount(cx, CHAT_API, false, |_| {});
+        shell.update(cx, |shell, cx| {
+            assert!(!shell.open_chat_beside(CHAT_API.into(), cx), "not beside itself");
+            shell.open_chat_in_overview_pane(CHAT_UI.into(), cx);
+            assert_eq!(shell.active_chat, CHAT_API, "the main chat stays");
+            assert_eq!(shell.right_tabs[CHAT_API], [RightSurface::SideChat(1)]);
+            assert_eq!(shell.resolved_right_active(cx), RightSurface::SideChat(1));
+            let pane = shell.side_chat_pane(1).unwrap().read(cx);
+            assert!(pane.peer);
+            assert_eq!(pane.chat_id, CHAT_UI);
+            let title = pane.title(cx);
+            assert_ne!(title, SharedString::from("Side chat"));
+            assert_eq!(shell.right_surface_rows(cx)[0].1, title);
+            // Again: the same pane comes forward, no second tab.
+            shell.open_chat_in_overview_pane(CHAT_UI.into(), cx);
+            assert_eq!(shell.right_tabs[CHAT_API].len(), 1);
+        });
+        cx.run_until_parked();
+        shell.update(cx, |shell, cx| {
+            let pane = shell.side_chat_pane(1).unwrap().clone();
+            pane.update(cx, |_, cx| cx.emit(SideChatPaneEvent::Close));
+        });
+        cx.run_until_parked();
+        shell.update(cx, |shell, cx| {
+            assert!(shell.side_chat_pane(1).is_none());
+            assert!(!shell.mutations.iter().any(|m| m["op"] == "setChatArchived"),
+                "closing a peer pane archives nothing");
+            shell.open_chat_in_overview_pane(CHAT_UI.into(), cx);
+            let pane = shell.side_chat_pane(2).unwrap().clone();
+            pane.update(cx, |pane, cx| {
+                cx.emit(SideChatPaneEvent::Open(pane.chat_id.clone()))
+            });
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.side_chat_pane(2).is_none());
+            assert_eq!(shell.active_chat, CHAT_UI, "Open makes it the main chat");
+            assert!(!shell.mutations.iter().any(|m| m["op"] == "setChatArchived"));
+        });
+    }
+
+    /// A peer pane can show the chat that is also selected as the main one:
+    /// its sub-watch frames and its close must leave the main view's prepared
+    /// rows and replay baseline alone, and its own view reads the sub-watch's.
+    #[gpui::test]
+    fn a_peer_pane_on_the_selected_chat_keeps_its_main_transcript_cache(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::work_outline::store::fixture_ids::{CHAT_API, CHAT_UI};
+        use std::sync::Arc;
+        let (shell, cx) = super::super::chat_item_tests::mount(cx, CHAT_API, false, |_| {});
+        shell.update(cx, |shell, cx| shell.open_chat_in_overview_pane(CHAT_UI.into(), cx));
+        cx.run_until_parked();
+        let state = shell.read_with(cx, |shell, _| shell.state.clone());
+        let entries = |text: &str| {
+            vec![SessionMessageEntry {
+                id: "m1".into(),
+                role: MessageRole::User,
+                parts: vec![MessagePart::Text { id: "m1-t".into(), text: text.into() }],
+                created_at: 0,
+                device_id: "d".into(),
+                status: None,
+                continuation_of: None,
+            }]
+        };
+        let prepare = |entries: &[SessionMessageEntry]| {
+            let update = mast_doc::TranscriptUpdate {
+                frame: mast_doc::TranscriptFrame::reset(entries),
+                context_usage: None,
+                replay_baseline: Some(mast_doc::TranscriptBaseline::capture(entries)),
+            };
+            let prepared =
+                crate::transcript::TranscriptPreparation::default().prepare(&update).unwrap();
+            (update, prepared)
+        };
+        // The user selects the peer pane's chat as the main chat too.
+        let (update, prepared) = prepare(&entries("main"));
+        let baseline = state.update(cx, |state, cx| {
+            state.selected_chat = Some(CHAT_UI.into());
+            state.receive_transcript_update(update, cx).unwrap();
+            state.prepared_transcripts.insert(CHAT_UI.into(), prepared.clone());
+            state.transcript_baseline(CHAT_UI).cloned().unwrap()
+        });
+        let main_cache_intact = |state: &AppState| {
+            state.prepared_transcripts.get(CHAT_UI).is_some_and(|p| Arc::ptr_eq(p, &prepared))
+                && state.transcript_baseline(CHAT_UI).is_some_and(|b| Arc::ptr_eq(b, &baseline))
+        };
+        // The pane's watch delivers its own prepared frame.
+        let sub_entries = entries("pane");
+        let (_, sub_prepared) = prepare(&sub_entries);
+        state.update(cx, |state, _| {
+            state.set_prepared_subagent_snapshot(CHAT_UI.into(), sub_entries, sub_prepared.clone())
+        });
+        state.read_with(cx, |state, _| {
+            assert!(main_cache_intact(state), "the pane's frame overwrote the main cache");
+            assert!(state.sub_prepared.get(CHAT_UI).is_some_and(|p| Arc::ptr_eq(p, &sub_prepared)));
+            assert!(state.sub_transcript_baseline(CHAT_UI).is_some());
+        });
+        shell.update(cx, |shell, cx| {
+            let pane = shell.side_chat_pane(1).unwrap().clone();
+            pane.update(cx, |_, cx| cx.emit(SideChatPaneEvent::Close));
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| assert!(shell.side_chat_pane(1).is_none()));
+        state.read_with(cx, |state, _| {
+            assert!(!state.sub_prepared.contains_key(CHAT_UI), "the pane's own rows go with it");
+            assert!(main_cache_intact(state), "closing the pane dropped the main cache");
         });
     }
 

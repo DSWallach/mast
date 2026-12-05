@@ -342,9 +342,10 @@ impl Shell {
         entries
     }
 
-    /// ⌘↩: open the entry in the right pane instead (R19). A chat opens as
-    /// the Overview's chat panel, an item as its details pane, an artifact
-    /// in the right pane as ↩ does; actions run as with ↩.
+    /// ⌘↩: open the entry beside what is open (R19, D-70). A chat opens in
+    /// the right pane beside the main chat (Compact: as the main window over
+    /// the dock), an item as its details page, an artifact in the right
+    /// pane as ↩ does; actions run as with ↩.
     fn activate_command_in_pane(
         &mut self,
         entry: Entry,
@@ -788,7 +789,7 @@ impl Shell {
                         .child(command_key_hint(
                             &theme,
                             &crate::settings::badge_combo("mod-enter"),
-                            "open in right pane",
+                            "open chat in right pane",
                         ))
                         .child(command_key_hint(&theme, "Esc", "close")),
                 )

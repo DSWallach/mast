@@ -299,6 +299,7 @@ impl Shell {
             theme,
             sidebar_width,
         )
+        .debug_selector(|| "sidebar-view-options".into())
         .role(gpui::Role::Button)
         .aria_label("Sidebar view options")
         .aria_expanded(view_open)

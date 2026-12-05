@@ -375,14 +375,9 @@ pub(super) struct SpacesMenu {
 }
 
 pub(super) struct SidebarViewMenu {
-    submenu: Option<usize>,
-    submenu_active: Option<usize>,
-    submenu_bounds: Option<gpui::Bounds<gpui::Pixels>>,
-    submenu_on_left: bool,
-    hover_intent: popover::HoverIntent<usize>,
-    /// Keyboard cursor. Mouse-opened menus start without one so the persisted
-    /// radio/check state is the only selection signal until an arrow key is
-    /// pressed.
+    /// Keyboard cursor over the visible rows. Mouse-opened menus start
+    /// without one so the persisted radio/check state is the only selection
+    /// signal until an arrow key is pressed.
     active: Option<usize>,
     focus: FocusHandle,
 }
@@ -406,35 +401,93 @@ impl Render for SidebarViewOptionsTooltip {
     }
 }
 
-#[derive(Clone, Copy)]
-enum SidebarViewRow {
+/// One row of the flat View options menu (02-outline), in menu order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SidebarViewRow {
+    ShowHarness,
+    ShowBranch,
+    ShowPullRequest,
     ShowProjectLabel,
     LastUpdated,
     Created,
-    ShowBranch,
-    ShowPullRequest,
-    ShowHarness,
+    PinnedAlwaysVisible,
+    ShowScheduled,
 }
 
 impl SidebarViewRow {
-    /// Radio choices dismiss their submenu after selection. Show toggles
-    /// stay open for batch changes.
-    fn closes_submenu(self) -> bool {
-        matches!(self, Self::LastUpdated | Self::Created)
+    const ALL: [Self; 8] = [
+        Self::ShowHarness,
+        Self::ShowBranch,
+        Self::ShowPullRequest,
+        Self::ShowProjectLabel,
+        Self::LastUpdated,
+        Self::Created,
+        Self::PinnedAlwaysVisible,
+        Self::ShowScheduled,
+    ];
+
+    /// The rows shown in a layout: Project label and Show Scheduled only
+    /// where the rail has secondary surfaces (Minimal and Guided).
+    pub(super) fn visible(secondary_surfaces: bool) -> Vec<Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|row| secondary_surfaces || !row.secondary_only())
+            .collect()
+    }
+
+    fn secondary_only(self) -> bool {
+        matches!(self, Self::ShowProjectLabel | Self::ShowScheduled)
+    }
+
+    /// Row-show toggles, the search sort, then what the rail lists.
+    fn section(self) -> usize {
+        match self {
+            Self::ShowHarness | Self::ShowBranch | Self::ShowPullRequest | Self::ShowProjectLabel => 0,
+            Self::LastUpdated | Self::Created => 1,
+            Self::PinnedAlwaysVisible | Self::ShowScheduled => 2,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::ShowHarness => "Harness mark",
+            Self::ShowBranch => "Branch",
+            Self::ShowPullRequest => "Pull request",
+            Self::ShowProjectLabel => "Project label",
+            Self::LastUpdated => "Last updated",
+            Self::Created => "Created",
+            Self::PinnedAlwaysVisible => "Pinned always visible",
+            Self::ShowScheduled => "Show Scheduled",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::ShowHarness => icons::BOT,
+            Self::ShowBranch => icons::GIT_BRANCH,
+            Self::ShowPullRequest => icons::PULL_REQUEST,
+            Self::ShowProjectLabel => icons::FOLDER,
+            Self::LastUpdated => icons::CLOCK_CIRCLE,
+            Self::Created | Self::ShowScheduled => icons::CALENDAR,
+            Self::PinnedAlwaysVisible => icons::PIN,
+        }
+    }
+
+    /// The selector suffix, stable across layouts (rows hidden in Compact
+    /// keep their names).
+    fn slug(self) -> &'static str {
+        match self {
+            Self::ShowHarness => "harness",
+            Self::ShowBranch => "branch",
+            Self::ShowPullRequest => "pull-request",
+            Self::ShowProjectLabel => "project-label",
+            Self::LastUpdated => "last-updated",
+            Self::Created => "created",
+            Self::PinnedAlwaysVisible => "pinned-always-visible",
+            Self::ShowScheduled => "show-scheduled",
+        }
     }
 }
-
-const SIDEBAR_VIEW_GROUPS: [(&str, std::ops::Range<usize>); 2] =
-    [("Sort search results", 0..2), ("Show", 2..6)];
-
-const SIDEBAR_VIEW_ROWS: [SidebarViewRow; 6] = [
-    SidebarViewRow::LastUpdated,
-    SidebarViewRow::Created,
-    SidebarViewRow::ShowBranch,
-    SidebarViewRow::ShowPullRequest,
-    SidebarViewRow::ShowHarness,
-    SidebarViewRow::ShowProjectLabel,
-];
 
 // list items stay tightly related at 2px, while section boundaries use 12px
 // (well over 2x the intra-list gap). Disclosure content gets a small 4px

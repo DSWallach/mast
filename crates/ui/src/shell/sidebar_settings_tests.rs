@@ -221,3 +221,63 @@ fn layouts_without_a_status_bar_keep_the_sidebar_footer(cx: &mut TestAppContext)
         );
     }
 }
+
+/// T6b: the View options menu is one flat list (02-outline). Its toggles
+/// change the same settings as Settings › Appearance, and it stays open so
+/// several can change at once. Compact drops Project label and Show
+/// Scheduled, which its rail does not draw.
+#[gpui::test]
+fn the_view_options_menu_is_flat_and_toggles_rail_settings(cx: &mut TestAppContext) {
+    let layout = crate::ui_style::UiLayout::ALL
+        .iter()
+        .copied()
+        .find(|layout| layout.label().eq_ignore_ascii_case("minimal"))
+        .expect("minimal");
+    let (shell, vcx) = mount_with(cx, Some(layout));
+    click(vcx, "sidebar-view-options");
+    for slug in [
+        "harness",
+        "branch",
+        "pull-request",
+        "project-label",
+        "last-updated",
+        "created",
+        "pinned-always-visible",
+        "show-scheduled",
+    ] {
+        let selector: &'static str = format!("sidebar-view-row-{slug}").leak();
+        assert!(vcx.debug_bounds(selector).is_some(), "{selector}");
+    }
+    assert!(vcx.debug_bounds("sidebar-view-group-0").is_none(), "no submenus");
+    let (pinned, scheduled) = shell.read_with(vcx, |shell, _| {
+        (
+            shell.settings.pinned_always_visible,
+            shell.settings.show_scheduled_tasks_in_overview,
+        )
+    });
+    click(vcx, "sidebar-view-row-pinned-always-visible");
+    click(vcx, "sidebar-view-row-show-scheduled");
+    shell.read_with(vcx, |shell, _| {
+        assert_eq!(shell.settings.pinned_always_visible, !pinned);
+        assert_eq!(shell.settings.show_scheduled_tasks_in_overview, !scheduled);
+        assert!(shell.sidebar_view_menu.is_open(), "the menu stays open");
+    });
+    click(vcx, "sidebar-view-row-created");
+    shell.read_with(vcx, |shell, _| {
+        assert_eq!(shell.settings.sidebar_sort, SidebarSort::Created);
+    });
+}
+
+#[test]
+fn compact_view_options_drop_the_rows_its_rail_does_not_draw() {
+    let full = spaces::SidebarViewRow::visible(true);
+    let compact = spaces::SidebarViewRow::visible(false);
+    assert_eq!(full.len(), 8);
+    assert_eq!(
+        full.into_iter().filter(|row| !compact.contains(row)).collect::<Vec<_>>(),
+        [
+            spaces::SidebarViewRow::ShowProjectLabel,
+            spaces::SidebarViewRow::ShowScheduled
+        ]
+    );
+}

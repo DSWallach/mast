@@ -73,6 +73,14 @@ impl AppState {
         self.transcript_baselines.get(doc_id)
     }
 
+    /// A sub-watched doc's replay baseline (see `sub_prepared`).
+    pub(crate) fn sub_transcript_baseline(
+        &self,
+        doc_id: &str,
+    ) -> Option<&Arc<mast_doc::TranscriptBaseline>> {
+        self.sub_baselines.get(doc_id)
+    }
+
     pub fn receive_transcript_update(
         &mut self,
         update: mast_doc::TranscriptUpdate,
@@ -284,17 +292,17 @@ impl AppState {
         self.sub_watch_tasks.remove(doc_id);
         self.sub_fetch_tasks.remove(doc_id);
         self.sub_transcripts.remove(doc_id);
-        self.prepared_transcripts.remove(doc_id);
-        self.transcript_baselines.remove(doc_id);
+        self.sub_prepared.remove(doc_id);
+        self.sub_baselines.remove(doc_id);
     }
 
     /// Frozen-blob path: the finished subagent's uploaded transcript, no
     /// watch needed (and any in-flight watch is superseded).
     pub fn set_subagent_snapshot(&mut self, doc_id: String, entries: Vec<SessionMessageEntry>) {
-        self.prepared_transcripts.remove(&doc_id);
+        self.sub_prepared.remove(&doc_id);
         self.transcript_revision = self.transcript_revision.wrapping_add(1);
         self.sub_watch_tasks.remove(&doc_id);
-        self.transcript_baselines.insert(
+        self.sub_baselines.insert(
             doc_id.clone(),
             Arc::new(mast_doc::TranscriptBaseline::capture(&entries)),
         );
@@ -309,9 +317,9 @@ impl AppState {
     ) {
         self.transcript_revision = self.transcript_revision.wrapping_add(1);
         self.sub_watch_tasks.remove(&doc_id);
-        self.transcript_baselines
+        self.sub_baselines
             .insert(doc_id.clone(), prepared.navigation_baseline.clone());
-        self.prepared_transcripts.insert(doc_id.clone(), prepared);
+        self.sub_prepared.insert(doc_id.clone(), prepared);
         self.sub_transcripts.insert(doc_id, entries);
     }
 

@@ -878,6 +878,20 @@ impl Shell {
         true
     }
 
+    /// Archive a work item from its rail row's hover action: opens its
+    /// Archive dialog (the descendant choice), as the context menu does.
+    pub(crate) fn archive_work_item(
+        &mut self,
+        space_id: String,
+        item_id: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_menu_details(Some((space_id, item_id)), window, cx, |details, _, cx| {
+            details.request_archive(cx)
+        });
+    }
+
     fn with_menu_details(
         &mut self,
         target: Option<(String, String)>,
