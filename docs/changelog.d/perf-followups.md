@@ -11,4 +11,3 @@
     - A fork's PR is found even when more than 20 PRs from other forks share its branch name.
     - Lookups waiting on a rate limit log the wait once.
   - **Plan-question sync:** it hashes chats only when chats change and reads each Space's requests once per pass.
-  - **Work queue:** it no longer rebuilds on friction-report writes.

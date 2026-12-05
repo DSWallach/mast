@@ -33,7 +33,7 @@ use crate::orchestrator_wakes::OrchestratorWakes;
 use crate::pr_ticket_cache::PrTicketCache;
 use crate::review_dispatch::ReviewDispatcher;
 use crate::work_outline_launch::WorkItemLaunchService;
-use crate::workspace_host::WorkspaceHost;
+use crate::workspace_host::{OutlineMarker, WorkspaceHost};
 
 /// Offers of one item to the same Manager before the queue stops and asks the
 /// user, so an unanswered item is not offered on every restart for ever.
@@ -396,7 +396,7 @@ impl WorkQueueDispatcher {
             let mut changes = this.workspace.watch_changes();
             let mut pr_revision = this.pr_revision.clone();
             let mut landings = this.landings.clone();
-            let mut markers: HashMap<String, (u64, u64, bool)> = HashMap::new();
+            let mut markers: HashMap<String, OutlineMarker> = HashMap::new();
             let mut recheck_clock = HeldRecheck::new(this.held_recheck);
             loop {
                 let spaces = match this.workspace.read_spaces() {
@@ -418,27 +418,9 @@ impl WorkQueueDispatcher {
                     }
                 };
                 for space in spaces {
-                    // Friction reports never change what the queue offers.
-                    let marker = this.workspace.work_outline_inputs_marker_except_friction(&space.id);
-                    if markers.get(&space.id) == Some(&marker) {
-                        continue;
+                    if let Some(snapshot) = changed_outline(&this.workspace, &mut markers, &space.id).await {
+                        this.evaluate(&snapshot).await;
                     }
-                    let workspace = this.workspace.clone();
-                    let space_id = space.id.clone();
-                    let started = std::time::Instant::now();
-                    let Ok((marker, snapshot)) = tokio::task::spawn_blocking(move || {
-                        let (marker, inputs) = workspace.work_outline_inputs_marked_except_friction(&space_id);
-                        (marker, mast_doc::materialize_work_outline(&space_id, &inputs))
-                    })
-                    .await
-                    else {
-                        continue;
-                    };
-                    if crate::artifact_questions::bench_diagnostics() {
-                        eprintln!("artifact-sync-bench listener=work_queue elapsed_ms={}", started.elapsed().as_millis());
-                    }
-                    markers.insert(space.id.clone(), marker);
-                    this.evaluate(&snapshot).await;
                 }
                 recheck_clock.after_pass(
                     !lock(&this.state).held_spaces.is_empty(),
@@ -899,6 +881,36 @@ impl WorkQueueDispatcher {
 }
 
 /// Whether the ready item must be offered now, given what was recorded.
+/// One Space's turn in a queue pass: its shared outline snapshot when the
+/// inputs moved since `markers` last recorded them, else `None` (no rebuild,
+/// no evaluation). The skip check and the recorded marker are the same
+/// marker, so a Space with no writes since the last pass is skipped.
+async fn changed_outline(
+    workspace: &WorkspaceHost,
+    markers: &mut HashMap<String, OutlineMarker>,
+    space_id: &str,
+) -> Option<Arc<WorkOutlineSnapshot>> {
+    if markers.get(space_id) == Some(&workspace.work_outline_inputs_marker(space_id)) {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let (marker, snapshot) = tokio::task::spawn_blocking({
+        let workspace = workspace.clone();
+        let space_id = space_id.to_owned();
+        move || {
+            let _span = crate::perf_probe::span("work_queue.materialize");
+            workspace.work_outline_snapshot_marked(&space_id)
+        }
+    })
+    .await
+    .ok()?;
+    if crate::artifact_questions::bench_diagnostics() {
+        eprintln!("artifact-sync-bench listener=work_queue elapsed_ms={}", started.elapsed().as_millis());
+    }
+    markers.insert(space_id.to_owned(), marker);
+    Some(snapshot)
+}
+
 fn decide(boot_id: &str, record: Option<&DispatchRecord>, manager: Option<&str>) -> Decision {
     let Some(record) = record else { return Decision::Fresh };
     match &record.state {
@@ -1096,6 +1108,71 @@ mod tests {
         let mut blocked = claimed("b1", "m1", 3, false);
         blocked.state = DispatchState::Blocked { reason: "r".into(), owner: "user".into() };
         assert_eq!(is(decide("b2", Some(&blocked), Some("m1"))), "skip");
+    }
+
+    fn create_item(host: &WorkspaceHost, space: &str, title: &str) {
+        use mast_proto::work_outline::{
+            CreateWorkItemParams, WorkOutlineActor, WorkOutlineActorKind, WorkOutlineMutation,
+            WorkOutlinePlacement,
+        };
+        let actor = WorkOutlineActor {
+            kind: WorkOutlineActorKind::User,
+            device_id: "test-device".into(),
+            chat_id: None,
+            message_id: None,
+        };
+        let mutation = WorkOutlineMutation::CreateWorkItem(CreateWorkItemParams {
+            space_id: space.into(),
+            parent_work_item_id: None,
+            placement: WorkOutlinePlacement::Last,
+            title: title.into(),
+            description: None,
+            status: None,
+            operation_id: format!("op-{title}"),
+        });
+        host.mutate_registry_for_test(|doc| doc.apply_work_outline_mutation(&mutation, &actor, 1_700_000_000_000))
+            .unwrap();
+    }
+
+    /// The queue's skip check and the marker it records must be the same
+    /// marker: if they differ, no pass ever matches and every pass rebuilds.
+    #[tokio::test]
+    async fn a_pass_with_no_writes_since_the_last_reuses_the_outline() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = WorkspaceHost::open(
+            Arc::new(mast_sync::DocsStore::open(dir.path()).unwrap()),
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: "test-device".into(),
+                device_name: "Test device".into(),
+                platform: "linux".into(),
+                org_id: "test-org".into(),
+                user_id: "test-user".into(),
+                edge: None,
+            },
+        )
+        .unwrap();
+        let space: mast_proto::Space = serde_json::from_value(serde_json::json!({
+            "id": "space",
+            "deviceId": "test-device",
+            "path": "/tmp/work-queue-reuse",
+            "gitDetected": false,
+            "createdAt": chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+        }))
+        .unwrap();
+        host.mutate_registry_for_test(|doc| doc.upsert_space(&space)).unwrap();
+        create_item(&host, "space", "first");
+        let mut markers = HashMap::new();
+
+        let first = changed_outline(&host, &mut markers, "space").await.expect("the first pass builds");
+        assert!(changed_outline(&host, &mut markers, "space").await.is_none(), "no writes: the second pass skips");
+        assert!(changed_outline(&host, &mut markers, "space").await.is_none(), "and so does the third");
+        assert!(Arc::ptr_eq(&first, &host.work_outline_snapshot_shared("space")), "and nothing rebuilt the outline");
+
+        create_item(&host, "space", "second");
+        let after = changed_outline(&host, &mut markers, "space").await.expect("a write is seen");
+        assert!(!Arc::ptr_eq(&first, &after));
+        assert!(after.items.len() > first.items.len());
+        assert!(changed_outline(&host, &mut markers, "space").await.is_none());
     }
 
     #[test]

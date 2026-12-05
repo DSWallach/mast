@@ -458,8 +458,10 @@ impl ExternalRuns {
             let mut last_markers = Vec::new();
             let mut force_capacity = false;
             loop {
+                let span = crate::perf_probe::span("external_runs.step");
                 this.step(&mut last_signature, &mut last_markers, force_capacity)
                     .await;
+                drop(span);
                 force_capacity = false;
                 let sleep = async {
                     match this.wait_for(now_ms()) {

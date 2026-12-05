@@ -413,6 +413,12 @@ async fn wait_for(mut predicate: impl FnMut() -> bool, what: &str) {
     }
 }
 
+/// A turn is in flight before the harness has received the prompt. Wait for
+/// the mock itself before injecting usage or releasing a held turn.
+async fn wait_for_prompt(rig: &Rig, text: &str, what: &str) {
+    wait_for(|| rig.mock.turns().iter().any(|turn| turn.prompt.contains(text)), what).await;
+}
+
 /// Turns whose prompt starts with `prefix` (auto-titling runs use other
 /// prompts on the same mock).
 fn turns_with(rig: &Rig, prefix: &str) -> Vec<mast_harness::mock::RecordedInstructionTurn> {
@@ -2259,7 +2265,7 @@ async fn assistant_handoff_resumes_after_restart_with_one_successor() {
     })));
     rig.mock.hold_matching(Some("Restart threshold"));
     continue_chat(&rig, &source, "assistant-restart-turn", "Restart threshold").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn").await;
+    wait_for_prompt(&rig, "Restart threshold", "threshold turn").await;
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(92), Some(100)).unwrap();
     rig.mock.hold_matching(None);
     rig.mock.release();
@@ -2437,7 +2443,7 @@ async fn manager_asked_for_status(rig: &Rig, op: &str) -> (String, Evaluations) 
     settle(rig, &source).await;
     rig.mock.hold_matching(Some("Threshold work"));
     continue_chat(rig, &source, &format!("{op}-trigger"), "Threshold work").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "threshold turn").await;
+    wait_for_prompt(rig, "Threshold work", "threshold turn").await;
     rig.core.doc_host.open(&source).unwrap().doc().update_context_usage(Some(80), Some(100)).unwrap();
     let evaluations = Evaluations::watch(&rig.core, &source);
     rig.mock.hold_matching(None);
@@ -2665,7 +2671,7 @@ async fn manager_hand_off_waits_for_a_message_steered_into_its_live_turn() {
     let (source, _) = manager_asked_for_status(&rig, "warm-steer-live").await;
     rig.mock.hold_matching(Some("Live work"));
     continue_chat(&rig, &source, "warm-live", "Live work").await.unwrap();
-    wait_for(|| rig.core.sessions.turn_in_flight(&source), "live turn").await;
+    wait_for_prompt(&rig, "Live work", "live turn").await;
     // A newer status is there, so the next completed turn hands off.
     publish_manager_status(&rig.core, &rig.client, &source, "warm-live-status").await;
     rig.client.call(methods::QUEUE_MESSAGE, json!({
@@ -12821,6 +12827,31 @@ async fn a_reopened_item_tells_its_new_holder_again() {
     assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
     wake_pass(&rig).await;
     assert_eq!(final_status_wakes(&rig.core, &successor), before + 1, "once");
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_spaces_outline_leaves_the_completion_marker_alone() {
+    let (rig, manager) = lead_rig().await;
+    let slice = lead_item(&rig, "Slice", None, json!({})).await;
+    let lead = start_lead(&rig, &slice, "lead", Some(&manager)).await.unwrap();
+    settle(&rig, &lead).await;
+    complete_item(&rig, &slice, "complete-slice").await;
+    wake_pass(&rig).await;
+    assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
+
+    // Each Space's outline is ingested on its own. One without the item must
+    // not clear the marker (a cleared marker was set again by the item's own
+    // Space: a registry write per pass); the own Space then has nothing to do.
+    let other = mast_doc::materialize_work_outline("other-space", &rig.core.workspace.work_outline_inputs("other-space"));
+    for _ in 0..3 {
+        rig.core.orchestrator_wakes.ingest_snapshot(&other).await;
+        assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice), "another Space's pass keeps the marker");
+    }
+    let own = mast_doc::materialize_work_outline(SPACE, &rig.core.workspace.work_outline_inputs(SPACE));
+    rig.core.orchestrator_wakes.ingest_snapshot(&own).await;
+    assert!(rig.core.workspace.standing_role_completion_notified(Lead, &slice));
+    assert_eq!(final_status_wakes(&rig.core, &lead), 1, "told once");
     rig.core.shutdown().await;
 }
 

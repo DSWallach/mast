@@ -192,6 +192,7 @@ fn worker_automation_defaults_off_and_persists_per_space() {
 fn user_mast_mcp_setting_defaults_off_and_only_its_field_writes_it() {
     use mast_proto::work_outline::{SetWorkerAutomationParams, WorkerAutomationField};
     let mut doc = doc();
+    assert!(!doc.keep_user_mast_servers(SPACE));
     assert!(!snap(&doc).space_settings.user_mast_mcp_in_chats);
     let params = |field, keep, op: &str| SetWorkerAutomationParams {
         space_id: SPACE.into(), field, worker_worktrees: true, merged_pr_completion: None,
@@ -199,6 +200,8 @@ fn user_mast_mcp_setting_defaults_off_and_only_its_field_writes_it() {
     };
     apply(&mut doc, WorkOutlineMutation::SetWorkerAutomation(params(Some(WorkerAutomationField::UserMastMcp), Some(true), "keep-mast-mcp"))).unwrap();
     let settings = snap(&doc).space_settings;
+    assert!(doc.keep_user_mast_servers(SPACE));
+    assert!(!doc.keep_user_mast_servers("absent-space"));
     assert!(settings.user_mast_mcp_in_chats);
     assert!(!settings.worker_worktrees, "only the named field is written");
     // A whole-row write from a client that predates the field keeps it.
@@ -208,6 +211,7 @@ fn user_mast_mcp_setting_defaults_off_and_only_its_field_writes_it() {
     assert!(settings.worker_worktrees);
     assert!(apply(&mut doc, WorkOutlineMutation::SetWorkerAutomation(params(Some(WorkerAutomationField::UserMastMcp), None, "missing"))).is_err());
     apply(&mut doc, WorkOutlineMutation::SetWorkerAutomation(params(Some(WorkerAutomationField::UserMastMcp), Some(false), "drop-mast-mcp"))).unwrap();
+    assert!(!doc.keep_user_mast_servers(SPACE));
     assert!(!snap(&doc).space_settings.user_mast_mcp_in_chats);
 }
 
