@@ -72,7 +72,7 @@ A role chat can only hand off through a host that moves roles. If the chat's hos
 
 ## Retrying a hand-off
 
-A hand-off whose successor was archived or deleted before it took the role has failed. Retrying `hand_off_orchestrator` with the same `idempotencyKey` or a new one releases the old reservation, brings the workers back, and starts a fresh attempt. Once a fresh attempt has taken the role, the same key from your handed-off chat returns that successor; any other call from it is refused. An automatic hand-off that is parked, or whose successor died, is replaced the same way by a hand-off you ask for. If the chat was already handed off, the call does not conflict: it returns the current successor, says whether it is live, and tells you to continue there.
+A hand-off whose successor was archived or deleted before it took the role has failed. This applies to a Manager, Lead or Coordinator alike. Retrying `hand_off_orchestrator` with the same `idempotencyKey` or a new one releases the old reservation, brings the workers back, and starts a fresh attempt. Once a fresh attempt has taken the role, the same key from your handed-off chat returns that successor; any other call from it is refused. An automatic hand-off that is parked, or whose successor died, is replaced the same way by a hand-off you ask for. If the chat was already handed off, the call does not conflict: it returns the current successor, says whether it is live, and tells you to continue there.
 
 When a second start of a Manager is refused, the message names the chat that already holds the role, says whether it is live, archived or on another device, and points to these options: message that chat or hand off from it.
 
