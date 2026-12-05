@@ -2,7 +2,8 @@
 
 ## [Unreleased]
 
-- Engine: much lower idle and steady CPU use with many chats. Every Work Outline reader (outline subscriptions, the work queue, orchestrator wakes, directive cards and worker hand-off) now shares one cached outline per Space instead of each materializing its own. The cache is rebuilt only when something the outline reads changes. Message previews, titles, session heartbeats and transcript appends no longer trigger a rebuild. Applying a chat-list change reads every chat's role in one registry pass instead of four reads per chat.
+- Engine: an idle engine no longer burns CPU. Each Space's outline pass cleared the "final status sent" marker of item roles in other Spaces, and the next Space's pass set it again: several registry writes a second with no activity, each one rebuilding every Work Outline and the chat lists, and each synced to other devices. On a copy of a large real registry (1,370 chats), idle engine CPU drops from 120% to 7%.
+- Engine: much lower steady CPU use and faster agent tool calls with many chats. Every Work Outline reader (outline subscriptions, the work queue, orchestrator wakes, directive cards and worker hand-off) now shares one cached outline per Space instead of each materializing its own. The cache is rebuilt only when something the outline reads changes. Message previews, titles, session heartbeats and transcript appends no longer trigger a rebuild. Applying a chat-list change reads every chat's role in one registry pass instead of four reads per chat.
 
 ## [0.3.33]
 
