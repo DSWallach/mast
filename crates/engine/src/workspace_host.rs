@@ -364,6 +364,13 @@ struct WorkspaceHostInner {
     briefing_writes: std::sync::atomic::AtomicBool,
     /// Test hook: `reparent_chat_children` fails while set.
     fail_reparent: std::sync::atomic::AtomicBool,
+    fail_role_rotation: std::sync::atomic::AtomicBool,
+    /// Test hook: a role move stops before its rotation as if the process died.
+    halt_role_move: std::sync::atomic::AtomicBool,
+    /// Test hook: a role move stops after its rotation is saved, before the
+    /// target's notice, as if the process died.
+    halt_role_move_after_rotation: std::sync::atomic::AtomicBool,
+    fail_registry_save: std::sync::atomic::AtomicBool,
 }
 
 /// The refusal for any briefing row write while this build does not
@@ -673,6 +680,10 @@ impl WorkspaceHost {
                 local_authority: std::sync::atomic::AtomicBool::new(local_authority),
                 briefing_writes: std::sync::atomic::AtomicBool::new(mast_proto::capabilities::briefing_enabled()),
                 fail_reparent: std::sync::atomic::AtomicBool::new(false),
+                fail_role_rotation: std::sync::atomic::AtomicBool::new(false),
+                halt_role_move: std::sync::atomic::AtomicBool::new(false),
+                halt_role_move_after_rotation: std::sync::atomic::AtomicBool::new(false),
+                fail_registry_save: std::sync::atomic::AtomicBool::new(false),
             }),
         };
         // Persist immediately: after this boot the migration source is never
@@ -1116,10 +1127,56 @@ impl WorkspaceHost {
         self.inner.fail_reparent.store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Make `persist_registry_now` fail until cleared. For tests of that
+    /// error path.
+    #[doc(hidden)]
+    pub fn set_fail_registry_save(&self, fail: bool) {
+        self.inner.fail_registry_save.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make `rotate_standing_role_for_chat` fail until cleared. For tests of
+    /// that error path.
+    #[doc(hidden)]
+    pub fn set_fail_role_rotation(&self, fail: bool) {
+        self.inner.fail_role_rotation.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make `move_standing_role` stop right before its rotation, undoing
+    /// nothing, as a process that died there would. For restart tests.
+    #[doc(hidden)]
+    pub fn set_halt_role_move_before_rotation(&self, halt: bool) {
+        self.inner.halt_role_move.store(halt, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn role_move_halts_before_rotation(&self) -> bool {
+        self.inner.halt_role_move.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Make `move_standing_role` stop right after its rotation is saved,
+    /// before the target's notice is queued. For restart tests.
+    #[doc(hidden)]
+    pub fn set_halt_role_move_after_rotation(&self, halt: bool) {
+        self.inner.halt_role_move_after_rotation.store(halt, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn role_move_halts_after_rotation(&self) -> bool {
+        self.inner.halt_role_move_after_rotation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Point `chat_id` at `new_parent` (`None` detaches it); see
     /// `RegistryDoc::set_chat_parent`. `Ok(false)` when nothing changed.
     pub fn set_chat_parent(&self, chat_id: &str, new_parent: Option<&str>, actor: &str, at_ms: i64) -> Result<bool, String> {
         self.mutate(|doc| doc.set_chat_parent(chat_id, new_parent, actor, at_ms))
+    }
+
+    /// See `RegistryDoc::hand_off_workers`.
+    pub fn hand_off_workers(&self, from: &str, to: &str) -> Option<Vec<String>> {
+        self.read(|doc| doc.hand_off_workers(from, to))
+    }
+
+    /// See `RegistryDoc::undo_chat_hand_off`.
+    pub fn undo_chat_hand_off(&self, from: &str, to: &str, workers: &[String]) -> Result<Vec<String>, String> {
+        self.mutate(|doc| doc.undo_chat_hand_off(from, to, workers))
     }
 
     pub fn hand_off_chat_children(&self, from: &str, to: &str, actor: &str, at_ms: i64) -> Result<(Vec<String>, bool), String> {
@@ -1579,7 +1636,51 @@ impl WorkspaceHost {
     /// hand-offs are untouched. A replay returns the same role; a source
     /// already replaced by a different chat is an error.
     pub fn rotate_standing_role_for_chat(&self, from: &str, to: &str) -> Result<Option<mast_proto::StandingRole>, String> {
+        if self.inner.fail_role_rotation.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("injected role rotation failure".into());
+        }
         self.mutate(|doc| doc.rotate_standing_role_for_chat(from, to))
+    }
+
+    /// [`Self::rotate_standing_role_for_chat`] for `move_standing_role`: the
+    /// move's operation is recorded on `to` with the rotation.
+    pub(crate) fn rotate_standing_role_for_move(&self, from: &str, to: &str, operation: &str) -> Result<Option<mast_proto::StandingRole>, String> {
+        if self.inner.fail_role_rotation.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("injected role rotation failure".into());
+        }
+        self.mutate(|doc| doc.rotate_standing_role_for_move(from, to, operation))
+    }
+
+    /// The operation of the role move that gave `chat` its role, if one did.
+    pub(crate) fn role_move_operation(&self, chat: &str) -> Option<String> {
+        self.read(|doc| doc.role_move_operation(chat))
+    }
+
+    /// See `RegistryDoc::record_role_move_intent`.
+    /// Saved to disk before it returns: a move changes nothing until its
+    /// intent would survive a restart. A failed save drops the intent again.
+    pub(crate) fn record_role_move_intent(&self, from: &str, intent: &mast_doc::RoleMoveIntent) -> Result<(), String> {
+        self.mutate(|doc| doc.record_role_move_intent(from, intent))?;
+        self.inner.persist_snapshot().map_err(|error| {
+            if let Err(undo) = self.clear_role_move_intent(from) {
+                tracing::warn!(chat = %from, error = %undo, "could not drop an unsaved role move intent");
+            }
+            format!("could not save the role move before starting it: {error}")
+        })
+    }
+
+    /// See `RegistryDoc::clear_role_move_intent`.
+    pub(crate) fn clear_role_move_intent(&self, from: &str) -> Result<(), String> {
+        self.mutate(|doc| doc.clear_role_move_intent(from))
+    }
+
+    /// The move `from` started and has not rotated yet.
+    pub fn role_move_intent(&self, from: &str) -> Option<mast_doc::RoleMoveIntent> {
+        self.read(|doc| doc.role_move_intent(from))
+    }
+
+    pub(crate) fn role_move_intents(&self) -> Vec<(String, mast_doc::RoleMoveIntent)> {
+        self.read(|doc| doc.role_move_intents())
     }
 
     pub(crate) fn rotate_standing_role_for_handoff(
@@ -2390,6 +2491,11 @@ impl WorkspaceHost {
     /// the agent policy uses; one row read, no materialization).
     pub fn chat_assigned_work_item(&self, chat_id: &str, space_id: &str) -> Option<String> {
         self.read(|doc| doc.chat_assigned_work_item(chat_id, space_id))
+    }
+
+    /// The nearest project (an `isProject` item) at or above `work_item_id`.
+    pub fn project_of_item(&self, space_id: &str, work_item_id: &str) -> Option<String> {
+        self.read(|doc| doc.project_of_item(space_id, work_item_id))
     }
 
     /// Every live edit or remove proposal naming `instruction_id`, oldest
@@ -4594,6 +4700,9 @@ impl WorkspaceHost {
     /// that must not queue work until the rows it depends on survive a restart
     /// (a standing role's first message) calls this first.
     pub fn persist_registry_now(&self) -> Result<(), EngineError> {
+        if self.inner.fail_registry_save.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(EngineError::Other("injected registry save failure".into()));
+        }
         self.inner.persist_snapshot()
     }
 

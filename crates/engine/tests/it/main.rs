@@ -214,6 +214,8 @@ mod worker_context_window;
 mod worker_swap;
 #[path = "../role_default_model.rs"]
 mod role_default_model;
+#[path = "../role_move.rs"]
+mod role_move;
 #[path = "../credit_fallback.rs"]
 mod credit_fallback;
 #[path = "../call_nudge.rs"]

@@ -2051,7 +2051,7 @@ impl AgentToolsService {
         let Some(successor) = self.workspace.superseded_by(chat_id) else {
             return Ok(());
         };
-        if call.is_some_and(|call| Self::replays_hand_off(chat_id, &successor, call)) {
+        if call.is_some_and(|call| self.replays_hand_off(chat_id, &successor, call)) {
             return Ok(());
         }
         let message = match self.workspace.chat(&successor) {
@@ -2061,20 +2061,31 @@ impl AgentToolsService {
         Err(AgentToolError::refused(AgentToolErrorCode::Forbidden, message))
     }
 
-    /// Whether `call` repeats the caller's own hand-off whose successor is
-    /// `recorded` (the same idempotency key, no `sourceChat`).
-    fn replays_hand_off(chat_id: &str, recorded: &str, call: &AgentToolCallParams) -> bool {
-        if call.tool != mast_proto::agent_tools::tools::HAND_OFF_ORCHESTRATOR {
+    /// Whether `call` repeats the caller's own hand-off or role move whose
+    /// successor is `recorded`: the same idempotency key (and, for a move, the
+    /// same target), no `sourceChat`.
+    fn replays_hand_off(&self, chat_id: &str, recorded: &str, call: &AgentToolCallParams) -> bool {
+        let tool: &str = &call.tool;
+        let is_move = tool == mast_proto::agent_tools::tools::MOVE_STANDING_ROLE;
+        if !is_move && tool != mast_proto::agent_tools::tools::HAND_OFF_ORCHESTRATOR {
             return false;
         }
-        let delegated = call.arguments.get("sourceChat").and_then(Value::as_str).is_some_and(|source| !source.trim().is_empty());
         let key = call.arguments.get("idempotencyKey").and_then(Value::as_str);
         let Ok(key) = agent_tools::validate_idempotency_key(key) else {
             return false;
         };
         let operation = agent_tools::operation_id(chat_id, key);
-        !delegated
-            && mast_proto::work_outline::derive_id(&operation, mast_proto::work_outline::roles::CHAT) == recorded
+        if is_move {
+            // Only the move that gave the target its role replays: the same
+            // key to the same chat.
+            return call.arguments.get("targetChat").and_then(Value::as_str).map(str::trim)
+                .is_some_and(|target| target.len() >= 6 && recorded.starts_with(target))
+                && self.workspace.role_move_operation(recorded).as_deref() == Some(operation.as_str());
+        }
+        let delegated = call.arguments.get("sourceChat").and_then(Value::as_str).is_some_and(|source| !source.trim().is_empty());
+        // The successor is the operation's own chat, or the chat of a fresh
+        // attempt the same key ran after an earlier successor died.
+        !delegated && hand_off_successors(&operation).any(|chat| chat == recorded)
     }
 
     /// The project a manager chat manages right now: its role's scope item,
@@ -3350,6 +3361,23 @@ impl AgentToolsService {
         Ok(json!({ "workItemId": target, "applied": true }))
     }
 
+    /// Whether the calling chat reviews `item`: a reviewer dispatched for it,
+    /// or a chat launched as a Reviewer on it or on an item above it (C43: a
+    /// reviewer started by hand must not complete the item either).
+    fn reviews_item(&self, context: &CallContext, item: &str) -> bool {
+        let chat = &context.grant.chat_id;
+        if lock(&self.review_dispatch).as_ref().is_some_and(|dispatch| dispatch.is_reviewer_for(item, chat)) {
+            return true;
+        }
+        if self.workspace.chat_launch_role(chat).as_deref() != Some("reviewer") {
+            return false;
+        }
+        let space = &context.grant.space_id;
+        self.workspace.chat_assigned_work_item(chat, space).is_some_and(|reviewed| {
+            reviewed == item || in_subtree(&self.work_outline.snapshot(space), &reviewed, item)
+        })
+    }
+
     fn set_status(
         &self,
         context: &CallContext,
@@ -3370,9 +3398,7 @@ impl AgentToolsService {
             Some(id) => self.resolve_work_item_id(context, &id)?,
             None => context.require_item("changing status")?,
         };
-        if lock(&self.review_dispatch).as_ref()
-            .is_some_and(|dispatch| dispatch.is_reviewer_for(&target, &context.grant.chat_id))
-        {
+        if self.reviews_item(context, &target) {
             return Err(WorkOutlineError::unauthorized(
                 "A dispatched reviewer cannot change the status of the item it reviews. \
                  Report your findings to the parent chat with report_to_parent.",
@@ -4853,8 +4879,7 @@ impl AgentToolsService {
     ) -> Result<mast_doc::registry::final_handback::FinalHandbackIntent, AgentToolError> {
         let context = self.call_context(params)?;
         if let Some(item) = context.current_item_id()
-            && lock(&self.review_dispatch).as_ref()
-                .is_some_and(|dispatch| dispatch.is_reviewer_for(&item, &context.grant.chat_id))
+            && self.reviews_item(&context, &item)
         {
             return Err(WorkOutlineError::unauthorized(
                 "A dispatched reviewer cannot hand back the item it reviews. Report your findings without finalHandback.",
@@ -5300,6 +5325,25 @@ impl AgentToolsService {
         })
     }
 
+    /// Authorize a `move_standing_role` call: the caller's own chat, the
+    /// chat `targetChat` names (id or unique prefix) and the operation. The
+    /// role, project and target checks are the engine's, under its launch
+    /// gate (see `WorkOutlineLaunch::move_standing_role`).
+    pub(crate) fn prepare_role_move(&self, params: &AgentToolCallParams) -> Result<RoleMove, AgentToolError> {
+        let context = self.call_context(params)?;
+        let operation_id = context.operation_id(&params.arguments)?;
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Args {
+            target_chat: String,
+            summary: Option<String>,
+        }
+        let args: Args = parse_args(&params.arguments)?;
+        let chats = self.workspace.read_chats().map_err(|e| AgentToolError::invalid(e.to_string()))?;
+        let target = resolve_id(args.target_chat.trim(), chats.iter().map(|chat| chat.id.as_str()), "chat")?;
+        Ok(RoleMove { source: context.grant.chat_id.clone(), target, summary: args.summary, operation_id })
+    }
+
     /// Authorize a `swap_worker` call: a current Manager or Lead moving one of
     /// its workers, a chat it created or one on an item in its item's subtree
     /// or project. The swap itself (checkpoint, successor) is the engine's.
@@ -5447,6 +5491,21 @@ pub struct OrchestratorSuccessor {
     pub model: Option<String>,
     pub reasoning: Option<mast_proto::ReasoningLevel>,
     pub model_options: serde_json::Map<String, Value>,
+}
+
+/// An authorized `move_standing_role` call.
+/// Every chat a hand-off with `operation` can make: its own successor and
+/// the successor of each fresh attempt a same-key retry may run (see
+/// `WorkOutlineLaunch::live_hand_off_attempt`).
+pub(crate) fn hand_off_successors(operation: &str) -> impl Iterator<Item = String> + '_ {
+    crate::work_outline_launch::hand_off_attempts(operation).map(|attempt| derive_id(&attempt, roles::CHAT))
+}
+
+pub(crate) struct RoleMove {
+    pub source: String,
+    pub target: String,
+    pub summary: Option<String>,
+    pub operation_id: String,
 }
 
 /// An authorized `swap_worker` call.

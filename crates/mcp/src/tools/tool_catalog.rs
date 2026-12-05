@@ -88,6 +88,15 @@ pub(super) fn catalog() -> Vec<ToolDef> {
             }, "required":["summary", "idempotencyKey"]}),
         },
         ToolDef {
+            name: agent_tool_names::MOVE_STANDING_ROLE,
+            description: "Give your standing role (Manager, Lead or Coordinator) to a chat that already exists, instead of starting a new one with hand_off_orchestrator. targetChat must be a live chat in your project that holds no role; it takes your role, your work item and your workers and wakes, and your chat is archived as handed off. Supply a stable idempotency key; a retry returns the same result. Your turn ends after the move: move last.",
+            input_schema: json!({"type":"object", "properties": {
+                "targetChat": {"type":"string", "description":"The chat that takes your role: its id or a unique prefix of at least six characters. It must be in your project, not archived and not holding a role. A worker of yours is allowed: it leaves your workers and takes over."},
+                "summary": {"type":"string", "description":"Context and next steps, sent to the target chat with the hand-off notice."},
+                "idempotencyKey": {"type":"string", "description":"Stable key for this move; reuse on retry."}
+            }, "required":["targetChat", "idempotencyKey"]}),
+        },
+        ToolDef {
             name: agent_tool_names::SWAP_WORKER,
             description: "Move one of your workers to a new chat on another harness, model or account, for example off a provider near its cap. Mast starts a successor on the same item and keeps the old chat. It tries to save the checkout as a checkpoint before starting the successor. chat is a worker you created or one in your item's subtree. Omit harness and model to keep the worker's. By default the swap waits for the worker's turn to end; when=now interrupts a running turn first, which can cut off a tool call. idempotencyKey is optional (derived per turn when omitted); a chat is swapped once.",
             input_schema: json!({"type":"object", "properties": {
@@ -1042,8 +1051,9 @@ pub(crate) fn tool_visible(role: Option<AgentRoleProfile>, name: &str) -> bool {
             role,
             Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead | AgentRoleProfile::Coordinator)
         ),
-        // Orchestrators move workers; a Worker or Verifier never sees it.
-        agent_tool_names::SWAP_WORKER => matches!(
+        // Orchestrators move workers and their own role; a Worker or
+        // Verifier never sees either.
+        agent_tool_names::SWAP_WORKER | agent_tool_names::MOVE_STANDING_ROLE => matches!(
             role,
             Some(AgentRoleProfile::Manager | AgentRoleProfile::Lead | AgentRoleProfile::Coordinator)
         ),
@@ -1083,6 +1093,9 @@ impl ToolCatalogProfile {
             }
             "hand_off_orchestrator" => {
                 tool.description = "Start a successor on this item (or sourceChat's) transferring workers and wakes. Needs summary, idempotencyKey; hand off last.";
+            }
+            agent_tool_names::MOVE_STANDING_ROLE => {
+                tool.description = "Give your Manager/Lead/Coordinator role, item and workers to an existing live chat in your project. Needs targetChat, idempotencyKey; move last.";
             }
             agent_tool_names::SWAP_WORKER => {
                 tool.description = "Move a worker chat to another harness, model or account on its item, checkpointing first. Needs chat.";

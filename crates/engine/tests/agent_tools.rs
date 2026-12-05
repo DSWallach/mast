@@ -1969,12 +1969,14 @@ async fn role_hand_off_rotates_the_role_replays_and_refuses_a_second_successor()
     let retry = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, params).await.unwrap();
     assert_eq!(retry["chatId"], successor.as_str());
 
-    // A different successor for the replaced source creates, moves and queues nothing.
+    // A different successor for the replaced source creates, moves and queues
+    // nothing: it returns the current successor and says so (C42).
     let chats_before = workspace.read_chats().unwrap().len();
     let other = rig.client.call(methods::HAND_OFF_ORCHESTRATOR, json!({
         "chatId": CHAT, "summary":"Continue elsewhere", "operationId":"role-handoff-b"
-    })).await;
-    assert!(other.is_err());
+    })).await.unwrap();
+    assert_eq!(other["chatId"], successor.as_str());
+    assert!(other["detail"].as_str().unwrap().contains("already handed off"), "{other}");
     assert_eq!(workspace.read_chats().unwrap().len(), chats_before);
     assert_eq!(workspace.standing_role_chat(StandingRoleKind::Manager, &item).as_deref(), Some(successor.as_str()));
     assert_eq!(workspace.chat("role-seq-worker").unwrap().unwrap().parent_chat_id.as_deref(), Some(successor.as_str()));
@@ -2139,12 +2141,22 @@ async fn concurrent_role_hand_offs_from_one_source_have_one_winner() {
         "chatId": CHAT, "summary": summary, "operationId": op
     }));
     let (a, b) = tokio::join!(call("race-a", "Race winner A"), call("race-b", "Race winner B"));
-    assert_eq!(a.is_ok() as u8 + b.is_ok() as u8, 1, "{a:?} / {b:?}");
-    let (winner, winning_prompt, losing_prompt) = match (&a, &b) {
-        (Ok(reply), _) => (reply["chatId"].as_str().unwrap().to_owned(), "Race winner A", "Race winner B"),
-        (_, Ok(reply)) => (reply["chatId"].as_str().unwrap().to_owned(), "Race winner B", "Race winner A"),
-        _ => unreachable!(),
+    // One starts the successor. The other is refused while that one is in
+    // progress, or, once it finished, returns the same successor (C42).
+    let started = |reply: &Result<serde_json::Value, _>| {
+        reply.as_ref().is_ok_and(|reply: &serde_json::Value| {
+            !reply["detail"].as_str().unwrap_or_default().contains("already handed off")
+        })
     };
+    assert_eq!(started(&a) as u8 + started(&b) as u8, 1, "{a:?} / {b:?}");
+    let (winner, winning_prompt, losing_prompt) = if started(&a) {
+        (a.as_ref().unwrap()["chatId"].as_str().unwrap().to_owned(), "Race winner A", "Race winner B")
+    } else {
+        (b.as_ref().unwrap()["chatId"].as_str().unwrap().to_owned(), "Race winner B", "Race winner A")
+    };
+    for reply in [&a, &b].into_iter().flatten() {
+        assert_eq!(reply["chatId"], winner.as_str(), "{reply}");
+    }
     let workspace = &rig.core.workspace;
     assert_eq!(workspace.standing_role_chat(StandingRoleKind::Manager, &item).as_deref(), Some(winner.as_str()));
     assert_eq!(workspace.read_chats().unwrap().len(), chats_before + 1);

@@ -73,7 +73,7 @@ mod sidebar_pins;
 mod sidebar_sections;
 mod standing_roles;
 pub use standing_roles::{
-    KIND_STANDING_ROLES, MAX_SPACE_MANAGER_OPERATION_ID_LEN, SpaceManagerDisablePending, SpaceManagerToggle,
+    KIND_STANDING_ROLES, MAX_SPACE_MANAGER_OPERATION_ID_LEN, RoleMoveIntent, SpaceManagerDisablePending, SpaceManagerToggle,
 };
 pub mod work_outline;
 pub use work_outline::{
@@ -1780,6 +1780,28 @@ impl RegistryDoc {
         moved
     }
 
+    /// Undo `hand_off_chat_children(from, to)` before anything else used it:
+    /// only `workers` (the chats that call moved) that are still under `to`
+    /// go back under `from`, and the hand-off recorded on `to` is cleared
+    /// when it names `from`. Chats `to` held before keep their parent.
+    /// Returns the chats moved back.
+    pub fn undo_chat_hand_off(&mut self, from: &str, to: &str, workers: &[String]) -> Result<Vec<String>, String> {
+        let mut moved = Vec::new();
+        for worker in workers {
+            if matches!(self.chat(worker), Ok(Some(chat)) if chat.parent_chat_id.as_deref() == Some(to)) {
+                self.write(KIND_CHATS, worker, OpKind::Update, fields([("parentChatId", json!(from))]));
+                moved.push(worker.clone());
+            }
+        }
+        if self.overlay_row(KIND_CHATS, to)
+            .and_then(|row| row.fields.get("orchestratorHandOff").cloned())
+            .is_some_and(|provenance| provenance.get("fromChatId").and_then(Value::as_str) == Some(from))
+        {
+            self.write(KIND_CHATS, to, OpKind::Update, fields([("orchestratorHandOff", Value::Null)]));
+        }
+        Ok(moved)
+    }
+
     /// Reparent worker chats (including archived ones) and record the hand-off on the destination.
     pub fn hand_off_chat_children(
         &mut self,
@@ -1797,8 +1819,10 @@ impl RegistryDoc {
         // destination may itself have handed off again (A to B, then B to C).
         // The saved workers come back and nothing is redone, except that a
         // chat made or restored under the source since is moved too.
+        // A cleared record (an undone or abandoned hand-off) is null.
         if let Some(provenance) = self.overlay_row(KIND_CHATS, to)
             .and_then(|row| row.fields.get("orchestratorHandOff").cloned())
+            .filter(|provenance| !provenance.is_null())
         {
             if provenance.get("fromChatId").and_then(Value::as_str) != Some(from)
                 || provenance.get("actorChatId").and_then(Value::as_str) != Some(actor)

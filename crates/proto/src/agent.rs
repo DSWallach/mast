@@ -1523,6 +1523,9 @@ pub mod agent_tools {
         pub const CALL_ADMIT: &str = "call_admit";
         pub const CALL_RELEASE: &str = "call_release";
         pub const HAND_OFF_ORCHESTRATOR: &str = "hand_off_orchestrator";
+        /// Give the caller's standing role (Manager, Lead or Coordinator) to
+        /// a chat that already exists, instead of starting a successor.
+        pub const MOVE_STANDING_ROLE: &str = "move_standing_role";
         /// Move one of your workers to a new chat on another harness, model or
         /// account, continuing its work from a checkpoint (Manager and Lead).
         pub const SWAP_WORKER: &str = "swap_worker";
@@ -1742,6 +1745,7 @@ pub mod agent_tools {
         tools::COMMAND_STATUS,
         tools::PEER_COMMAND_STATUS,
         tools::HAND_OFF_ORCHESTRATOR,
+        tools::MOVE_STANDING_ROLE,
         tools::ADMIN,
     ];
 
@@ -2438,6 +2442,12 @@ pub mod agent_tools {
             example: r#"{"summary": "Current work and next steps", "idempotencyKey": "orchestrator-handoff"}"#,
         },
         ToolUsage {
+            tool: tools::MOVE_STANDING_ROLE,
+            required: &[p("targetChat", "an existing chat in your project"), p("idempotencyKey", "stable key for this move")],
+            optional: &[p("summary", "context sent to the target chat")],
+            example: r#"{"targetChat": "<chat id>", "summary": "Current work and next steps", "idempotencyKey": "manager-move"}"#,
+        },
+        ToolUsage {
             tool: tools::SWAP_WORKER,
             required: &[p("chat", "a worker you created or one in your item's subtree")],
             optional: &[
@@ -2515,6 +2525,7 @@ pub mod agent_tools {
             || tool == tools::PEER_COMMAND_STATUS
             || tool == tools::AWAIT_BACKGROUND
             || tool == tools::HAND_OFF_ORCHESTRATOR
+            || tool == tools::MOVE_STANDING_ROLE
             || tool == tools::SWAP_WORKER
     }
 
@@ -2782,7 +2793,7 @@ pub mod agent_tools {
             names.extend(tools::ARTIFACTS);
             names.extend(tools::DIRECTIVES);
             names.extend(tools::APPROVED_BUILDS);
-            names.extend([tools::BIND_CHAT_WORKTREE, tools::REPORT_FRICTION, tools::LIST_FRICTION, tools::DISMISS_FRICTION, tools::RUN_COMMAND, tools::COMMAND_STATUS, tools::PEER_COMMAND_STATUS, tools::AWAIT_BACKGROUND, tools::HAND_OFF_ORCHESTRATOR, tools::SWAP_WORKER, "create_chat", "respond_to_input"]);
+            names.extend([tools::BIND_CHAT_WORKTREE, tools::REPORT_FRICTION, tools::LIST_FRICTION, tools::DISMISS_FRICTION, tools::RUN_COMMAND, tools::COMMAND_STATUS, tools::PEER_COMMAND_STATUS, tools::AWAIT_BACKGROUND, tools::HAND_OFF_ORCHESTRATOR, tools::MOVE_STANDING_ROLE, tools::SWAP_WORKER, "create_chat", "respond_to_input"]);
             for name in names {
                 let usage = usage_text(name).unwrap_or_else(|| panic!("no usage for {name}"));
                 assert!(usage.contains(&format!("Usage of {name}:")), "{usage}");
@@ -2878,7 +2889,7 @@ pub mod agent_tools {
             assert_eq!(fill_turn_idempotency_key(tools::CREATE_USER_ACTION_REQUEST, "c", "r", &mut args), None);
             let mut args = json!({ "request": "Q?" });
             assert!(fill_turn_idempotency_key(tools::CREATE_USER_ACTION_REQUEST, "c", "r", &mut args).is_some());
-            for tool in [tools::ADMIN, tools::HAND_OFF_ORCHESTRATOR, tools::COMMAND_STATUS, tools::SET_STATUS, tools::ARTIFACT_PUBLISH, tools::WORK_QUEUE_SET, tools::WORK_QUEUE_PAUSE, tools::APPROVED_BUILD_CONTROL, "build_enqueue"] {
+            for tool in [tools::ADMIN, tools::HAND_OFF_ORCHESTRATOR, tools::MOVE_STANDING_ROLE, tools::COMMAND_STATUS, tools::SET_STATUS, tools::ARTIFACT_PUBLISH, tools::WORK_QUEUE_SET, tools::WORK_QUEUE_PAUSE, tools::APPROVED_BUILD_CONTROL, "build_enqueue"] {
                 let mut args = json!({});
                 assert_eq!(fill_turn_idempotency_key(tool, "c", "r", &mut args), None, "{tool}");
                 assert_eq!(args, json!({}));

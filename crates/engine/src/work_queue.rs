@@ -902,7 +902,7 @@ fn decide(boot_id: &str, record: Option<&DispatchRecord>, manager: Option<&str>)
     let Some(record) = record else { return Decision::Fresh };
     match &record.state {
         // The worker is gone and the item is ready again.
-        DispatchState::Started { .. } => Decision::Fresh,
+        DispatchState::Started { .. } | DispatchState::Sending { .. } => Decision::Fresh,
         DispatchState::Blocked { .. } => Decision::Skip,
         DispatchState::Claimed => {
             let same_manager = manager.is_some_and(|m| m == record.manager_chat_id);

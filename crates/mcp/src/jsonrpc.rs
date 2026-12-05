@@ -809,10 +809,14 @@ mod catalog_tests {
             (Some(Manager), true),
         ] {
             assert_eq!(tool_visible(role, "swap_worker"), visible, "{role:?}");
+            assert_eq!(tool_visible(role, "move_standing_role"), visible, "{role:?}");
         }
-        // The budgeted catalogs are explicit lists; the tool is in neither.
-        assert!(!mast_proto::context_slice::WORKER_TOOL_NAMES.contains(&"swap_worker"));
-        assert!(!mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&"swap_worker"));
+        assert!(tool_visible(Some(Coordinator), "move_standing_role"));
+        // The budgeted catalogs are explicit lists; the tools are in neither.
+        for tool in ["swap_worker", "move_standing_role"] {
+            assert!(!mast_proto::context_slice::WORKER_TOOL_NAMES.contains(&tool));
+            assert!(!mast_proto::context_slice::VERIFIER_TOOL_NAMES.contains(&tool));
+        }
     }
 
     #[test]

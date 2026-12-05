@@ -22,6 +22,32 @@ const MAX_CHAIN: usize = 64;
 
 /// Field on a chat row naming the chat a terminal hand-off made out of it.
 const HANDED_OFF_TO: &str = "handedOffTo";
+/// The operation of the `move_standing_role` call that gave the chat its
+/// role, so a retry can be bound to that call.
+const ROLE_MOVE_OPERATION: &str = "roleMoveOperationId";
+/// Field on a role chat's row: a `move_standing_role` that started and has
+/// not saved the target's notice yet (see [`RoleMoveIntent`]).
+const ROLE_MOVE_INTENT: &str = "roleMoveIntent";
+
+/// A role move written down before it changes anything, so a restart in the
+/// middle (target re-parented or assigned, workers moved, role not rotated)
+/// can finish it. It outlives the rotation and is cleared only once the
+/// target's notice (which carries the summary) is saved, so a restart after
+/// the rotation still has the summary to send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleMoveIntent {
+    pub target_chat_id: String,
+    pub operation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// The target's parent and item before the move, to put back if it is
+    /// refused after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_parent_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_work_item_id: Option<String>,
+}
 
 /// Field on a handed-off chat's row, set once its turn and everything the turn
 /// started were confirmed stopped. Until then the successor's turns wait.
@@ -407,6 +433,15 @@ impl RegistryDoc {
         self.overlay_row(KIND_CHATS, to)
             .and_then(|row| row.fields.get("orchestratorHandOff").cloned())
             .is_some_and(|p| p.get("fromChatId").and_then(Value::as_str) == Some(from))
+    }
+
+    /// The workers the recorded hand-off `from -> to` moved, if one is recorded.
+    pub fn hand_off_workers(&self, from: &str, to: &str) -> Option<Vec<String>> {
+        let provenance = self.overlay_row(KIND_CHATS, to)?.fields.get("orchestratorHandOff").cloned()?;
+        if provenance.get("fromChatId").and_then(Value::as_str) != Some(from) {
+            return None;
+        }
+        serde_json::from_value(provenance["workerChatIds"].clone()).ok()
     }
 
     /// Make `chat_id` the role's chat, creating the record on first use.
@@ -821,16 +856,19 @@ impl RegistryDoc {
                 );
             }
             rows.push((KIND_CHATS, to.to_owned(), OpKind::Update, successor));
-            for chat in self.read_chats().map_err(|e| e.to_string())? {
-                if chat.id != from && chat.parent_chat_id.as_deref() == Some(to) {
-                    rows.push((
-                        KIND_CHATS,
-                        chat.id.clone(),
-                        OpKind::Update,
-                        fields([("parentChatId", json!(from))]),
-                    ));
-                    moved.push(chat.id);
-                }
+        }
+        // Even when the successor's row is gone (its chat was deleted), its
+        // children still name it: they come back, or a retry under a new key
+        // would not find them under `from`.
+        for chat in self.read_chats().map_err(|e| e.to_string())? {
+            if chat.id != from && chat.parent_chat_id.as_deref() == Some(to) {
+                rows.push((
+                    KIND_CHATS,
+                    chat.id.clone(),
+                    OpKind::Update,
+                    fields([("parentChatId", json!(from))]),
+                ));
+                moved.push(chat.id);
             }
         }
         self.commit_rows(rows)?;
@@ -879,6 +917,65 @@ impl RegistryDoc {
         }
     }
 
+    /// [`Self::rotate_standing_role_for_chat`] for a role move: the move's
+    /// `operation` is recorded on `to` in the same batch as the rotation.
+    pub fn rotate_standing_role_for_move(
+        &mut self,
+        from: &str,
+        to: &str,
+        operation: &str,
+    ) -> Result<Option<StandingRole>, String> {
+        match self.plan_standing_role_hand_off(from, to, None)? {
+            None => Ok(None),
+            Some((role, true)) => Ok(Some(role)),
+            Some((role, false)) => self
+                .rotate_standing_role_with(role.role, &role.scope_item_id, from, to, Some(operation))
+                .map(|(role, _)| Some(role)),
+        }
+    }
+
+    /// Write down the move of `from`'s role before the move changes anything.
+    pub fn record_role_move_intent(&mut self, from: &str, intent: &RoleMoveIntent) -> Result<(), String> {
+        let value = serde_json::to_value(intent).map_err(|e| e.to_string())?;
+        self.commit_rows(vec![(KIND_CHATS, from.to_owned(), OpKind::Update, fields([(ROLE_MOVE_INTENT, value)]))])
+    }
+
+    /// Drop `from`'s move intent (a refused move that undid its writes).
+    pub fn clear_role_move_intent(&mut self, from: &str) -> Result<(), String> {
+        if self.role_move_intent(from).is_none() {
+            return Ok(());
+        }
+        self.commit_rows(vec![(KIND_CHATS, from.to_owned(), OpKind::Update, fields([(ROLE_MOVE_INTENT, Value::Null)]))])
+    }
+
+    /// The move `from` started and has not rotated yet.
+    pub fn role_move_intent(&self, from: &str) -> Option<RoleMoveIntent> {
+        let value = self.overlay_row(KIND_CHATS, from)?.fields.get(ROLE_MOVE_INTENT)?.clone();
+        serde_json::from_value(value).ok()
+    }
+
+    /// Every chat with an unfinished move, as `(source chat, intent)`.
+    pub fn role_move_intents(&self) -> Vec<(String, RoleMoveIntent)> {
+        self.overlay_rows(KIND_CHATS)
+            .into_iter()
+            .filter(|row| !row.deleted)
+            .filter_map(|row| {
+                let intent = serde_json::from_value(row.fields.get(ROLE_MOVE_INTENT)?.clone()).ok()?;
+                Some((row.id, intent))
+            })
+            .collect()
+    }
+
+    /// The operation of the role move that gave `chat` its role, if a move
+    /// did.
+    pub fn role_move_operation(&self, chat: &str) -> Option<String> {
+        self.row(KIND_CHATS, chat)?
+            .fields
+            .get(ROLE_MOVE_OPERATION)?
+            .as_str()
+            .map(str::to_owned)
+    }
+
     /// Move the role from `from` to `to`, archiving and hiding `from` in the
     /// same batch. Returns the role and whether this was a replay (the role
     /// already named `to`). Callers create `to` and move workers first; this
@@ -889,6 +986,17 @@ impl RegistryDoc {
         scope_item_id: &str,
         from: &str,
         to: &str,
+    ) -> Result<(StandingRole, bool), String> {
+        self.rotate_standing_role_with(role, scope_item_id, from, to, None)
+    }
+
+    fn rotate_standing_role_with(
+        &mut self,
+        role: StandingRoleKind,
+        scope_item_id: &str,
+        from: &str,
+        to: &str,
+        move_operation: Option<&str>,
     ) -> Result<(StandingRole, bool), String> {
         let id = standing_role_id(role, scope_item_id);
         let mut record = self.standing_role_by_id(&id).ok_or("role does not exist")?;
@@ -912,7 +1020,13 @@ impl RegistryDoc {
             KIND_CHATS,
             to.to_owned(),
             OpKind::Update,
-            fields([("agentHandOffCompleted", json!(true))]),
+            match move_operation {
+                Some(operation) => fields([
+                    ("agentHandOffCompleted", json!(true)),
+                    (ROLE_MOVE_OPERATION, json!(operation)),
+                ]),
+                None => fields([("agentHandOffCompleted", json!(true))]),
+            },
         ));
         self.commit_rows(rows)?;
         Ok((record, false))

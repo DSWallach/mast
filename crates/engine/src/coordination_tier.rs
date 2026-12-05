@@ -365,10 +365,13 @@ pub fn admit_child(workspace: &WorkspaceHost, parent: &str, new_chat: &str) -> R
     check_worker_parent(parent, &|id| chat_node(workspace, id), live_workers)
 }
 
-/// Whether `chat` holds a Reviewer or Verifier role, or is the provisional
-/// first start of one: such a chat takes none of its parent's Worker slots.
+/// Whether `chat` holds a Reviewer or Verifier role, is the provisional
+/// first start of one, or was launched as a Reviewer (an automatic review
+/// dispatch, which holds no standing role): such a chat takes none of its
+/// parent's Worker slots, as its launch was not admitted against them.
 pub fn is_check_role_chat(workspace: &WorkspaceHost, chat: &mast_proto::Chat) -> bool {
-    workspace.standing_role_of_chat(&chat.id).is_some_and(|role| role.role.is_check_role())
+    chat.launch_role == Some(mast_proto::LaunchRole::Reviewer)
+        || workspace.standing_role_of_chat(&chat.id).is_some_and(|role| role.role.is_check_role())
         || chat.standing_role_provisional().is_some_and(|tag| {
             [StandingRoleKind::Reviewer, StandingRoleKind::Verifier]
                 .iter()
