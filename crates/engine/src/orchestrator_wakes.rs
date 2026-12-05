@@ -711,6 +711,10 @@ struct Inner {
     /// before it applies them (see [`OrchestratorWakes::test_pause_next_ingest`]).
     #[cfg(debug_assertions)]
     test_ingest_pause: Mutex<Option<IngestPause>>,
+    /// How many times a worker's turn end read its Space's outline (see
+    /// [`OrchestratorWakes::test_worker_ready_outline_reads`]).
+    #[cfg(debug_assertions)]
+    test_worker_ready_outline_reads: std::sync::atomic::AtomicU64,
     store: Option<PathBuf>,
     /// Ends the watchers: they hold the sessions/doc-host graph alive.
     cancel: tokio_util::sync::CancellationToken,
@@ -1034,6 +1038,8 @@ impl OrchestratorWakes {
                 test_clock_offset_ms: std::sync::atomic::AtomicI64::new(0),
                 #[cfg(debug_assertions)]
                 test_ingest_pause: Mutex::new(None),
+                #[cfg(debug_assertions)]
+                test_worker_ready_outline_reads: std::sync::atomic::AtomicU64::new(0),
                 store,
                 cancel: tokio_util::sync::CancellationToken::new(),
                 remote_reports: std::sync::OnceLock::new(),
@@ -1181,6 +1187,13 @@ impl OrchestratorWakes {
         *lock(&self.inner.test_ingest_pause) = Some((chat_id.to_owned(), Box::new(pause)));
     }
 
+    /// How many times a worker's turn end read its Space's Work Outline.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn test_worker_ready_outline_reads(&self) -> u64 {
+        self.inner.test_worker_ready_outline_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn spawn_watchers(&self) {
         // The chat watch coalesces rapid changes. Discard while the chat is
         // still archived, before a local unarchive can hide that transition.
@@ -1247,8 +1260,10 @@ impl OrchestratorWakes {
             // An already-finished chat may have no live session on restart.
             this.recover_model_fit_usage().await;
             loop {
+                let span = crate::perf_probe::span("wakes.ingest_sessions");
                 let sessions = rx.borrow_and_update().clone();
                 this.ingest_sessions(&sessions).await;
+                drop(span);
                 if this.watch_ended(rx.changed()).await {
                     break;
                 }
@@ -1290,8 +1305,10 @@ impl OrchestratorWakes {
         tokio::spawn(async move {
             let mut rx = this.inner.workspace.watch_chats();
             loop {
+                let span = crate::perf_probe::span("wakes.ingest_chats");
                 let chats = rx.borrow_and_update().clone();
                 this.ingest_chats(&chats).await;
+                drop(span);
                 if this.watch_ended(rx.changed()).await {
                     break;
                 }
@@ -1325,20 +1342,22 @@ impl OrchestratorWakes {
                     break;
                 }
                 changes.borrow_and_update();
+                let poll_span = crate::perf_probe::span("wakes.outline_poll.markers");
                 let spaces = this.inner.workspace.read_spaces().unwrap_or_default();
+                let mut changed_spaces = Vec::new();
                 for space in spaces {
                     let marker = this.inner.workspace.work_outline_inputs_marker(&space.id);
-                    if markers.get(&space.id) == Some(&marker) {
-                        continue;
+                    if markers.get(&space.id) != Some(&marker) {
+                        changed_spaces.push(space);
                     }
+                }
+                drop(poll_span);
+                for space in changed_spaces {
                     let workspace = this.inner.workspace.clone();
                     let space_id = space.id.clone();
                     let Ok((marker, snapshot)) = tokio::task::spawn_blocking(move || {
-                        let (marker, inputs) = workspace.work_outline_inputs_marked(&space_id);
-                        (
-                            marker,
-                            mast_doc::materialize_work_outline(&space_id, &inputs),
-                        )
+                        let _span = crate::perf_probe::span("wakes.outline_poll.materialize");
+                        workspace.work_outline_snapshot_marked(&space_id)
                     })
                     .await
                     else {
@@ -1634,9 +1653,13 @@ impl OrchestratorWakes {
         let mut recorded: HashSet<String> = HashSet::new();
         for role in roles.iter().filter(|r| crate::coordination_tier::is_item_role(r.role)) {
             let Some(holder) = role.current_chat_id.as_deref() else { continue };
-            let completed_at = snapshot.items.iter()
-                .find(|i| i.id == role.scope_item_id && i.status == mast_proto::WorkItemStatus::Completed)
-                .map(|i| i.updated_at);
+            // Each Space's outline is ingested on its own, so only roles whose
+            // item is in this snapshot are judged here. A role of another
+            // Space looked "reopened" to every other Space's pass: the marker
+            // was cleared by one pass and set again by the next, a registry
+            // write several times a second on an idle engine.
+            let Some(item) = snapshot.items.iter().find(|i| i.id == role.scope_item_id) else { continue };
+            let completed_at = (item.status == mast_proto::WorkItemStatus::Completed).then_some(item.updated_at);
             let done = completed_at.is_some();
             let notified = self.inner.workspace.standing_role_completion_notified(role.role, &role.scope_item_id);
             if !done && notified {
@@ -2502,6 +2525,12 @@ impl OrchestratorWakes {
             && !(limited && session.status == SessionStatus::Errored)) {
             return;
         }
+        // Only a Chat an item is assigned to is ever continued: check the one
+        // assignment row before reading every Chat and materializing the
+        // Space's outline, which an unassigned Chat's turn end never needs.
+        if !self.inner.workspace.chat_has_item_assignment(worker) {
+            return;
+        }
         let Ok(chats) = self.inner.workspace.read_chats() else {
             return;
         };
@@ -2517,9 +2546,11 @@ impl OrchestratorWakes {
             return;
         };
         self.ingest_chats(&chats).await;
+        #[cfg(debug_assertions)]
+        self.inner.test_worker_ready_outline_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let workspace = self.inner.workspace.clone();
         let Ok(snapshot) = tokio::task::spawn_blocking(move || {
-            mast_doc::materialize_work_outline(&space_id, &workspace.work_outline_inputs(&space_id))
+            workspace.work_outline_snapshot_shared(&space_id)
         })
         .await
         else {
@@ -2692,23 +2723,20 @@ impl OrchestratorWakes {
         let now = self.now();
         let mut recorded: HashSet<String> = HashSet::new();
         let mut archived = Vec::new();
+        // One registry read for every chat's role, not four per chat: this
+        // runs on every chat-list change (each message), over every chat.
+        let roles = self.inner.workspace.chat_role_flags();
         let leads: HashSet<&str> = chats
             .iter()
             .filter(|chat| {
-                self.inner
-                    .workspace
-                    .standing_role_of_chat(&chat.id)
-                    .is_some_and(|role| crate::coordination_tier::is_item_role(role.role))
+                roles.held.get(&chat.id).is_some_and(|role| crate::coordination_tier::is_item_role(*role))
                     || self.inner.workspace.peer_lead_item(&chat.id).is_some()
             })
             .map(|chat| chat.id.as_str())
             .collect();
         let space_managers: HashSet<&str> = chats
             .iter()
-            .filter(|chat| {
-                self.inner.workspace.chat_is_space_manager(&chat.id)
-                    || self.inner.workspace.chat_was_space_manager(&chat.id)
-            })
+            .filter(|chat| roles.space_managers.contains(&chat.id))
             .map(|chat| chat.id.as_str())
             .collect();
         {
