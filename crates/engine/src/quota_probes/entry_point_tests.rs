@@ -641,6 +641,19 @@ impl Fixture {
         .unwrap_or_else(|_| panic!("attempt {attempt:?} did not reach {verdict:?}"))
     }
 
+    /// The dispatch that wrote a held verdict stays registered as a run until
+    /// it unwinds, and a registered run keeps quota polling active. Wait for
+    /// that before checking what a later change leaves active.
+    async fn wait_for_held_unwind(&self, chat_id: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.core.sessions.has_live_run(chat_id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the held dispatch on {chat_id} did not unwind"));
+    }
+
     /// The turn's own reservation, once a title turn's brief one is released.
     async fn wait_for_reservation(&self, expected: f64) {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -2188,6 +2201,7 @@ async fn a_cancelled_command_drops_its_hold_and_stops_polling_and_redrain() {
     fixture
         .wait_for_verdict(&held.command_id, "reading_missing")
         .await;
+    fixture.wait_for_held_unwind(&held.chat_id).await;
     assert!(held_attempts(&fixture));
     let store = fixture.core.doc_host.quota_store();
     assert_eq!(store.quota_held_sources().unwrap().len(), 1);
@@ -2199,8 +2213,10 @@ async fn a_cancelled_command_drops_its_hold_and_stops_polling_and_redrain() {
         .unwrap();
     // The polling loop's own activity check is what drops it.
     let activity = fixture.core.sessions.quota_activity(store.clone());
-    // A cancelled hold no longer keeps polling alive.
-    wait_for_no_activity(&activity).await;
+    assert!(
+        !activity(),
+        "a cancelled hold no longer keeps polling alive"
+    );
     assert!(!held_attempts(&fixture));
     assert!(store.quota_held_sources().unwrap().is_empty());
     assert!(store.quota_held_chats(None).unwrap().is_empty());
@@ -3047,6 +3063,7 @@ async fn claude_already_held_row_recovers_once_after_usage_throttling() {
         let reply = fixture.create(&Fixture::args("claude-cold-throttle", prompt)).await.unwrap();
         fixture.drain(&reply.chat_id).await;
         fixture.wait_for_verdict(&reply.command_id, "reading_missing").await;
+        fixture.wait_for_held_unwind(&reply.chat_id).await;
         assert!(fixture.starts(prompt).is_empty());
 
         // Populate a valid observation without notifying the held-row waker.
